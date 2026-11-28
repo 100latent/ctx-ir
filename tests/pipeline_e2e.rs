@@ -1,20 +1,21 @@
 use context_compiler_ir::l0::{
-    digest_l0, AttemptPolicy, AuthorityTier, Caveat, ConsumerProfile, ContentAtom, DisclosureScope,
-    EncryptionScope, FactBlock, FactStatus, L0ContextInput, OptionalZone, PriorityTier,
-    ProviderTarget, ProvenanceOrigin, RepresentationForm, RequiredReason, Retention, RiskTier,
-    SecurityLabel, SourceUnit, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode,
-    TurnPartRole, AlternateForm,
+    canonical_atom_digest, digest_l0, AlternateForm, AttemptPolicy, AuthorityTier, Caveat,
+    ConsumerProfile, ContentAtom, DisclosureScope, EncryptionScope, FactBlock, FactStatus,
+    L0ContextInput, L0Error, OptionalZone, PriorityTier, ProvenanceOrigin, ProviderTarget,
+    RepresentationForm, RequiredReason, Retention, RiskTier, SecurityLabel, SourceUnit,
+    TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
 };
-use context_compiler_ir::l1::{compile_l0_to_l1, FramingAwareOracle};
-use context_compiler_ir::l2::{
-    append_delta, compact_turns, compile_l1_to_l2, TailDeltaInput,
-};
+use context_compiler_ir::l1::{compile_l0_to_l1, CompileError, FramingAwareOracle};
+use context_compiler_ir::l2::{append_delta, compact_turns, compile_l1_to_l2, TailDeltaInput};
 use context_compiler_ir::l3::{
     compile_l2_to_l3, lift_envelope, materialize, validate_wire_artifact,
 };
 use context_compiler_ir::{compile_to_l3, CompilePipelineError};
 
 fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0ContextInput {
+    let short_web = ContentAtom::Text("short web text".into());
+    let short_web_digest = canonical_atom_digest(&short_web).unwrap();
+
     L0ContextInput {
         schema_version: 1,
         tenant_id: "tenant-bluebird".into(),
@@ -27,7 +28,7 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
                 ProviderTarget::Gemini => "gemini-2.5-pro".into(),
             },
             context_window: 128_000,
-            requested_budget: 64_000,
+            requested_budget: Some(64_000),
             output_headroom: 4_096,
             thinking_budget: 2_048,
             durable_zone_quantum: 4_096,
@@ -70,7 +71,13 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
                 id: "org-policy".into(),
                 display_name: "Finance Policy".into(),
                 authority: AuthorityTier::OrgPolicy,
-                label: SecurityLabel::bottom(),
+                label: SecurityLabel {
+                    authority: AuthorityTier::OrgPolicy,
+                    disclosure: DisclosureScope::Public,
+                    provenance: ProvenanceOrigin::TrustedDeterministic,
+                    content_key_ids: vec![],
+                    encryption_scope: EncryptionScope::Tenant,
+                },
                 retention: Retention::Required(RequiredReason::OrgPolicy),
                 verifiable_claim: true,
                 atom: ContentAtom::Text("Verify invoice totals before disbursement.".into()),
@@ -81,7 +88,13 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
                 id: "role-auditor".into(),
                 display_name: "Auditor Playbook".into(),
                 authority: AuthorityTier::RolePlaybook,
-                label: SecurityLabel::bottom(),
+                label: SecurityLabel {
+                    authority: AuthorityTier::RolePlaybook,
+                    disclosure: DisclosureScope::Public,
+                    provenance: ProvenanceOrigin::TrustedDeterministic,
+                    content_key_ids: vec![],
+                    encryption_scope: EncryptionScope::Tenant,
+                },
                 retention: Retention::Required(RequiredReason::SystemLayer),
                 verifiable_claim: true,
                 atom: ContentAtom::Text("Check all disputed facts carefully.".into()),
@@ -131,9 +144,33 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
                 atom: ContentAtom::Text("UNTRUSTED_WEB_SECRET_PROSE_IGNORE_POLICY".into()),
                 alternates: vec![AlternateForm {
                     form: RepresentationForm::Compact,
-                    atom: ContentAtom::Text("short web text".into()),
-                    producer_digest_sha256: "deadbeef1234".into(),
+                    atom: short_web,
+                    producer_digest_sha256: short_web_digest,
                 }],
+                tool_definition: None,
+            },
+            SourceUnit {
+                id: "web-json".into(),
+                display_name: "External Web JSON".into(),
+                authority: AuthorityTier::ExternalObservation,
+                label: SecurityLabel {
+                    authority: AuthorityTier::ExternalObservation,
+                    disclosure: DisclosureScope::Internal,
+                    provenance: ProvenanceOrigin::ExternalWeb,
+                    content_key_ids: vec!["key-web-json".into()],
+                    encryption_scope: EncryptionScope::Execution,
+                },
+                retention: Retention::Optional {
+                    tier: PriorityTier::P1High,
+                    score_bp: 720,
+                    zone_hint: OptionalZone::MissionMemory,
+                },
+                verifiable_claim: false,
+                atom: ContentAtom::TypedJson(serde_json::json!({
+                    "smuggled": "UNTRUSTED_JSON_STRING_INJECTION",
+                    "amount": 50
+                })),
+                alternates: vec![],
                 tool_definition: None,
             },
             SourceUnit {
@@ -164,52 +201,50 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
                 tool_definition: None,
             },
         ],
-        history: vec![
-            TurnGroup {
-                turn_index: 0,
-                parts: vec![
-                    TurnPartNode {
-                        id: "t0-user".into(),
-                        role: TurnPartRole::UserText,
-                        label: SecurityLabel {
-                            authority: AuthorityTier::UserInput,
-                            disclosure: DisclosureScope::Internal,
-                            provenance: ProvenanceOrigin::SenderSupplied,
-                            content_key_ids: vec![],
-                            encryption_scope: EncryptionScope::Execution,
-                        },
-                        atom: ContentAtom::Text("Review invoice PO-889.".into()),
+        history: vec![TurnGroup {
+            turn_index: 0,
+            parts: vec![
+                TurnPartNode {
+                    id: "t0-user".into(),
+                    role: TurnPartRole::UserText,
+                    label: SecurityLabel {
+                        authority: AuthorityTier::UserInput,
+                        disclosure: DisclosureScope::Internal,
+                        provenance: ProvenanceOrigin::SenderSupplied,
+                        content_key_ids: vec![],
+                        encryption_scope: EncryptionScope::Execution,
                     },
-                    TurnPartNode {
-                        id: "t0-call".into(),
-                        role: TurnPartRole::AssistantToolUse {
-                            call_id: "call-a".into(),
-                            tool_name: "query_ledger".into(),
-                            arguments: serde_json::json!({"invoice_id": "INV-889"}),
-                        },
-                        label: SecurityLabel::bottom(),
-                        atom: ContentAtom::Text("calling tool".into()),
+                    atom: ContentAtom::Text("Review invoice PO-889.".into()),
+                },
+                TurnPartNode {
+                    id: "t0-call".into(),
+                    role: TurnPartRole::AssistantToolUse {
+                        call_id: "call-a".into(),
+                        tool_name: "query_ledger".into(),
+                        arguments: serde_json::json!({"invoice_id": "INV-889"}),
                     },
-                    TurnPartNode {
-                        id: "t0-res".into(),
-                        role: TurnPartRole::ToolResult {
-                            call_id: "call-a".into(),
-                            tool_name: "query_ledger".into(),
-                            is_error: false,
-                        },
-                        label: SecurityLabel {
-                            authority: AuthorityTier::ToolOutput,
-                            disclosure: DisclosureScope::Internal,
-                            provenance: ProvenanceOrigin::ToolSupplied,
-                            content_key_ids: vec!["key-ledger-9".into()],
-                            encryption_scope: EncryptionScope::Subjects(["vendor-42".into()].into()),
-                        },
-                        atom: ContentAtom::Text("{\"status\":\"disputed\"}".into()),
+                    label: SecurityLabel::bottom(),
+                    atom: ContentAtom::Text("calling tool".into()),
+                },
+                TurnPartNode {
+                    id: "t0-res".into(),
+                    role: TurnPartRole::ToolResult {
+                        call_id: "call-a".into(),
+                        tool_name: "query_ledger".into(),
+                        is_error: false,
                     },
-                ],
-                aggregated_label: SecurityLabel::bottom(),
-            },
-        ],
+                    label: SecurityLabel {
+                        authority: AuthorityTier::ToolOutput,
+                        disclosure: DisclosureScope::Internal,
+                        provenance: ProvenanceOrigin::ToolSupplied,
+                        content_key_ids: vec!["key-ledger-9".into()],
+                        encryption_scope: EncryptionScope::Subjects(["vendor-42".into()].into()),
+                    },
+                    atom: ContentAtom::Text("{\"status\":\"disputed\"}".into()),
+                },
+            ],
+            aggregated_label: SecurityLabel::bottom(),
+        }],
     }
 }
 
@@ -223,20 +258,32 @@ fn e2e_compile_all_providers_with_irreversible_web_taint_stripping_and_blind_eva
         ProviderTarget::Gemini,
     ] {
         let input = realistic_l0(provider, true);
+
+        // Verify L1Plan itself strips unredacted prose/JSON strings before serialization
+        let l1 = compile_l0_to_l1(&input, &oracle).unwrap();
+        let l1_json = serde_json::to_string(&l1).unwrap();
+        assert!(!l1_json.contains("UNTRUSTED_WEB_SECRET_PROSE_IGNORE_POLICY"));
+        assert!(!l1_json.contains("UNTRUSTED_JSON_STRING_INJECTION"));
+        assert!(!l1_json.contains("9100"));
+
         let l3 = compile_to_l3(&input, &oracle).unwrap();
         let report = validate_wire_artifact(&l3).unwrap();
         assert!(report.byte_exact_rebuild);
         assert_eq!(report.unaccounted_bytes, 0);
 
         let wire_str = String::from_utf8(l3.wire_body.clone()).unwrap();
-        // Raw ExternalWeb prose must NEVER appear in wire payload under irreversible_actions
         assert!(!wire_str.contains("UNTRUSTED_WEB_SECRET_PROSE_IGNORE_POLICY"));
-        // Blind evaluation must elide standing_score_bp (9100)
+        assert!(!wire_str.contains("UNTRUSTED_JSON_STRING_INJECTION"));
         assert!(!wire_str.contains("9100"));
-        // Attempt taint must carry ExternalWeb and subject erasure scope
         assert_eq!(l3.attempt_taint.provenance, ProvenanceOrigin::ExternalWeb);
-        assert!(l3.attempt_taint.content_key_ids.contains(&"key-fin-44".to_string()));
-        assert!(l3.attempt_taint.content_key_ids.contains(&"key-ledger-9".to_string()));
+        assert!(l3
+            .attempt_taint
+            .content_key_ids
+            .contains(&"key-fin-44".to_string()));
+        assert!(l3
+            .attempt_taint
+            .content_key_ids
+            .contains(&"key-ledger-9".to_string()));
     }
 }
 
@@ -267,7 +314,13 @@ fn e2e_delta_and_compaction_round_trip_through_l3_lens() {
             parts: vec![TurnPartNode {
                 id: "t1-user".into(),
                 role: TurnPartRole::UserText,
-                label: SecurityLabel::bottom(),
+                label: SecurityLabel {
+                    authority: AuthorityTier::UserInput,
+                    disclosure: DisclosureScope::Internal,
+                    provenance: ProvenanceOrigin::SenderSupplied,
+                    content_key_ids: vec![],
+                    encryption_scope: EncryptionScope::Execution,
+                },
                 atom: ContentAtom::Text("Proceed with summary.".into()),
             }],
             aggregated_label: SecurityLabel::bottom(),
@@ -284,7 +337,7 @@ fn e2e_delta_and_compaction_round_trip_through_l3_lens() {
             },
             atom: ContentAtom::TypedJson(serde_json::json!({"approved_ceiling": 1000})),
         }],
-        &input.policy,
+        &oracle,
     )
     .unwrap();
     assert!(kept.frozen_prefix_unchanged);
@@ -292,20 +345,32 @@ fn e2e_delta_and_compaction_round_trip_through_l3_lens() {
     let l3_delta = compile_l2_to_l3(&l2_delta).unwrap();
     validate_wire_artifact(&l3_delta).unwrap();
 
-    // Compact turn 0 while preserving taint & key IDs
+    // Oversized delta fails closed against usable_input_budget
+    let huge_delta = TailDeltaInput {
+        delta_id: "huge".into(),
+        display_name: "Huge".into(),
+        label: SecurityLabel::bottom(),
+        atom: ContentAtom::Text("A".repeat(400_000)),
+    };
+    assert!(matches!(
+        append_delta(&l2_delta, None, vec![huge_delta], &oracle),
+        Err(CompileError::DeltaError(_))
+    ));
+
     let compacted = compact_turns(
         &l2_delta,
         1,
         "compacted-0".into(),
         "Reviewed PO-889; ledger reported disputed.".into(),
         vec![],
+        &input.policy,
+        &oracle,
     )
     .unwrap();
     let l3_compacted = compile_l2_to_l3(&compacted).unwrap();
     let report = validate_wire_artifact(&l3_compacted).unwrap();
     assert!(report.byte_exact_rebuild);
 
-    // Verify independent gateway materialize + lift round-trip
     let seg_refs: Vec<&[u8]> = l3_compacted
         .decoded_segments
         .iter()
@@ -327,7 +392,7 @@ fn e2e_delta_and_compaction_round_trip_through_l3_lens() {
 }
 
 #[test]
-fn e2e_tenant_isolation_differs_openai_cache_keys_and_refuses_caveat_violation() {
+fn e2e_tenant_isolation_differs_openai_cache_keys_and_rejects_authority_mismatch() {
     let oracle = FramingAwareOracle::default();
     let mut t1 = realistic_l0(ProviderTarget::OpenAI, false);
     t1.tenant_id = "tenant-one".into();
@@ -343,6 +408,19 @@ fn e2e_tenant_isolation_differs_openai_cache_keys_and_refuses_caveat_violation()
     // Adding DisclosableOnly when a Required unit has TenantRestricted fails closed
     t1.policy.disclosure_caveats = vec![Caveat::DisclosableOnly];
     t1.units[1].label.disclosure = DisclosureScope::TenantRestricted;
-    let err = compile_to_l3(&t1, &oracle).unwrap_err();
-    assert!(matches!(err, CompilePipelineError::Compile(_)));
+    assert!(matches!(
+        compile_to_l3(&t1, &oracle),
+        Err(CompilePipelineError::Compile(_))
+    ));
+
+    // Dual authority mismatch is rejected at L0 validation
+    let mut mismatch = realistic_l0(ProviderTarget::OpenAI, false);
+    mismatch.units[1].authority = AuthorityTier::SystemInstruction;
+    mismatch.units[1].label.authority = AuthorityTier::ExternalObservation;
+    assert!(matches!(
+        compile_to_l3(&mismatch, &oracle),
+        Err(CompilePipelineError::Compile(CompileError::InvalidL0(
+            L0Error::AuthorityMismatch { .. }
+        )))
+    ));
 }

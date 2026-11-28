@@ -1,24 +1,28 @@
 //! L2: Explicit 6-zone monotonic prefix layout, injective escaping,
 //! pure `append_delta`, and `TurnGroup` compaction with taint-join preservation.
 
-use crate::ifc::{evaluate_ifc, project_atom, AtomClass, IfcDecision, IfcRefusalReason, RetentionClass};
-use crate::l0::{
-    canonicalize_json_value, sha256_hex, validate_turn_group, AttemptPolicy, AuthorityTier,
-    ContentAtom, FactStatus, ProvenanceOrigin, RepresentationForm, SecurityLabel,
-    TargetModelSpec, ToolDefinition, TurnGroup, TurnPartRole,
+use crate::ifc::{
+    evaluate_ifc, project_atom, AtomClass, IfcDecision, IfcRefusalReason, RetentionClass,
 };
-use crate::l1::{CompileError, L1Plan};
+use crate::l0::{
+    canonicalize_json_value, sha256_hex, validate_turn_group_with_seen, AttemptPolicy,
+    AuthorityTier, ContentAtom, FactBlock, FactStatus, ProvenanceOrigin, RepresentationForm,
+    SecurityLabel, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartRole,
+};
+use crate::l1::{CompileError, L1Plan, MeasureOracle};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Immutable tenant-isolation block placed in Zone 1 ahead of shared instructions/facts.
+/// Uses hashed tenant identity and excludes per-execution IDs so prompt-cache prefixes
+/// survive across runs for the same tenant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantIsolationHeader {
-    pub tenant_id: String,
-    pub execution_id: String,
+    pub tenant_hash: String,
     pub scope_digest: String,
 }
 
-/// Zone 0: Attempt-frozen tool definition segment.
+/// Zone 0: Attempt-frozen tool definition segment (`TrustedDeterministic` only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolSegment {
     pub unit_id: String,
@@ -26,7 +30,7 @@ pub struct ToolSegment {
     pub label: SecurityLabel,
 }
 
-/// Zone 1: Organization or tenant policy segment.
+/// Zone 1: Organization or tenant policy segment (`TrustedDeterministic` only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicySegment {
     pub unit_id: String,
@@ -35,7 +39,7 @@ pub struct PolicySegment {
     pub label: SecurityLabel,
 }
 
-/// Zone 2: Trusted role identity or playbook instruction segment.
+/// Zone 2: Trusted role identity or playbook instruction segment (`TrustedDeterministic` only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstructionSegment {
     pub unit_id: String,
@@ -44,7 +48,7 @@ pub struct InstructionSegment {
     pub label: SecurityLabel,
 }
 
-/// Zone 3: Frozen authoritative fact segment.
+/// Zone 3: Frozen authoritative fact segment (`TrustedDeterministic` only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactSegment {
     pub unit_id: String,
@@ -54,9 +58,20 @@ pub struct FactSegment {
     pub rendered_text: String,
     pub form: RepresentationForm,
     pub label: SecurityLabel,
+    pub atom: ContentAtom,
 }
 
-/// Zone 4: Mission, memory, or task data segment wrapped via injective escaping.
+/// Input candidate for fact reconciliation during `compact_turns`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactSegmentInput {
+    pub unit_id: String,
+    pub display_name: String,
+    pub fact: FactBlock,
+    pub label: SecurityLabel,
+    pub required: bool,
+}
+
+/// Zone 4: Mission, memory, or untrusted/sender/tool/web data wrapped via injective escaping.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataSegment {
     pub unit_id: String,
@@ -66,6 +81,7 @@ pub struct DataSegment {
     pub form: RepresentationForm,
     pub is_json: bool,
     pub label: SecurityLabel,
+    pub atom: ContentAtom,
 }
 
 /// A lowered part inside an atomic `LoweredTurnGroup`.
@@ -75,6 +91,7 @@ pub struct LoweredTurnPart {
     pub role: TurnPartRole,
     pub rendered_content: String,
     pub label: SecurityLabel,
+    pub atom: ContentAtom,
 }
 
 /// Zone 5 atomic conversation turn preserving tool-call/result pairing.
@@ -83,6 +100,7 @@ pub struct LoweredTurnGroup {
     pub turn_index: u32,
     pub parts: Vec<LoweredTurnPart>,
     pub aggregated_label: SecurityLabel,
+    pub original_turn: TurnGroup,
 }
 
 /// Input delta item supplied to `append_delta`.
@@ -101,13 +119,44 @@ pub struct TailDelta {
     pub display_name: String,
     pub rendered_content: String,
     pub label: SecurityLabel,
+    pub atom: ContentAtom,
 }
 
-/// Zone 5: Append-only conversation turns and incremental tail deltas.
+/// Chronological entry in Zone 5 preserving exact interleaved order of turns and deltas.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TailEntry {
+    Turn(LoweredTurnGroup),
+    Delta(TailDelta),
+}
+
+/// Zone 5: Append-only chronological sequence of turns and tail deltas.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryAndTailZone {
-    pub turns: Vec<LoweredTurnGroup>,
-    pub deltas: Vec<TailDelta>,
+    pub entries: Vec<TailEntry>,
+}
+
+impl HistoryAndTailZone {
+    pub fn turns(&self) -> impl Iterator<Item = &LoweredTurnGroup> {
+        self.entries.iter().filter_map(|e| match e {
+            TailEntry::Turn(t) => Some(t),
+            TailEntry::Delta(_) => None,
+        })
+    }
+
+    pub fn deltas(&self) -> impl Iterator<Item = &TailDelta> {
+        self.entries.iter().filter_map(|e| match e {
+            TailEntry::Delta(d) => Some(d),
+            TailEntry::Turn(_) => None,
+        })
+    }
+
+    pub fn turn_count(&self) -> usize {
+        self.turns().count()
+    }
+
+    pub fn delta_count(&self) -> usize {
+        self.deltas().count()
+    }
 }
 
 /// Content-level candidate prompt-cache breakpoint anchor.
@@ -120,16 +169,22 @@ pub struct PrefixAnchor {
 
 /// Typed 6-zone monotonic prefix layout (L2).
 ///
-/// Zone ordering is structurally enforced:
-/// - Zone 0: Tool catalog (`zone0_tool_catalog`)
-/// - Zone 1: Org/tenant isolation + policy (`zone1_tenant_header`, `zone1_tenant_policy`)
-/// - Zone 2: Role & playbook instructions (`zone2_role_playbook`)
-/// - Zone 3: Frozen authoritative facts (`zone3_frozen_facts`)
-/// - Zone 4: Mission, memory & task data (`zone4_mission_memory`)
-/// - Zone 5: Append-only turn history & tail deltas (`zone5_history_and_deltas`)
+/// Zone ordering and trust invariants:
+/// - Zone 0: Tool catalog (`TrustedDeterministic` only)
+/// - Zone 1: Org/tenant isolation header + policy (`TrustedDeterministic` only)
+/// - Zone 2: Role & playbook instructions (`TrustedDeterministic` only)
+/// - Zone 3: Frozen authoritative facts (`TrustedDeterministic` only)
+/// - Zone 4: Mission, memory & all `SenderSupplied`/`ToolSupplied`/`ExternalWeb` data
+/// - Zone 5: Chronological append-only turn history & tail deltas
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L2Layout {
     pub target_model: TargetModelSpec,
+    pub tenant_id: String,
+    pub execution_id: String,
+    pub policy: AttemptPolicy,
+    pub usable_input_budget: u32,
+    pub prefix_tokens_used: u32,
+    pub tail_tokens_used: u32,
     pub attempt_taint: SecurityLabel,
     pub zone0_tool_catalog: Vec<ToolSegment>,
     pub zone1_tenant_header: TenantIsolationHeader,
@@ -146,10 +201,11 @@ pub struct L2Layout {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptPrefixReport {
     pub kept_zones: u8,
-    pub kept_turns: usize,
+    pub kept_entries: usize,
     pub prior_prefix_digest: String,
     pub new_prefix_digest: String,
     pub frozen_prefix_unchanged: bool,
+    pub omitted_deltas: Vec<String>,
 }
 
 /// Injectively escapes XML-significant characters so untrusted data can never break out
@@ -173,7 +229,9 @@ pub fn escape_xml_text(input: &str) -> String {
 pub fn escape_marked_data(unit_id: &str, provenance: ProvenanceOrigin, payload: &str) -> String {
     let id_esc = escape_xml_text(unit_id);
     let body_esc = escape_xml_text(payload);
-    format!("<retrieved-data id=\"{id_esc}\" provenance=\"{provenance:?}\">{body_esc}</retrieved-data>")
+    format!(
+        "<retrieved-data id=\"{id_esc}\" provenance=\"{provenance:?}\">{body_esc}</retrieved-data>"
+    )
 }
 
 fn render_atom_payload(atom: &ContentAtom) -> Result<(String, bool), CompileError> {
@@ -181,8 +239,8 @@ fn render_atom_payload(atom: &ContentAtom) -> Result<(String, bool), CompileErro
         ContentAtom::Text(s) => Ok((s.clone(), false)),
         ContentAtom::TypedJson(v) => Ok((canonicalize_json_value(v)?, true)),
         ContentAtom::Fact(fb) => {
-            let v = serde_json::to_value(fb)
-                .map_err(|e| CompileError::DeltaError(e.to_string()))?;
+            let v =
+                serde_json::to_value(fb).map_err(|e| CompileError::DeltaError(e.to_string()))?;
             Ok((canonicalize_json_value(&v)?, true))
         }
         ContentAtom::MediaRef {
@@ -242,7 +300,7 @@ fn compute_breakpoints(
     z2: &[InstructionSegment],
     z3: &[FactSegment],
     z4: &[DataSegment],
-    turns: &[LoweredTurnGroup],
+    entries: &[TailEntry],
 ) -> Result<Vec<PrefixAnchor>, CompileError> {
     let mut anchors = Vec::new();
     if !z0.is_empty() {
@@ -277,26 +335,30 @@ fn compute_breakpoints(
             anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
         });
     }
-    if turns.len() > 1 {
-        let prefix_turns = &turns[..turns.len() - 1];
-        let v = serde_json::to_value(prefix_turns)
+    if entries.len() > 1 {
+        let prefix_entries = &entries[..entries.len() - 1];
+        let v = serde_json::to_value(prefix_entries)
             .map_err(|e| CompileError::DeltaError(e.to_string()))?;
         anchors.push(PrefixAnchor {
             zone_index: 5,
-            segment_count: prefix_turns.len(),
+            segment_count: prefix_entries.len(),
             anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
         });
     }
     Ok(anchors)
 }
 
-fn lower_turn_group(group: &TurnGroup) -> Result<LoweredTurnGroup, CompileError> {
-    validate_turn_group(group)?;
+fn lower_turn_group(
+    group: &TurnGroup,
+    seen_call_ids: &mut HashSet<String>,
+) -> Result<LoweredTurnGroup, CompileError> {
+    validate_turn_group_with_seen(group, seen_call_ids)?;
     let mut parts = Vec::with_capacity(group.parts.len());
     for part in &group.parts {
         let (raw_payload, _) = render_atom_payload(&part.atom)?;
         let rendered_content = match (&part.role, part.label.provenance) {
-            (TurnPartRole::ToolResult { .. }, _) | (_, ProvenanceOrigin::ExternalWeb | ProvenanceOrigin::ToolSupplied) => {
+            (TurnPartRole::ToolResult { .. }, _)
+            | (_, ProvenanceOrigin::ExternalWeb | ProvenanceOrigin::ToolSupplied) => {
                 escape_marked_data(&part.id, part.label.provenance, &raw_payload)
             }
             _ => raw_payload,
@@ -306,13 +368,115 @@ fn lower_turn_group(group: &TurnGroup) -> Result<LoweredTurnGroup, CompileError>
             role: part.role.clone(),
             rendered_content,
             label: part.label.normalized(),
+            atom: part.atom.clone(),
         });
     }
     Ok(LoweredTurnGroup {
         turn_index: group.turn_index,
         parts,
         aggregated_label: group.recompute_aggregated_label(),
+        original_turn: group.clone(),
     })
+}
+
+fn collect_existing_call_ids(entries: &[TailEntry]) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for entry in entries {
+        if let TailEntry::Turn(turn) = entry {
+            for part in &turn.parts {
+                if let TurnPartRole::AssistantToolUse { call_id, .. } = &part.role {
+                    ids.insert(call_id.clone());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn measure_prefix_tokens(
+    target: &TargetModelSpec,
+    z0: &[ToolSegment],
+    z1_pol: &[PolicySegment],
+    z2: &[InstructionSegment],
+    z3: &[FactSegment],
+    z4: &[DataSegment],
+    oracle: &dyn MeasureOracle,
+) -> Result<u32, CompileError> {
+    let mut total = u64::from(oracle.measure_fixed_overhead(target));
+    for t in z0 {
+        let atom = ContentAtom::Text(t.tool.description.clone());
+        total = total
+            .checked_add(u64::from(oracle.measure_unit(
+                &atom,
+                &t.tool.name,
+                Some(&t.tool),
+                t.label.provenance,
+            )))
+            .ok_or_else(|| CompileError::CompactionError("prefix token overflow".into()))?;
+    }
+    for p in z1_pol {
+        let atom = ContentAtom::Text(p.content.clone());
+        total = total
+            .checked_add(u64::from(oracle.measure_unit(
+                &atom,
+                &p.display_name,
+                None,
+                p.label.provenance,
+            )))
+            .ok_or_else(|| CompileError::CompactionError("prefix token overflow".into()))?;
+    }
+    for r in z2 {
+        let atom = ContentAtom::Text(r.content.clone());
+        total = total
+            .checked_add(u64::from(oracle.measure_unit(
+                &atom,
+                &r.display_name,
+                None,
+                r.label.provenance,
+            )))
+            .ok_or_else(|| CompileError::CompactionError("prefix token overflow".into()))?;
+    }
+    for f in z3 {
+        total = total
+            .checked_add(u64::from(oracle.measure_unit(
+                &f.atom,
+                &f.display_name,
+                None,
+                f.label.provenance,
+            )))
+            .ok_or_else(|| CompileError::CompactionError("prefix token overflow".into()))?;
+    }
+    for d in z4 {
+        total = total
+            .checked_add(u64::from(oracle.measure_unit(
+                &d.atom,
+                &d.display_name,
+                None,
+                d.label.provenance,
+            )))
+            .ok_or_else(|| CompileError::CompactionError("prefix token overflow".into()))?;
+    }
+    u32::try_from(total)
+        .map_err(|_| CompileError::CompactionError("prefix token sum exceeds u32".into()))
+}
+
+fn measure_tail_tokens(
+    entries: &[TailEntry],
+    oracle: &dyn MeasureOracle,
+) -> Result<u32, CompileError> {
+    let mut total = 0u64;
+    for entry in entries {
+        let cost = match entry {
+            TailEntry::Turn(t) => oracle.measure_turn(&t.original_turn),
+            TailEntry::Delta(d) => {
+                oracle.measure_unit(&d.atom, &d.display_name, None, d.label.provenance)
+            }
+        };
+        total = total
+            .checked_add(u64::from(cost))
+            .ok_or_else(|| CompileError::DeltaError("tail token sum overflow".into()))?;
+    }
+    u32::try_from(total).map_err(|_| CompileError::DeltaError("tail token sum exceeds u32".into()))
 }
 
 /// Lowers an admitted and budgeted `L1Plan` into the monotonic 6-zone `L2Layout`.
@@ -323,59 +487,74 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
     let mut zone3_frozen_facts = Vec::new();
     let mut zone4_mission_memory = Vec::new();
 
-    let scope_digest = sha256_hex(format!("{}:{}", plan.tenant_id, plan.execution_id).as_bytes());
+    let tenant_hash = sha256_hex(plan.tenant_id.as_bytes());
+    let scope_digest = sha256_hex(
+        format!(
+            "tenant:{}:model:{}",
+            tenant_hash, plan.target_model.model_id
+        )
+        .as_bytes(),
+    );
     let zone1_tenant_header = TenantIsolationHeader {
-        tenant_id: plan.tenant_id.clone(),
-        execution_id: plan.execution_id.clone(),
+        tenant_hash,
         scope_digest,
     };
 
+    let mut prefix_units_cost = u64::from(plan.budget.fixed_overhead);
+
     for item in &plan.admitted_units {
-        let unit = &item.unit;
-        if let Some(tool) = &unit.tool_definition {
+        prefix_units_cost = prefix_units_cost.saturating_add(u64::from(item.token_cost));
+
+        let is_trusted_deterministic =
+            item.label.provenance == ProvenanceOrigin::TrustedDeterministic;
+        if let Some(tool) = &item.effective_tool {
+            if !is_trusted_deterministic {
+                return Err(CompileError::RequiredRefusedByPolicy {
+                    unit_id: item.unit_id.clone(),
+                    reason: IfcRefusalReason::UntrustedToolDefinition,
+                });
+            }
             zone0_tool_catalog.push(ToolSegment {
-                unit_id: unit.id.clone(),
+                unit_id: item.unit_id.clone(),
                 tool: tool.clone(),
-                label: unit.label.normalized(),
+                label: item.label.normalized(),
             });
             continue;
         }
 
         let (payload, is_json) = render_atom_payload(&item.effective_atom)?;
-        let is_untrusted_source = matches!(
-            unit.label.provenance,
-            ProvenanceOrigin::ToolSupplied | ProvenanceOrigin::ExternalWeb
-        );
 
-        // Enforce strict separation: untrusted sources can NEVER enter trusted instruction/fact zones.
-        if is_untrusted_source {
+        // Zones 1-3 accept STRICTLY ProvenanceOrigin::TrustedDeterministic.
+        // SenderSupplied, ToolSupplied, and ExternalWeb unconditionally enter Zone 4.
+        if !is_trusted_deterministic {
             zone4_mission_memory.push(DataSegment {
-                unit_id: unit.id.clone(),
-                display_name: unit.display_name.clone(),
-                escaped_xml: escape_marked_data(&unit.id, unit.label.provenance, &payload),
+                unit_id: item.unit_id.clone(),
+                display_name: item.display_name.clone(),
+                escaped_xml: escape_marked_data(&item.unit_id, item.label.provenance, &payload),
                 raw_payload: payload,
                 form: item.selected_form,
                 is_json,
-                label: unit.label.normalized(),
+                label: item.label.normalized(),
+                atom: item.effective_atom.clone(),
             });
             continue;
         }
 
-        match unit.authority {
+        match item.label.authority {
             AuthorityTier::OrgPolicy => {
                 zone1_tenant_policy.push(PolicySegment {
-                    unit_id: unit.id.clone(),
-                    display_name: unit.display_name.clone(),
+                    unit_id: item.unit_id.clone(),
+                    display_name: item.display_name.clone(),
                     content: payload,
-                    label: unit.label.normalized(),
+                    label: item.label.normalized(),
                 });
             }
             AuthorityTier::SystemInstruction | AuthorityTier::RolePlaybook => {
                 zone2_role_playbook.push(InstructionSegment {
-                    unit_id: unit.id.clone(),
-                    display_name: unit.display_name.clone(),
+                    unit_id: item.unit_id.clone(),
+                    display_name: item.display_name.clone(),
                     content: payload,
-                    label: unit.label.normalized(),
+                    label: item.label.normalized(),
                 });
             }
             AuthorityTier::AuthoritativeFact => {
@@ -383,40 +562,45 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
                     ContentAtom::Fact(fb) => (
                         fb.fact_id.clone(),
                         fb.status,
-                        format!(
-                            "[FACT {} ({:?})] {}",
-                            fb.fact_id, fb.status, fb.statement
-                        ),
+                        format!("[FACT {} ({:?})] {}", fb.fact_id, fb.status, fb.statement),
                     ),
-                    _ => (unit.id.clone(), FactStatus::Verified, payload),
+                    _ => (item.unit_id.clone(), FactStatus::Verified, payload),
                 };
                 zone3_frozen_facts.push(FactSegment {
-                    unit_id: unit.id.clone(),
-                    display_name: unit.display_name.clone(),
+                    unit_id: item.unit_id.clone(),
+                    display_name: item.display_name.clone(),
                     fact_id,
                     status,
                     rendered_text,
                     form: item.selected_form,
-                    label: unit.label.normalized(),
+                    label: item.label.normalized(),
+                    atom: item.effective_atom.clone(),
                 });
             }
             _ => {
                 zone4_mission_memory.push(DataSegment {
-                    unit_id: unit.id.clone(),
-                    display_name: unit.display_name.clone(),
-                    escaped_xml: escape_marked_data(&unit.id, unit.label.provenance, &payload),
+                    unit_id: item.unit_id.clone(),
+                    display_name: item.display_name.clone(),
+                    escaped_xml: escape_marked_data(&item.unit_id, item.label.provenance, &payload),
                     raw_payload: payload,
                     form: item.selected_form,
                     is_json,
-                    label: unit.label.normalized(),
+                    label: item.label.normalized(),
+                    atom: item.effective_atom.clone(),
                 });
             }
         }
     }
 
-    let mut turns = Vec::with_capacity(plan.admitted_turns.len());
+    let mut seen_calls = HashSet::new();
+    let mut entries = Vec::with_capacity(plan.admitted_turns.len());
+    let mut tail_tokens_sum = 0u64;
     for t in &plan.admitted_turns {
-        turns.push(lower_turn_group(&t.group)?);
+        tail_tokens_sum = tail_tokens_sum.saturating_add(u64::from(t.token_cost));
+        entries.push(TailEntry::Turn(lower_turn_group(
+            &t.group,
+            &mut seen_calls,
+        )?));
     }
 
     let frozen_prefix_digest = compute_frozen_prefix_digest(
@@ -434,11 +618,17 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         &zone2_role_playbook,
         &zone3_frozen_facts,
         &zone4_mission_memory,
-        &turns,
+        &entries,
     )?;
 
     Ok(L2Layout {
         target_model: plan.target_model.clone(),
+        tenant_id: plan.tenant_id.clone(),
+        execution_id: plan.execution_id.clone(),
+        policy: plan.policy.clone(),
+        usable_input_budget: plan.budget.usable_input_budget,
+        prefix_tokens_used: u32::try_from(prefix_units_cost).unwrap_or(u32::MAX),
+        tail_tokens_used: u32::try_from(tail_tokens_sum).unwrap_or(u32::MAX),
         attempt_taint: plan.attempt_taint.normalized(),
         zone0_tool_catalog,
         zone1_tenant_header,
@@ -446,34 +636,34 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         zone2_role_playbook,
         zone3_frozen_facts,
         zone4_mission_memory,
-        zone5_history_and_deltas: HistoryAndTailZone {
-            turns,
-            deltas: Vec::new(),
-        },
+        zone5_history_and_deltas: HistoryAndTailZone { entries },
         frozen_prefix_digest,
         cache_breakpoints,
     })
 }
 
-/// Pure incremental Zone-5 transition appending an optional new `TurnGroup` and state deltas
-/// without mutating Zones 0-4.
+/// Pure incremental Zone-5 transition appending an optional new `TurnGroup` and chronological
+/// state deltas without mutating Zones 0-4, while enforcing IFC and input budget headroom.
 pub fn append_delta(
     prior: &L2Layout,
     new_turn: Option<TurnGroup>,
     state_deltas: Vec<TailDeltaInput>,
-    policy: &AttemptPolicy,
+    oracle: &dyn MeasureOracle,
 ) -> Result<(L2Layout, KeptPrefixReport), CompileError> {
     let mut next = prior.clone();
+    let policy = &prior.policy;
+    let mut seen_call_ids = collect_existing_call_ids(&next.zone5_history_and_deltas.entries);
+    let mut omitted_deltas = Vec::new();
 
     if let Some(turn) = new_turn {
-        validate_turn_group(&turn)?;
+        validate_turn_group_with_seen(&turn, &mut seen_call_ids)?;
         let mut projected_parts = Vec::with_capacity(turn.parts.len());
         let mut group_label = turn.aggregated_label.normalized();
         for part in &turn.parts {
             let decision = evaluate_ifc(
                 policy,
                 &part.label,
-                AtomClass::from_atom(&part.atom),
+                AtomClass::from_atom(&part.atom, false),
                 RetentionClass::Required,
             );
             match decision {
@@ -502,21 +692,24 @@ pub fn append_delta(
             parts: projected_parts,
             aggregated_label: group_label,
         };
-        let lowered = lower_turn_group(&projected_turn)?;
+        let mut fresh_seen = collect_existing_call_ids(&next.zone5_history_and_deltas.entries);
+        let lowered = lower_turn_group(&projected_turn, &mut fresh_seen)?;
         next.attempt_taint = next.attempt_taint.join(&lowered.aggregated_label);
-        next.zone5_history_and_deltas.turns.push(lowered);
+        next.zone5_history_and_deltas
+            .entries
+            .push(TailEntry::Turn(lowered));
     }
 
     for delta in state_deltas {
         let decision = evaluate_ifc(
             policy,
             &delta.label,
-            AtomClass::from_atom(&delta.atom),
+            AtomClass::from_atom(&delta.atom, false),
             RetentionClass::Optional,
         );
         match decision {
             IfcDecision::Omit(_) => {
-                // Skip optional delta blocked by disclosure caveats
+                omitted_deltas.push(delta.delta_id);
                 continue;
             }
             IfcDecision::RefuseRequired(reason) => {
@@ -526,19 +719,35 @@ pub fn append_delta(
                 });
             }
             _ => {
-                let effective = project_atom(&delta.atom, &delta.delta_id, &delta.display_name, decision);
+                let effective =
+                    project_atom(&delta.atom, &delta.delta_id, &delta.display_name, decision);
                 let (raw, _) = render_atom_payload(&effective)?;
-                let rendered_content = escape_marked_data(&delta.delta_id, delta.label.provenance, &raw);
+                let rendered_content =
+                    escape_marked_data(&delta.delta_id, delta.label.provenance, &raw);
                 next.attempt_taint = next.attempt_taint.join(&delta.label);
-                next.zone5_history_and_deltas.deltas.push(TailDelta {
-                    delta_id: delta.delta_id,
-                    display_name: delta.display_name,
-                    rendered_content,
-                    label: delta.label.normalized(),
-                });
+                next.zone5_history_and_deltas
+                    .entries
+                    .push(TailEntry::Delta(TailDelta {
+                        delta_id: delta.delta_id,
+                        display_name: delta.display_name,
+                        rendered_content,
+                        label: delta.label.normalized(),
+                        atom: effective,
+                    }));
             }
         }
     }
+
+    // Re-check total budget after delta addition
+    let new_tail_tokens = measure_tail_tokens(&next.zone5_history_and_deltas.entries, oracle)?;
+    let total_used = u64::from(next.prefix_tokens_used) + u64::from(new_tail_tokens);
+    if total_used > u64::from(next.usable_input_budget) {
+        return Err(CompileError::DeltaError(format!(
+            "delta transition requires {total_used} tokens, exceeding usable budget {}",
+            next.usable_input_budget
+        )));
+    }
+    next.tail_tokens_used = new_tail_tokens;
 
     let new_prefix_digest = compute_frozen_prefix_digest(
         &next.zone0_tool_catalog,
@@ -555,74 +764,225 @@ pub fn append_delta(
         &next.zone2_role_playbook,
         &next.zone3_frozen_facts,
         &next.zone4_mission_memory,
-        &next.zone5_history_and_deltas.turns,
+        &next.zone5_history_and_deltas.entries,
     )?;
 
     let report = KeptPrefixReport {
         kept_zones: 5,
-        kept_turns: prior.zone5_history_and_deltas.turns.len(),
+        kept_entries: prior.zone5_history_and_deltas.entries.len(),
         prior_prefix_digest: prior.frozen_prefix_digest.clone(),
         new_prefix_digest,
         frozen_prefix_unchanged: prior.frozen_prefix_digest == next.frozen_prefix_digest,
+        omitted_deltas,
     };
 
     Ok((next, report))
 }
 
-/// Compacts `compact_count` leading `TurnGroup`s at an exact group boundary, folding
-/// `SecurityLabel::join` over all compacted turns and reconciled deltas so taint and
-/// `content_key_ids` can never wash off.
+/// Compacts `compact_count` leading `TurnGroup`s (and any interleaved deltas up to that
+/// group boundary) into a single taint-preserving summary turn, applying `evaluate_ifc` +
+/// `project_atom` to both the summary text and all `reconciled_facts`, and re-checking budget.
 pub fn compact_turns(
     prior: &L2Layout,
     compact_count: usize,
     summary_id: String,
     summary_text: String,
-    reconciled_facts: Vec<FactSegment>,
+    reconciled_facts: Vec<FactSegmentInput>,
+    policy: &AttemptPolicy,
+    oracle: &dyn MeasureOracle,
 ) -> Result<L2Layout, CompileError> {
-    let total_turns = prior.zone5_history_and_deltas.turns.len();
+    let total_turns = prior.zone5_history_and_deltas.turn_count();
     if compact_count == 0 || compact_count > total_turns {
         return Err(CompileError::CompactionError(format!(
             "compact_count ({compact_count}) must be within 1..={total_turns}"
         )));
     }
 
-    let (compacted_slice, remaining_slice) = prior.zone5_history_and_deltas.turns.split_at(compact_count);
+    // Locate the exact entry index right after the `compact_count`-th `Turn`.
+    let mut turns_seen = 0usize;
+    let mut split_idx = 0usize;
+    for (idx, entry) in prior.zone5_history_and_deltas.entries.iter().enumerate() {
+        if matches!(entry, TailEntry::Turn(_)) {
+            turns_seen += 1;
+            if turns_seen == compact_count {
+                split_idx = idx + 1;
+                break;
+            }
+        }
+    }
 
-    // Supremum join over all compacted TurnGroups and reconciled tail deltas
+    let (compacted_slice, remaining_slice) =
+        prior.zone5_history_and_deltas.entries.split_at(split_idx);
+
     let mut compacted_label = SecurityLabel::bottom();
-    for t in compacted_slice {
-        compacted_label = compacted_label.join(&t.aggregated_label);
-    }
-    for d in &prior.zone5_history_and_deltas.deltas {
-        compacted_label = compacted_label.join(&d.label);
+    let mut first_turn_index = 0u32;
+    let mut found_first_turn = false;
+    for entry in compacted_slice {
+        match entry {
+            TailEntry::Turn(t) => {
+                if !found_first_turn {
+                    first_turn_index = t.turn_index;
+                    found_first_turn = true;
+                }
+                compacted_label = compacted_label.join(&t.aggregated_label);
+            }
+            TailEntry::Delta(d) => {
+                compacted_label = compacted_label.join(&d.label);
+            }
+        }
     }
 
-    let summary_group = LoweredTurnGroup {
-        turn_index: compacted_slice[0].turn_index,
-        parts: vec![LoweredTurnPart {
-            part_id: summary_id.clone(),
+    // Enforce IFC on summary_text using the joined compacted_label so ExternalWeb taint
+    // cannot launder back into unredacted prose under irreversible_actions.
+    let summary_decision = evaluate_ifc(
+        policy,
+        &compacted_label,
+        AtomClass::FreeText,
+        RetentionClass::Required,
+    );
+    match summary_decision {
+        IfcDecision::RefuseRequired(reason) => {
+            return Err(CompileError::RequiredRefusedByPolicy {
+                unit_id: summary_id,
+                reason,
+            });
+        }
+        IfcDecision::Omit(_) => {
+            return Err(CompileError::RequiredRefusedByPolicy {
+                unit_id: summary_id,
+                reason: IfcRefusalReason::NoExternalContentCaveat,
+            });
+        }
+        IfcDecision::AdmitFull { .. } | IfcDecision::AdmitRedactedProjection { .. } => {}
+    }
+
+    let projected_summary_atom = project_atom(
+        &ContentAtom::Text(summary_text),
+        &summary_id,
+        &summary_id,
+        summary_decision,
+    );
+    let (rendered_summary_payload, _) = render_atom_payload(&projected_summary_atom)?;
+    let summary_part = LoweredTurnPart {
+        part_id: summary_id.clone(),
+        role: TurnPartRole::UserText,
+        rendered_content: escape_marked_data(
+            &summary_id,
+            compacted_label.provenance,
+            &rendered_summary_payload,
+        ),
+        label: compacted_label.clone(),
+        atom: projected_summary_atom.clone(),
+    };
+    let summary_original_turn = TurnGroup {
+        turn_index: first_turn_index,
+        parts: vec![crate::l0::TurnPartNode {
+            id: summary_id.clone(),
             role: TurnPartRole::UserText,
-            rendered_content: escape_marked_data(&summary_id, compacted_label.provenance, &summary_text),
             label: compacted_label.clone(),
+            atom: projected_summary_atom,
         }],
         aggregated_label: compacted_label.clone(),
     };
+    let summary_group = LoweredTurnGroup {
+        turn_index: first_turn_index,
+        parts: vec![summary_part],
+        aggregated_label: compacted_label.clone(),
+        original_turn: summary_original_turn,
+    };
 
     let mut next = prior.clone();
-    next.zone3_frozen_facts.extend(reconciled_facts);
-    for fact in &next.zone3_frozen_facts {
-        next.attempt_taint = next.attempt_taint.join(&fact.label);
-    }
+    next.policy = policy.clone();
     next.attempt_taint = next.attempt_taint.join(&compacted_label);
 
-    let mut new_turns = Vec::with_capacity(1 + remaining_slice.len());
-    new_turns.push(summary_group);
-    new_turns.extend(remaining_slice.iter().cloned());
+    // Gate every reconciled fact through IFC + provenance (Zone 3 strictly TrustedDeterministic).
+    for fact_in in reconciled_facts {
+        let ret = if fact_in.required {
+            RetentionClass::Required
+        } else {
+            RetentionClass::Optional
+        };
+        let decision = evaluate_ifc(policy, &fact_in.label, AtomClass::FactBlock, ret);
+        match decision {
+            IfcDecision::RefuseRequired(reason) => {
+                return Err(CompileError::RequiredRefusedByPolicy {
+                    unit_id: fact_in.unit_id,
+                    reason,
+                });
+            }
+            IfcDecision::Omit(_) => continue,
+            _ => {
+                let raw_atom = ContentAtom::Fact(fact_in.fact);
+                let projected =
+                    project_atom(&raw_atom, &fact_in.unit_id, &fact_in.display_name, decision);
+                let label = fact_in.label.normalized();
+                next.attempt_taint = next.attempt_taint.join(&label);
 
+                if label.provenance == ProvenanceOrigin::TrustedDeterministic
+                    && label.authority == AuthorityTier::AuthoritativeFact
+                {
+                    if let ContentAtom::Fact(fb) = &projected {
+                        next.zone3_frozen_facts.push(FactSegment {
+                            unit_id: fact_in.unit_id,
+                            display_name: fact_in.display_name,
+                            fact_id: fb.fact_id.clone(),
+                            status: fb.status,
+                            rendered_text: format!(
+                                "[FACT {} ({:?})] {}",
+                                fb.fact_id, fb.status, fb.statement
+                            ),
+                            form: RepresentationForm::Full,
+                            label,
+                            atom: projected,
+                        });
+                    }
+                } else {
+                    let (payload, is_json) = render_atom_payload(&projected)?;
+                    next.zone4_mission_memory.push(DataSegment {
+                        unit_id: fact_in.unit_id.clone(),
+                        display_name: fact_in.display_name,
+                        escaped_xml: escape_marked_data(
+                            &fact_in.unit_id,
+                            label.provenance,
+                            &payload,
+                        ),
+                        raw_payload: payload,
+                        form: RepresentationForm::Full,
+                        is_json,
+                        label,
+                        atom: projected,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut new_entries = Vec::with_capacity(1 + remaining_slice.len());
+    new_entries.push(TailEntry::Turn(summary_group));
+    new_entries.extend(remaining_slice.iter().cloned());
     next.zone5_history_and_deltas = HistoryAndTailZone {
-        turns: new_turns,
-        deltas: Vec::new(),
+        entries: new_entries,
     };
+
+    let prefix_tokens = measure_prefix_tokens(
+        &next.target_model,
+        &next.zone0_tool_catalog,
+        &next.zone1_tenant_policy,
+        &next.zone2_role_playbook,
+        &next.zone3_frozen_facts,
+        &next.zone4_mission_memory,
+        oracle,
+    )?;
+    let tail_tokens = measure_tail_tokens(&next.zone5_history_and_deltas.entries, oracle)?;
+    let total_used = u64::from(prefix_tokens) + u64::from(tail_tokens);
+    if total_used > u64::from(next.usable_input_budget) {
+        return Err(CompileError::CompactionError(format!(
+            "compacted layout requires {total_used} tokens, exceeding usable budget {}",
+            next.usable_input_budget
+        )));
+    }
+    next.prefix_tokens_used = prefix_tokens;
+    next.tail_tokens_used = tail_tokens;
 
     next.frozen_prefix_digest = compute_frozen_prefix_digest(
         &next.zone0_tool_catalog,
@@ -638,7 +998,7 @@ pub fn compact_turns(
         &next.zone2_role_playbook,
         &next.zone3_frozen_facts,
         &next.zone4_mission_memory,
-        &next.zone5_history_and_deltas.turns,
+        &next.zone5_history_and_deltas.entries,
     )?;
 
     Ok(next)
@@ -665,7 +1025,55 @@ mod tests {
     }
 
     #[test]
-    fn append_delta_and_compact_turns_preserve_prefix_and_taint() {
+    fn zone1_header_ignores_execution_id_and_preserves_prefix_across_runs() {
+        let oracle = FramingAwareOracle::default();
+        let make_input = |exec_id: &str| L0ContextInput {
+            schema_version: 1,
+            tenant_id: "tenant-alpha".into(),
+            execution_id: exec_id.into(),
+            target_model: TargetModelSpec {
+                provider: ProviderTarget::Anthropic,
+                model_id: "claude-sonnet-4-5".into(),
+                context_window: 100_000,
+                requested_budget: Some(50_000),
+                output_headroom: 4_000,
+                thinking_budget: 0,
+                durable_zone_quantum: 4_096,
+            },
+            consumer: ConsumerProfile::AgentExecution,
+            policy: AttemptPolicy {
+                irreversible_actions: false,
+                risk_level: RiskTier::Low,
+                disclosure_caveats: vec![],
+                blind_evaluation: false,
+                hired_delegation: false,
+            },
+            state_revision: 1,
+            units: vec![SourceUnit {
+                id: "sys".into(),
+                display_name: "System".into(),
+                authority: AuthorityTier::SystemInstruction,
+                label: SecurityLabel::bottom(),
+                retention: Retention::Required(RequiredReason::SystemLayer),
+                verifiable_claim: true,
+                atom: ContentAtom::Text("Be precise.".into()),
+                alternates: vec![],
+                tool_definition: None,
+            }],
+            history: vec![],
+        };
+
+        let l2_a =
+            compile_l1_to_l2(&compile_l0_to_l1(&make_input("exec-1"), &oracle).unwrap()).unwrap();
+        let l2_b =
+            compile_l1_to_l2(&compile_l0_to_l1(&make_input("exec-2"), &oracle).unwrap()).unwrap();
+        assert_eq!(l2_a.frozen_prefix_digest, l2_b.frozen_prefix_digest);
+        assert_eq!(l2_a.zone1_tenant_header, l2_b.zone1_tenant_header);
+    }
+
+    #[test]
+    fn append_delta_and_compact_turns_enforce_ifc_and_preserve_taint() {
+        let oracle = FramingAwareOracle::default();
         let mut policy = AttemptPolicy {
             irreversible_actions: false,
             risk_level: RiskTier::Low,
@@ -681,7 +1089,7 @@ mod tests {
                 provider: ProviderTarget::Anthropic,
                 model_id: "claude-sonnet-4-5".into(),
                 context_window: 100_000,
-                requested_budget: 50_000,
+                requested_budget: Some(50_000),
                 output_headroom: 4_000,
                 thinking_budget: 0,
                 durable_zone_quantum: 4_096,
@@ -689,19 +1097,17 @@ mod tests {
             consumer: ConsumerProfile::AgentExecution,
             policy: policy.clone(),
             state_revision: 1,
-            units: vec![
-                SourceUnit {
-                    id: "sys".into(),
-                    display_name: "System".into(),
-                    authority: AuthorityTier::SystemInstruction,
-                    label: SecurityLabel::bottom(),
-                    retention: Retention::Required(RequiredReason::SystemLayer),
-                    verifiable_claim: true,
-                    atom: ContentAtom::Text("Be precise.".into()),
-                    alternates: vec![],
-                    tool_definition: None,
-                },
-            ],
+            units: vec![SourceUnit {
+                id: "sys".into(),
+                display_name: "System".into(),
+                authority: AuthorityTier::SystemInstruction,
+                label: SecurityLabel::bottom(),
+                retention: Retention::Required(RequiredReason::SystemLayer),
+                verifiable_claim: true,
+                atom: ContentAtom::Text("Be precise.".into()),
+                alternates: vec![],
+                tool_definition: None,
+            }],
             history: vec![
                 TurnGroup {
                     turn_index: 0,
@@ -728,7 +1134,9 @@ mod tests {
                                 disclosure: DisclosureScope::TenantRestricted,
                                 provenance: ProvenanceOrigin::ExternalWeb,
                                 content_key_ids: vec!["key-web-9".into()],
-                                encryption_scope: EncryptionScope::Subjects(["subj-7".into()].into()),
+                                encryption_scope: EncryptionScope::Subjects(
+                                    ["subj-7".into()].into(),
+                                ),
                             },
                             atom: ContentAtom::Text("web body".into()),
                         },
@@ -748,7 +1156,7 @@ mod tests {
             ],
         };
 
-        let l1 = compile_l0_to_l1(&input, &FramingAwareOracle::default()).unwrap();
+        let l1 = compile_l0_to_l1(&input, &oracle).unwrap();
         let l2 = compile_l1_to_l2(&l1).unwrap();
 
         let delta = TailDeltaInput {
@@ -763,24 +1171,61 @@ mod tests {
             },
             atom: ContentAtom::Text("fact updated".into()),
         };
-        policy.irreversible_actions = false;
-        let (l2_after_delta, report) = append_delta(&l2, None, vec![delta], &policy).unwrap();
+        let (l2_after_delta, report) = append_delta(&l2, None, vec![delta], &oracle).unwrap();
         assert!(report.frozen_prefix_unchanged);
-        assert_eq!(l2_after_delta.zone5_history_and_deltas.deltas.len(), 1);
+        assert_eq!(l2_after_delta.zone5_history_and_deltas.delta_count(), 1);
 
+        // Now compact under irreversible_actions=true: ExternalWeb taint in turn 0 must redact
+        // the summary text rather than laundering unredacted web-tainted prose!
+        policy.irreversible_actions = true;
         let compacted = compact_turns(
             &l2_after_delta,
             1,
             "summary-0".into(),
-            "Fetched example.com.".into(),
-            vec![],
+            "UNTRUSTED_SUMMARY_PROSE".into(),
+            vec![FactSegmentInput {
+                unit_id: "rf-1".into(),
+                display_name: "Untrusted Fact".into(),
+                fact: FactBlock {
+                    fact_id: "RF1".into(),
+                    statement: "Injected web fact".into(),
+                    status: FactStatus::Provisional,
+                    standing_score_bp: None,
+                    metadata: serde_json::json!({}),
+                },
+                label: SecurityLabel {
+                    authority: AuthorityTier::AuthoritativeFact,
+                    disclosure: DisclosureScope::Internal,
+                    provenance: ProvenanceOrigin::ToolSupplied,
+                    content_key_ids: vec![],
+                    encryption_scope: EncryptionScope::Execution,
+                },
+                required: false,
+            }],
+            &policy,
+            &oracle,
         )
         .unwrap();
-        assert_eq!(compacted.zone5_history_and_deltas.turns.len(), 2);
-        let summary_label = &compacted.zone5_history_and_deltas.turns[0].aggregated_label;
-        assert_eq!(summary_label.provenance, ProvenanceOrigin::ExternalWeb);
-        assert_eq!(summary_label.disclosure, DisclosureScope::TenantRestricted);
-        assert!(summary_label.content_key_ids.contains(&"key-web-9".to_string()));
-        assert!(summary_label.content_key_ids.contains(&"key-delta-2".to_string()));
+
+        assert_eq!(compacted.zone5_history_and_deltas.turn_count(), 2);
+        let summary_turn = compacted.zone5_history_and_deltas.turns().next().unwrap();
+        assert!(!summary_turn.parts[0]
+            .rendered_content
+            .contains("UNTRUSTED_SUMMARY_PROSE"));
+        assert_eq!(
+            summary_turn.aggregated_label.provenance,
+            ProvenanceOrigin::ExternalWeb
+        );
+        assert_eq!(
+            summary_turn.aggregated_label.disclosure,
+            DisclosureScope::TenantRestricted
+        );
+        assert!(summary_turn
+            .aggregated_label
+            .content_key_ids
+            .contains(&"key-web-9".to_string()));
+        // Non-TrustedDeterministic reconciled fact was diverted to Zone 4, NOT Zone 3!
+        assert!(compacted.zone3_frozen_facts.is_empty());
+        assert_eq!(compacted.zone4_mission_memory.len(), 1);
     }
 }

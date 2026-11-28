@@ -1,4 +1,4 @@
-//! L0: Canonical semantic context inputs, security labels, and RFC 8785 JCS-style digests.
+//! L0: Canonical semantic context inputs, security labels, and strict RFC 8785 JCS digests.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,7 +19,7 @@ pub struct TargetModelSpec {
     pub provider: ProviderTarget,
     pub model_id: String,
     pub context_window: u32,
-    pub requested_budget: u32,
+    pub requested_budget: Option<u32>,
     pub output_headroom: u32,
     pub thinking_budget: u32,
     pub durable_zone_quantum: u32,
@@ -39,6 +39,20 @@ pub enum AuthorityTier {
     ToolOutput,
     UserInput,
     ExternalObservation,
+}
+
+impl AuthorityTier {
+    pub const ALL: [AuthorityTier; 9] = [
+        AuthorityTier::SystemInstruction,
+        AuthorityTier::OrgPolicy,
+        AuthorityTier::RolePlaybook,
+        AuthorityTier::AuthoritativeFact,
+        AuthorityTier::MissionSpec,
+        AuthorityTier::MemoryItem,
+        AuthorityTier::ToolOutput,
+        AuthorityTier::UserInput,
+        AuthorityTier::ExternalObservation,
+    ];
 }
 
 /// Confidentiality / disclosure tier.
@@ -62,25 +76,38 @@ pub enum ProvenanceOrigin {
 }
 
 /// Key-destruction / cryptographic erasure scope.
+/// Forms a join-semilattice isomorphic to `(execution_scoped: bool, subjects: BTreeSet<String>)`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EncryptionScope {
     Tenant,
     Execution,
     Subjects(BTreeSet<String>),
+    ExecutionAndSubjects(BTreeSet<String>),
 }
 
 impl EncryptionScope {
-    /// Joins two encryption scopes while preserving all subject erasure scopes.
+    /// Joins two encryption scopes while preserving both execution retention and all subject scopes.
     pub fn join(&self, other: &Self) -> Self {
-        match (self, other) {
-            (Self::Subjects(a), Self::Subjects(b)) => {
-                let mut merged = a.clone();
-                merged.extend(b.iter().cloned());
-                Self::Subjects(merged)
-            }
-            (Self::Subjects(a), _) | (_, Self::Subjects(a)) => Self::Subjects(a.clone()),
-            (Self::Execution, _) | (_, Self::Execution) => Self::Execution,
-            (Self::Tenant, Self::Tenant) => Self::Tenant,
+        let (exec_a, subj_a) = self.decompose();
+        let (exec_b, subj_b) = other.decompose();
+        let exec = exec_a || exec_b;
+        let mut subjects = subj_a;
+        subjects.extend(subj_b);
+
+        match (exec, subjects.is_empty()) {
+            (false, true) => Self::Tenant,
+            (true, true) => Self::Execution,
+            (false, false) => Self::Subjects(subjects),
+            (true, false) => Self::ExecutionAndSubjects(subjects),
+        }
+    }
+
+    fn decompose(&self) -> (bool, BTreeSet<String>) {
+        match self {
+            Self::Tenant => (false, BTreeSet::new()),
+            Self::Execution => (true, BTreeSet::new()),
+            Self::Subjects(s) => (false, s.clone()),
+            Self::ExecutionAndSubjects(s) => (true, s.clone()),
         }
     }
 }
@@ -367,17 +394,44 @@ pub struct L0ContextInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum L0Error {
     DuplicateUnitId(String),
+    AuthorityMismatch {
+        unit_id: String,
+        unit_authority: AuthorityTier,
+        label_authority: AuthorityTier,
+    },
     NonFiniteFloat,
     SerializationFailed(String),
-    UnpairedToolCalls { turn_index: u32, detail: String },
+    DuplicateCallId {
+        turn_index: u32,
+        call_id: String,
+    },
+    UnpairedToolCalls {
+        turn_index: u32,
+        detail: String,
+    },
 }
 
 impl fmt::Display for L0Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DuplicateUnitId(id) => write!(f, "duplicate L0 unit id: {id}"),
+            Self::AuthorityMismatch {
+                unit_id,
+                unit_authority,
+                label_authority,
+            } => write!(
+                f,
+                "unit '{unit_id}' authority mismatch: unit.authority={unit_authority:?}, label.authority={label_authority:?}"
+            ),
             Self::NonFiniteFloat => write!(f, "JSON contains non-finite float"),
             Self::SerializationFailed(msg) => write!(f, "canonical JSON error: {msg}"),
+            Self::DuplicateCallId {
+                turn_index,
+                call_id,
+            } => write!(
+                f,
+                "duplicate tool call_id '{call_id}' encountered in turn {turn_index}"
+            ),
             Self::UnpairedToolCalls { turn_index, detail } => {
                 write!(f, "turn {turn_index} violates tool-call/result pairing: {detail}")
             }
@@ -400,49 +454,124 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Validates structural L0 invariants (unique unit IDs and atomic tool pairing).
+/// Computes the deterministic canonical SHA-256 hex digest of a `ContentAtom`.
+pub fn canonical_atom_digest(atom: &ContentAtom) -> Result<String, L0Error> {
+    let val =
+        serde_json::to_value(atom).map_err(|e| L0Error::SerializationFailed(e.to_string()))?;
+    let canonical = canonicalize_json_value(&val)?;
+    Ok(sha256_hex(canonical.as_bytes()))
+}
+
+/// Validates structural L0 invariants:
+/// - unique unit IDs
+/// - consistent `unit.authority == unit.label.authority`
+/// - strict ordered 1:1 tool exchanges with globally unique `call_id`s across `history`.
 pub fn validate_l0_input(input: &L0ContextInput) -> Result<(), L0Error> {
-    let mut seen = HashSet::new();
+    let mut seen_units = HashSet::new();
     for unit in &input.units {
-        if !seen.insert(unit.id.as_str()) {
+        if !seen_units.insert(unit.id.as_str()) {
             return Err(L0Error::DuplicateUnitId(unit.id.clone()));
         }
+        if unit.authority != unit.label.authority {
+            return Err(L0Error::AuthorityMismatch {
+                unit_id: unit.id.clone(),
+                unit_authority: unit.authority,
+                label_authority: unit.label.authority,
+            });
+        }
     }
+
+    let mut global_call_ids = HashSet::new();
     for group in &input.history {
-        validate_turn_group(group)?;
+        validate_turn_group_with_seen(group, &mut global_call_ids)?;
     }
     Ok(())
 }
 
-/// Verifies that every `AssistantToolUse` and `ToolResult` inside `group` is paired by `call_id`.
+/// Validates a standalone `TurnGroup` (strict ordered 1:1 tool-call/result exchanges).
 pub fn validate_turn_group(group: &TurnGroup) -> Result<(), L0Error> {
-    let mut expected_calls = Vec::new();
-    let mut seen_results = HashSet::new();
+    let mut seen = HashSet::new();
+    validate_turn_group_with_seen(group, &mut seen)
+}
+
+/// Validates a `TurnGroup` against an already-seen global set of `call_id`s.
+pub fn validate_turn_group_with_seen(
+    group: &TurnGroup,
+    seen_call_ids: &mut HashSet<String>,
+) -> Result<(), L0Error> {
+    let mut pending_calls: Vec<(String, String)> = Vec::new();
+    let mut receiving_results = false;
+
     for part in &group.parts {
         match &part.role {
-            TurnPartRole::AssistantToolUse { call_id, .. } => {
-                expected_calls.push(call_id.as_str());
-            }
-            TurnPartRole::ToolResult { call_id, .. } => {
-                if !expected_calls.contains(&call_id.as_str()) {
+            TurnPartRole::AssistantToolUse {
+                call_id, tool_name, ..
+            } => {
+                if receiving_results && !pending_calls.is_empty() {
                     return Err(L0Error::UnpairedToolCalls {
                         turn_index: group.turn_index,
-                        detail: format!("tool_result '{call_id}' has no preceding tool_use"),
+                        detail: format!(
+                            "tool_use '{call_id}' started before all prior pending tool_results arrived"
+                        ),
                     });
                 }
-                seen_results.insert(call_id.as_str());
+                if !seen_call_ids.insert(call_id.clone()) {
+                    return Err(L0Error::DuplicateCallId {
+                        turn_index: group.turn_index,
+                        call_id: call_id.clone(),
+                    });
+                }
+                receiving_results = false;
+                pending_calls.push((call_id.clone(), tool_name.clone()));
             }
-            TurnPartRole::UserText | TurnPartRole::AssistantText => {}
+            TurnPartRole::ToolResult {
+                call_id, tool_name, ..
+            } => {
+                let Some((idx, _)) = pending_calls
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (id, _))| id == call_id)
+                else {
+                    return Err(L0Error::UnpairedToolCalls {
+                        turn_index: group.turn_index,
+                        detail: format!("tool_result '{call_id}' has no active pending tool_use"),
+                    });
+                };
+                if pending_calls[idx].1 != *tool_name {
+                    return Err(L0Error::UnpairedToolCalls {
+                        turn_index: group.turn_index,
+                        detail: format!(
+                            "tool_result '{call_id}' tool_name '{}' does not match tool_use '{}'",
+                            tool_name, pending_calls[idx].1
+                        ),
+                    });
+                }
+                pending_calls.remove(idx);
+                receiving_results = true;
+                if pending_calls.is_empty() {
+                    receiving_results = false;
+                }
+            }
+            TurnPartRole::UserText | TurnPartRole::AssistantText => {
+                if !pending_calls.is_empty() {
+                    return Err(L0Error::UnpairedToolCalls {
+                        turn_index: group.turn_index,
+                        detail: "text part cannot interrupt active tool_use/tool_result exchange"
+                            .into(),
+                    });
+                }
+            }
         }
     }
-    for call_id in expected_calls {
-        if !seen_results.contains(call_id) {
-            return Err(L0Error::UnpairedToolCalls {
-                turn_index: group.turn_index,
-                detail: format!("tool_use '{call_id}' is missing matching tool_result"),
-            });
-        }
+
+    if !pending_calls.is_empty() {
+        let missing: Vec<&str> = pending_calls.iter().map(|(id, _)| id.as_str()).collect();
+        return Err(L0Error::UnpairedToolCalls {
+            turn_index: group.turn_index,
+            detail: format!("unreturned tool_use call_id(s): {}", missing.join(", ")),
+        });
     }
+
     Ok(())
 }
 
@@ -451,23 +580,111 @@ fn cmp_utf16_code_units(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
+/// Formats a finite IEEE 754 `f64` according to ECMAScript `Number::toString()` / RFC 8785 §3.2.2.3.
+fn format_es_number(f: f64) -> Result<String, L0Error> {
+    if !f.is_finite() {
+        return Err(L0Error::NonFiniteFloat);
+    }
+    if f == 0.0 {
+        return Ok("0".to_string());
+    }
+
+    let raw = serde_json::to_string(&f).map_err(|e| L0Error::SerializationFailed(e.to_string()))?;
+    let (negative, rest) = match raw.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, raw.as_str()),
+    };
+
+    let (mantissa_str, explicit_exp) = match rest.split_once(['e', 'E']) {
+        Some((m, e)) => {
+            let parsed_exp: i32 = e
+                .parse()
+                .map_err(|err| L0Error::SerializationFailed(format!("exponent parse: {err}")))?;
+            (m, parsed_exp)
+        }
+        None => (rest, 0),
+    };
+
+    let (int_part, frac_part) = match mantissa_str.split_once('.') {
+        Some((i, fr)) => (i, fr),
+        None => (mantissa_str, ""),
+    };
+
+    let mut combined = String::with_capacity(int_part.len() + frac_part.len());
+    combined.push_str(int_part);
+    combined.push_str(frac_part);
+
+    let first_nonzero = combined
+        .bytes()
+        .enumerate()
+        .find(|&(_, b)| b != b'0')
+        .map_or(0, |(idx, _)| idx);
+    let trimmed = combined[first_nonzero..].trim_end_matches('0');
+    let k = trimmed.len() as i32;
+    let trailing_removed = (combined.len() - first_nonzero - trimmed.len()) as i32;
+    let power_of_10 = explicit_exp - (frac_part.len() as i32) + trailing_removed;
+    let n = k + power_of_10;
+
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+
+    if k <= n && n <= 21 {
+        out.push_str(trimmed);
+        for _ in 0..(n - k) {
+            out.push('0');
+        }
+    } else if 0 < n && n < k {
+        let split = n as usize;
+        out.push_str(&trimmed[..split]);
+        out.push('.');
+        out.push_str(&trimmed[split..]);
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-n) {
+            out.push('0');
+        }
+        out.push_str(trimmed);
+    } else if k == 1 {
+        out.push_str(trimmed);
+        out.push('e');
+        if n > 0 {
+            out.push('+');
+        }
+        out.push_str(&(n - 1).to_string());
+    } else {
+        out.push_str(&trimmed[..1]);
+        out.push('.');
+        out.push_str(&trimmed[1..]);
+        out.push('e');
+        if n > 0 {
+            out.push('+');
+        }
+        out.push_str(&(n - 1).to_string());
+    }
+
+    Ok(out)
+}
+
 fn write_canonical_json_value(value: &serde_json::Value, out: &mut String) -> Result<(), L0Error> {
     match value {
         serde_json::Value::Null => out.push_str("null"),
         serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         serde_json::Value::Number(n) => {
-            if let Some(f) = n.as_f64() {
-                if !f.is_finite() {
-                    return Err(L0Error::NonFiniteFloat);
-                }
+            if let Some(u) = n.as_u64() {
+                out.push_str(&u.to_string());
+            } else if let Some(i) = n.as_i64() {
+                out.push_str(&i.to_string());
+            } else if let Some(f) = n.as_f64() {
+                out.push_str(&format_es_number(f)?);
+            } else {
+                return Err(L0Error::NonFiniteFloat);
             }
-            let encoded =
-                serde_json::to_string(n).map_err(|e| L0Error::SerializationFailed(e.to_string()))?;
-            out.push_str(&encoded);
         }
         serde_json::Value::String(s) => {
-            let encoded =
-                serde_json::to_string(s).map_err(|e| L0Error::SerializationFailed(e.to_string()))?;
+            let encoded = serde_json::to_string(s)
+                .map_err(|e| L0Error::SerializationFailed(e.to_string()))?;
             out.push_str(&encoded);
         }
         serde_json::Value::Array(items) => {
@@ -500,15 +717,14 @@ fn write_canonical_json_value(value: &serde_json::Value, out: &mut String) -> Re
     Ok(())
 }
 
-/// Serializes any `serde_json::Value` to strict RFC 8785 JCS-style canonical UTF-8 JSON.
+/// Serializes any `serde_json::Value` to strict RFC 8785 JCS canonical UTF-8 JSON.
 pub fn canonicalize_json_value(value: &serde_json::Value) -> Result<String, L0Error> {
     let mut out = String::new();
     write_canonical_json_value(value, &mut out)?;
     Ok(out)
 }
 
-/// Produces a normalized L0 clone with sorted key IDs and canonicalized unit/turn ordering
-/// for deterministic JSON replay.
+/// Produces a normalized L0 clone with sorted key IDs and caveats for deterministic replay.
 fn normalize_l0_for_digest(input: &L0ContextInput) -> L0ContextInput {
     let mut normalized = input.clone();
     normalized.policy.disclosure_caveats.sort();
@@ -525,11 +741,11 @@ fn normalize_l0_for_digest(input: &L0ContextInput) -> L0ContextInput {
     normalized
 }
 
-/// Produces deterministic RFC 8785 JCS-style canonical JSON for an `L0ContextInput`.
+/// Produces deterministic RFC 8785 JCS canonical JSON for an `L0ContextInput`.
 pub fn canonical_json_l0(input: &L0ContextInput) -> Result<String, L0Error> {
     let normalized = normalize_l0_for_digest(input);
-    let value =
-        serde_json::to_value(&normalized).map_err(|e| L0Error::SerializationFailed(e.to_string()))?;
+    let value = serde_json::to_value(&normalized)
+        .map_err(|e| L0Error::SerializationFailed(e.to_string()))?;
     canonicalize_json_value(&value)
 }
 
@@ -564,7 +780,24 @@ mod tests {
     }
 
     #[test]
-    fn security_label_join_is_associative_commutative_idempotent() {
+    fn rfc8785_float_and_negative_zero_formatting() {
+        let v = serde_json::json!({
+            "neg_zero": -0.0_f64,
+            "int_float": 1.0_f64,
+            "small": 0.000001_f64,
+            "tiny": 1e-7_f64,
+            "large_int": 1e20_f64,
+            "exp_large": 1e21_f64,
+            "pi_ish": 3.5_f64,
+        });
+        assert_eq!(
+            canonicalize_json_value(&v).unwrap(),
+            r#"{"exp_large":1e+21,"int_float":1,"large_int":100000000000000000000,"neg_zero":0,"pi_ish":3.5,"small":0.000001,"tiny":1e-7}"#
+        );
+    }
+
+    #[test]
+    fn security_label_and_encryption_scope_join_preserves_execution_and_subjects() {
         let l1 = SecurityLabel {
             authority: AuthorityTier::RolePlaybook,
             disclosure: DisclosureScope::Internal,
@@ -590,5 +823,92 @@ mod tests {
         assert_eq!(l1.join(&l2), l2.join(&l1));
         assert_eq!(l1.join(&l2).join(&l3), l1.join(&l2.join(&l3)));
         assert_eq!(l1.join(&l1), l1.normalized());
+
+        let joined = l1.join(&l3);
+        assert_eq!(
+            joined.encryption_scope,
+            EncryptionScope::ExecutionAndSubjects(["alice".into()].into())
+        );
+    }
+
+    #[test]
+    fn turn_group_rejects_duplicate_call_ids_and_interleaved_text() {
+        let bad_interleave = TurnGroup {
+            turn_index: 0,
+            parts: vec![
+                TurnPartNode {
+                    id: "p0".into(),
+                    role: TurnPartRole::AssistantToolUse {
+                        call_id: "c1".into(),
+                        tool_name: "fetch".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                    label: SecurityLabel::bottom(),
+                    atom: ContentAtom::Text("call".into()),
+                },
+                TurnPartNode {
+                    id: "p1".into(),
+                    role: TurnPartRole::UserText,
+                    label: SecurityLabel::bottom(),
+                    atom: ContentAtom::Text("interrupt".into()),
+                },
+                TurnPartNode {
+                    id: "p2".into(),
+                    role: TurnPartRole::ToolResult {
+                        call_id: "c1".into(),
+                        tool_name: "fetch".into(),
+                        is_error: false,
+                    },
+                    label: SecurityLabel::bottom(),
+                    atom: ContentAtom::Text("res".into()),
+                },
+            ],
+            aggregated_label: SecurityLabel::bottom(),
+        };
+        assert!(matches!(
+            validate_turn_group(&bad_interleave),
+            Err(L0Error::UnpairedToolCalls { .. })
+        ));
+
+        let dup_calls = TurnGroup {
+            turn_index: 1,
+            parts: vec![
+                TurnPartNode {
+                    id: "a".into(),
+                    role: TurnPartRole::AssistantToolUse {
+                        call_id: "dup".into(),
+                        tool_name: "t".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                    label: SecurityLabel::bottom(),
+                    atom: ContentAtom::Text("a".into()),
+                },
+                TurnPartNode {
+                    id: "b".into(),
+                    role: TurnPartRole::ToolResult {
+                        call_id: "dup".into(),
+                        tool_name: "t".into(),
+                        is_error: false,
+                    },
+                    label: SecurityLabel::bottom(),
+                    atom: ContentAtom::Text("b".into()),
+                },
+                TurnPartNode {
+                    id: "c".into(),
+                    role: TurnPartRole::AssistantToolUse {
+                        call_id: "dup".into(),
+                        tool_name: "t".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                    label: SecurityLabel::bottom(),
+                    atom: ContentAtom::Text("c".into()),
+                },
+            ],
+            aggregated_label: SecurityLabel::bottom(),
+        };
+        assert!(matches!(
+            validate_turn_group(&dup_calls),
+            Err(L0Error::DuplicateCallId { .. })
+        ));
     }
 }
