@@ -1,12 +1,12 @@
-use context_compiler_ir::l0::{
+use ctx_ir::l0::{
     digest_l0, AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, DisclosureScope,
     EncryptionScope, FactBlock, FactStatus, L0ContextInput, OptionalZone, PriorityTier,
     ProvenanceOrigin, ProviderTarget, RequiredReason, Retention, RiskTier, SecurityLabel,
     SourceUnit, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
 };
-use context_compiler_ir::l1::{compile_l0_to_l1, FramingAwareOracle};
-use context_compiler_ir::l2::{append_delta, compact_turns, compile_l1_to_l2, TailDeltaInput};
-use context_compiler_ir::l3::{compile_l2_to_l3, lift_envelope, validate_wire_artifact};
+use ctx_ir::l1::{compile_l0_to_l1, FramingAwareOracle};
+use ctx_ir::l2::{append_delta, compact_turns, compile_l1_to_l2, TailDeltaInput};
+use ctx_ir::l3::{compile_l2_to_l3, lift_envelope, validate_wire_artifact};
 
 fn build_demo_input(provider: ProviderTarget) -> L0ContextInput {
     L0ContextInput {

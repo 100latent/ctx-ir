@@ -1,4 +1,4 @@
-# `context-compiler-ir`
+# `ctx-ir` (`ctxir`)
 
 A pure, zero-I/O Rust library implementing a multi-level **Context Compiler IR (`L0 -> IFC -> L1 -> L2 -> L3`)** with RFC 8785 JCS canonical digests, finite-lattice information-flow control, 4-way strictly monotonic budget water-filling, prompt-cache-stable 6-zone prefix layout, and an invertible wire `EnvelopeTemplate` lens for **Anthropic**, **OpenAI**, and **Gemini (`GenerateContent`)**.
 
@@ -31,13 +31,13 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-context-compiler-ir = "0.1"
+ctx-ir = "0.1"
 ```
 
 Compile an `L0ContextInput` through `IFC -> L1 -> L2 -> L3` and verify the wire artifact:
 
 ```rust
-use context_compiler_ir::{
+use ctx_ir::{
     compile_to_l3,
     l0::{
         AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, L0ContextInput,

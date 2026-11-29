@@ -1,4 +1,4 @@
-//! `context-compiler-ir`: Pure, zero-I/O multi-level Context Compiler IR
+//! `ctx-ir`: Pure, zero-I/O multi-level Context Compiler IR
 //! (`L0 -> IFC -> L1 -> L2 -> L3`) with invertible wire envelope verification.
 
 pub mod ifc;
