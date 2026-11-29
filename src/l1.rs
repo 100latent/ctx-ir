@@ -291,6 +291,25 @@ pub struct L1Plan {
 
 /// Computes usable input budget after deducting `output_headroom + thinking_budget`.
 /// Fails closed if headroom leaves zero or negative usable budget.
+///
+/// # Examples
+///
+/// ```rust
+/// use ctx_ir::l0::{ProviderTarget, TargetModelSpec};
+/// use ctx_ir::l1::compute_usable_budget;
+///
+/// let spec = TargetModelSpec {
+///     provider: ProviderTarget::OpenAI,
+///     model_id: "gpt-4.1".into(),
+///     context_window: 128_000,
+///     requested_budget: Some(32_000),
+///     output_headroom: 4_096,
+///     thinking_budget: 1_024,
+///     durable_zone_quantum: 4_096,
+/// };
+/// assert_eq!(compute_usable_budget(&spec)?, 26_880);
+/// # Ok::<(), ctx_ir::l1::CompileError>(())
+/// ```
 pub fn compute_usable_budget(spec: &TargetModelSpec) -> Result<u32, CompileError> {
     let effective_window = match spec.requested_budget {
         Some(cap) => cap.min(spec.context_window),
@@ -311,6 +330,18 @@ pub fn compute_usable_budget(spec: &TargetModelSpec) -> Result<u32, CompileError
 /// `[DurableFacts, MissionMemory, SupplementalHistoryUnits, TurnHistory]`.
 ///
 /// Guarantees `alloc(B1)[z] <= alloc(B2)[z]` for all `B1 < B2` and all `z`.
+///
+/// # Examples
+///
+/// ```rust
+/// use ctx_ir::l1::water_fill_integer;
+///
+/// let a = water_fill_integer(50, [100, 100, 100, 100], [4, 3, 2, 3]);
+/// let b = water_fill_integer(80, [100, 100, 100, 100], [4, 3, 2, 3]);
+/// for z in 0..4 {
+///     assert!(a[z] <= b[z]);
+/// }
+/// ```
 pub fn water_fill_integer(remaining: u32, demands: [u32; 4], weights: [u32; 4]) -> [u32; 4] {
     let mut alloc = [0u32; 4];
     let mut rem = remaining;

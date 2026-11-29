@@ -1229,6 +1229,35 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
 /// Pure invertible wire materializer shared between Compiler, Model Gateway, and Verifier.
 /// Rebuilds exact provider wire bytes from an `EnvelopeTemplate` and decoded segment payloads,
 /// enforcing `slot_index` and `expected_decoded_digest` on every slot.
+///
+/// # Examples
+///
+/// ```rust
+/// use ctx_ir::l0::{sha256_hex, ProvenanceOrigin, ProviderTarget, SecurityLabel};
+/// use ctx_ir::l3::{lift_envelope, materialize, EnvelopeSlot, EnvelopeTemplate, SlotEncoding};
+///
+/// let payload = b"hello world";
+/// let env = EnvelopeTemplate {
+///     provider: ProviderTarget::OpenAI,
+///     model_id: "gpt-4.1".into(),
+///     chunks: vec![b"{\"text\":".to_vec(), b"}".to_vec()],
+///     slots: vec![EnvelopeSlot {
+///         slot_index: 0,
+///         encoding: SlotEncoding::JsonString,
+///         origin: ProvenanceOrigin::SenderSupplied,
+///         producer_ref: "msg-1".into(),
+///         content_key_ids: vec![],
+///         security_label: SecurityLabel::bottom(),
+///         expected_decoded_digest: sha256_hex(payload),
+///     }],
+/// };
+///
+/// let wire = materialize(&env, &[payload])?;
+/// assert_eq!(wire, br#"{"text":"hello world"}"#);
+/// let lifted = lift_envelope(&env, &wire)?;
+/// assert_eq!(lifted.decoded_segments, vec![payload.to_vec()]);
+/// # Ok::<(), ctx_ir::l3::L3Error>(())
+/// ```
 pub fn materialize(
     envelope: &EnvelopeTemplate,
     decoded_segments: &[&[u8]],

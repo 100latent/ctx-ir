@@ -1,5 +1,76 @@
 //! `ctx-ir`: Pure, zero-I/O multi-level Context Compiler IR
 //! (`L0 -> IFC -> L1 -> L2 -> L3`) with invertible wire envelope verification.
+//!
+//! # Quickstart
+//!
+//! ```rust
+//! use ctx_ir::{
+//!     compile_to_l3,
+//!     l0::{
+//!         AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, L0ContextInput,
+//!         ProviderTarget, RequiredReason, Retention, RiskTier, SecurityLabel, SourceUnit,
+//!         TargetModelSpec, TurnGroup, TurnPartNode, TurnPartRole,
+//!     },
+//!     l1::FramingAwareOracle,
+//!     l3::{lift_envelope, materialize, validate_wire_artifact},
+//! };
+//!
+//! let input = L0ContextInput {
+//!     schema_version: 1,
+//!     tenant_id: "tenant-acme".into(),
+//!     execution_id: "exec-1".into(),
+//!     target_model: TargetModelSpec {
+//!         provider: ProviderTarget::Anthropic,
+//!         model_id: "claude-sonnet-4-5".into(),
+//!         context_window: 128_000,
+//!         requested_budget: Some(32_000),
+//!         output_headroom: 4_096,
+//!         thinking_budget: 1_024,
+//!         durable_zone_quantum: 4_096,
+//!     },
+//!     consumer: ConsumerProfile::AgentExecution,
+//!     policy: AttemptPolicy {
+//!         irreversible_actions: true,
+//!         risk_level: RiskTier::High,
+//!         disclosure_caveats: vec![],
+//!         blind_evaluation: false,
+//!         hired_delegation: false,
+//!     },
+//!     state_revision: 1,
+//!     units: vec![SourceUnit {
+//!         id: "sys".into(),
+//!         display_name: "System".into(),
+//!         authority: AuthorityTier::SystemInstruction,
+//!         label: SecurityLabel::bottom(),
+//!         retention: Retention::Required(RequiredReason::SystemLayer),
+//!         verifiable_claim: true,
+//!         atom: ContentAtom::Text("Follow policy strictly.".into()),
+//!         alternates: vec![],
+//!         tool_definition: None,
+//!     }],
+//!     history: vec![TurnGroup {
+//!         turn_index: 0,
+//!         parts: vec![TurnPartNode {
+//!             id: "u0".into(),
+//!             role: TurnPartRole::UserText,
+//!             label: SecurityLabel::bottom(),
+//!             atom: ContentAtom::Text("Summarize status.".into()),
+//!         }],
+//!         aggregated_label: SecurityLabel::bottom(),
+//!     }],
+//! };
+//!
+//! let oracle = FramingAwareOracle::default();
+//! let artifact = compile_to_l3(&input, &oracle)?;
+//! let report = validate_wire_artifact(&artifact)?;
+//! assert!(report.byte_exact_rebuild);
+//!
+//! let seg_refs: Vec<&[u8]> = artifact.decoded_segments.iter().map(Vec::as_slice).collect();
+//! assert_eq!(materialize(&artifact.envelope, &seg_refs)?, artifact.wire_body);
+//! let lifted = lift_envelope(&artifact.envelope, &artifact.wire_body)?;
+//! assert_eq!(lifted.spans, artifact.segment_map);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 pub mod ifc;
 pub mod l0;

@@ -718,6 +718,18 @@ fn write_canonical_json_value(value: &serde_json::Value, out: &mut String) -> Re
 }
 
 /// Serializes any `serde_json::Value` to strict RFC 8785 JCS canonical UTF-8 JSON.
+///
+/// # Examples
+///
+/// ```rust
+/// use ctx_ir::l0::canonicalize_json_value;
+///
+/// let a = serde_json::json!({"b": -0.0, "a": 1.0});
+/// let b = serde_json::json!({"a": 1, "b": 0});
+/// assert_eq!(canonicalize_json_value(&a)?, canonicalize_json_value(&b)?);
+/// assert_eq!(canonicalize_json_value(&a)?, r#"{"a":1,"b":0}"#);
+/// # Ok::<(), ctx_ir::l0::L0Error>(())
+/// ```
 pub fn canonicalize_json_value(value: &serde_json::Value) -> Result<String, L0Error> {
     let mut out = String::new();
     write_canonical_json_value(value, &mut out)?;

@@ -5,10 +5,13 @@ edition = "2021"
 rust-version = "1.75"
 description = "Pure, zero-I/O multi-level Context Compiler IR (L0 -> IFC -> L1 -> L2 -> L3) with invertible wire envelope lens for LLM agents"
 repository = "https://github.com/100latent/ctx-ir"
+homepage = "https://github.com/100latent/ctx-ir"
+documentation = "https://docs.rs/ctx-ir"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 keywords = ["llm", "agents", "compiler-ir", "context-ir", "prompt-cache"]
 categories = ["compilers", "data-structures", "encoding"]
+exclude = [".github/", ".DS_Store"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

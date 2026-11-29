@@ -101,6 +101,39 @@ pub enum IfcDecision {
 }
 
 /// Total finite-lattice IFC evaluator over `(AttemptPolicy, SecurityLabel, AtomClass, RetentionClass)`.
+///
+/// # Examples
+///
+/// ```rust
+/// use ctx_ir::ifc::{evaluate_ifc, AtomClass, IfcDecision, RedactionReason, RetentionClass};
+/// use ctx_ir::l0::{
+///     AttemptPolicy, AuthorityTier, DisclosureScope, EncryptionScope, ProvenanceOrigin,
+///     RiskTier, SecurityLabel,
+/// };
+///
+/// let policy = AttemptPolicy {
+///     irreversible_actions: true,
+///     risk_level: RiskTier::High,
+///     disclosure_caveats: vec![],
+///     blind_evaluation: false,
+///     hired_delegation: false,
+/// };
+/// let web_label = SecurityLabel {
+///     authority: AuthorityTier::ExternalObservation,
+///     disclosure: DisclosureScope::Public,
+///     provenance: ProvenanceOrigin::ExternalWeb,
+///     content_key_ids: vec![],
+///     encryption_scope: EncryptionScope::Execution,
+/// };
+///
+/// assert_eq!(
+///     evaluate_ifc(&policy, &web_label, AtomClass::FreeText, RetentionClass::Optional),
+///     IfcDecision::AdmitRedactedProjection {
+///         reason: RedactionReason::IrreversibleWebTaint,
+///         elide_standing: false,
+///     }
+/// );
+/// ```
 pub fn evaluate_ifc(
     policy: &AttemptPolicy,
     label: &SecurityLabel,
