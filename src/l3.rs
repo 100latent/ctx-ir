@@ -722,6 +722,50 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     Ok(b.finish(layout.attempt_taint.clone(), breakpoints_used))
 }
 
+fn strip_cache_control_from_schema(node: &serde_json::Value) -> serde_json::Value {
+    match node {
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(strip_cache_control_from_schema).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if k == "cache_control" {
+                    continue;
+                }
+                if (k == "properties" || k == "$defs" || k == "definitions") && v.is_object() {
+                    if let Some(child) = v.as_object() {
+                        let mut child_out = serde_json::Map::new();
+                        for (prop_name, prop_schema) in child {
+                            child_out.insert(
+                                prop_name.clone(),
+                                strip_cache_control_from_schema(prop_schema),
+                            );
+                        }
+                        out.insert(k.clone(), serde_json::Value::Object(child_out));
+                        continue;
+                    }
+                }
+                out.insert(k.clone(), strip_cache_control_from_schema(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn normalize_openai_tool_schema(schema: &serde_json::Value) -> serde_json::Value {
+    let sanitized = strip_cache_control_from_schema(schema);
+    if sanitized.is_object() {
+        sanitized
+    } else {
+        serde_json::json!({
+            "type": "object",
+            "properties": {}
+        })
+    }
+}
+
 fn lower_openai(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     if layout.target_model.output_headroom == 0 {
         return Err(L3Error::InvalidGenerationBudget(
@@ -964,8 +1008,9 @@ fn lower_openai(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 },
             )?;
             b.push_literal(",\"parameters\":");
+            let sanitized_schema = normalize_openai_tool_schema(&t.tool.input_schema);
             b.push_raw_json_slot(
-                &t.tool.input_schema,
+                &sanitized_schema,
                 SlotMeta {
                     origin: t.label.provenance,
                     producer_ref: format!("{}:schema", t.unit_id),
@@ -1209,8 +1254,9 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 },
             )?;
             b.push_literal(",\"parameters\":");
+            let sanitized_schema = strip_cache_control_from_schema(&t.tool.input_schema);
             b.push_raw_json_slot(
-                &t.tool.input_schema,
+                &sanitized_schema,
                 SlotMeta {
                     origin: t.label.provenance,
                     producer_ref: format!("{}:schema", t.unit_id),
@@ -1239,7 +1285,7 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
 /// let payload = b"hello world";
 /// let env = EnvelopeTemplate {
 ///     provider: ProviderTarget::OpenAI,
-///     model_id: "gpt-4.1".into(),
+///     model_id: "gpt-6.2-sol".into(),
 ///     chunks: vec![b"{\"text\":".to_vec(), b"}".to_vec()],
 ///     slots: vec![EnvelopeSlot {
 ///         slot_index: 0,
@@ -1685,6 +1731,46 @@ fn validate_provider_json(
             {
                 return Err(L3Error::EmptyConversation);
             }
+            if let Some(tools_val) = obj.get("tools") {
+                let tools = tools_val.as_array().ok_or_else(|| {
+                    L3Error::ValidationFailed("OpenAI `tools` must be an array".into())
+                })?;
+                for tool in tools {
+                    let tool_obj = tool.as_object().ok_or_else(|| {
+                        L3Error::ValidationFailed("OpenAI tool entry must be a JSON object".into())
+                    })?;
+                    if tool_obj.get("type").and_then(|v| v.as_str()) != Some("function") {
+                        return Err(L3Error::ValidationFailed(
+                            "OpenAI tool entry must have `type: \"function\"`".into(),
+                        ));
+                    }
+                    let fn_obj = tool_obj
+                        .get("function")
+                        .and_then(|v| v.as_object())
+                        .ok_or_else(|| {
+                            L3Error::ValidationFailed(
+                                "OpenAI tool entry must contain a `function` object".into(),
+                            )
+                        })?;
+                    if fn_obj
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map_or(true, |s| s.trim().is_empty())
+                    {
+                        return Err(L3Error::ValidationFailed(
+                            "OpenAI function tool must have non-empty `name`".into(),
+                        ));
+                    }
+                    if !fn_obj
+                        .get("parameters")
+                        .is_some_and(serde_json::Value::is_object)
+                    {
+                        return Err(L3Error::ValidationFailed(
+                            "OpenAI function tool must have an object `parameters` schema".into(),
+                        ));
+                    }
+                }
+            }
         }
         ProviderTarget::Gemini => {
             if !obj.contains_key("systemInstruction")
@@ -1727,9 +1813,9 @@ mod tests {
             target_model: TargetModelSpec {
                 provider,
                 model_id: match provider {
-                    ProviderTarget::Anthropic => "claude-sonnet-4-5".into(),
-                    ProviderTarget::OpenAI => "gpt-4.1".into(),
-                    ProviderTarget::Gemini => "gemini-2.5-pro".into(),
+                    ProviderTarget::Anthropic => "claude-sonnet-5-5".into(),
+                    ProviderTarget::OpenAI => "gpt-6.2-sol".into(),
+                    ProviderTarget::Gemini => "gemini-4-neon".into(),
                 },
                 context_window: 128_000,
                 requested_budget: Some(64_000),
@@ -1923,6 +2009,13 @@ mod tests {
                         .as_str()
                         .unwrap()
                         .contains("org-acme"));
+                    assert_eq!(parsed["tools"][0]["type"], "function");
+                    assert_eq!(parsed["tools"][0]["function"]["name"], "lookup_record");
+                    assert_eq!(
+                        parsed["tools"][0]["function"]["parameters"]["properties"]["cache_control"]
+                            ["type"],
+                        "string"
+                    );
                 }
                 ProviderTarget::Gemini => {
                     let sys_str = parsed["systemInstruction"].to_string();
@@ -2046,5 +2139,46 @@ mod tests {
 
         assert_eq!(producer_sets[0].1, producer_sets[1].1);
         assert_eq!(producer_sets[1].1, producer_sets[2].1);
+    }
+
+    #[test]
+    fn openai_tool_lowering_strips_cache_control_directives_preserves_property_names_and_lifts() {
+        let oracle = FramingAwareOracle::default();
+        let mut input = sample_input(ProviderTarget::OpenAI);
+        if let Some(tool) = input.units[0].tool_definition.as_mut() {
+            tool.input_schema = serde_json::json!({
+                "type": "object",
+                "cache_control": {"type": "ephemeral"},
+                "properties": {
+                    "id": {"type": "string"},
+                    "cache_control": {"type": "string"}
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            });
+        }
+
+        let l1 = compile_l0_to_l1(&input, &oracle).unwrap();
+        let l2 = compile_l1_to_l2(&l1).unwrap();
+        let l3 = compile_l2_to_l3(&l2).unwrap();
+        let report = validate_wire_artifact(&l3).unwrap();
+        assert!(report.byte_exact_rebuild);
+
+        let parsed: serde_json::Value = serde_json::from_slice(&l3.wire_body).unwrap();
+        let tool = &parsed["tools"][0];
+        assert_eq!(tool["type"], "function");
+        assert_eq!(tool["function"]["name"], "lookup_record");
+        assert!(tool["function"]["parameters"]
+            .get("cache_control")
+            .is_none());
+        assert_eq!(
+            tool["function"]["parameters"]["properties"]["cache_control"]["type"],
+            "string"
+        );
+        assert!(tool["function"].get("input_schema").is_none());
+
+        let lifted = lift_envelope(&l3.envelope, &l3.wire_body).unwrap();
+        let seg_refs: Vec<&[u8]> = lifted.decoded_segments.iter().map(Vec::as_slice).collect();
+        assert_eq!(materialize(&l3.envelope, &seg_refs).unwrap(), l3.wire_body);
     }
 }

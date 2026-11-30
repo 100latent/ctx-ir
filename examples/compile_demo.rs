@@ -16,9 +16,9 @@ fn build_demo_input(provider: ProviderTarget) -> L0ContextInput {
         target_model: TargetModelSpec {
             provider,
             model_id: match provider {
-                ProviderTarget::Anthropic => "claude-sonnet-4-5".into(),
-                ProviderTarget::OpenAI => "gpt-4.1".into(),
-                ProviderTarget::Gemini => "gemini-2.5-pro".into(),
+                ProviderTarget::Anthropic => "claude-sonnet-5-5".into(),
+                ProviderTarget::OpenAI => "gpt-6.2-sol".into(),
+                ProviderTarget::Gemini => "gemini-4-neon".into(),
             },
             context_window: 128_000,
             requested_budget: Some(32_000),

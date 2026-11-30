@@ -21,9 +21,9 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
         target_model: TargetModelSpec {
             provider,
             model_id: match provider {
-                ProviderTarget::Anthropic => "claude-sonnet-4-5".into(),
-                ProviderTarget::OpenAI => "gpt-4.1".into(),
-                ProviderTarget::Gemini => "gemini-2.5-pro".into(),
+                ProviderTarget::Anthropic => "claude-sonnet-5-5".into(),
+                ProviderTarget::OpenAI => "gpt-6.2-sol".into(),
+                ProviderTarget::Gemini => "gemini-4-neon".into(),
             },
             context_window: 128_000,
             requested_budget: Some(64_000),
@@ -282,6 +282,12 @@ fn e2e_compile_all_providers_with_irreversible_web_taint_stripping_and_blind_eva
             .attempt_taint
             .content_key_ids
             .contains(&"key-ledger-9".to_string()));
+        if provider == ProviderTarget::OpenAI {
+            let parsed: serde_json::Value = serde_json::from_slice(&l3.wire_body).unwrap();
+            assert_eq!(parsed["tools"][0]["type"], "function");
+            assert_eq!(parsed["tools"][0]["function"]["name"], "query_ledger");
+            assert!(parsed["tools"][0]["function"]["parameters"].is_object());
+        }
     }
 }
 

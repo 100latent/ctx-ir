@@ -300,7 +300,7 @@ pub struct L1Plan {
 ///
 /// let spec = TargetModelSpec {
 ///     provider: ProviderTarget::OpenAI,
-///     model_id: "gpt-4.1".into(),
+///     model_id: "gpt-6.2-sol".into(),
 ///     context_window: 128_000,
 ///     requested_budget: Some(32_000),
 ///     output_headroom: 4_096,
@@ -889,7 +889,7 @@ mod tests {
     fn sample_model(requested_budget: Option<u32>) -> TargetModelSpec {
         TargetModelSpec {
             provider: ProviderTarget::Anthropic,
-            model_id: "claude-sonnet-4-5".into(),
+            model_id: "claude-sonnet-5-5".into(),
             context_window: 100_000,
             requested_budget,
             output_headroom: 4_000,
