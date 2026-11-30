@@ -17,7 +17,7 @@ fn build_demo_input(provider: ProviderTarget) -> L0ContextInput {
             provider,
             model_id: match provider {
                 ProviderTarget::Anthropic => "claude-sonnet-5-5".into(),
-                ProviderTarget::OpenAI => "gpt-6.2-sol".into(),
+                ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => "gpt-6.2-sol".into(),
                 ProviderTarget::Gemini => "gemini-4-neon".into(),
             },
             context_window: 128_000,
@@ -190,6 +190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for provider in [
         ProviderTarget::Anthropic,
         ProviderTarget::OpenAI,
+        ProviderTarget::OpenAiResponses,
         ProviderTarget::Gemini,
     ] {
         let l0 = build_demo_input(provider);

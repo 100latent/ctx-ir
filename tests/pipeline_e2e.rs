@@ -22,7 +22,7 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
             provider,
             model_id: match provider {
                 ProviderTarget::Anthropic => "claude-sonnet-5-5".into(),
-                ProviderTarget::OpenAI => "gpt-6.2-sol".into(),
+                ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => "gpt-6.2-sol".into(),
                 ProviderTarget::Gemini => "gemini-4-neon".into(),
             },
             context_window: 128_000,
@@ -253,6 +253,7 @@ fn e2e_compile_all_providers_with_irreversible_web_taint_stripping_and_blind_eva
     for provider in [
         ProviderTarget::Anthropic,
         ProviderTarget::OpenAI,
+        ProviderTarget::OpenAiResponses,
         ProviderTarget::Gemini,
     ] {
         let input = realistic_l0(provider, true);
@@ -287,6 +288,14 @@ fn e2e_compile_all_providers_with_irreversible_web_taint_stripping_and_blind_eva
             assert_eq!(parsed["tools"][0]["type"], "function");
             assert_eq!(parsed["tools"][0]["function"]["name"], "query_ledger");
             assert!(parsed["tools"][0]["function"]["parameters"].is_object());
+        } else if provider == ProviderTarget::OpenAiResponses {
+            let parsed: serde_json::Value = serde_json::from_slice(&l3.wire_body).unwrap();
+            assert_eq!(parsed["model"], "gpt-6.2-sol");
+            assert_eq!(parsed["tools"][0]["type"], "function");
+            assert_eq!(parsed["tools"][0]["name"], "query_ledger");
+            assert!(parsed["tools"][0].get("function").is_none());
+            assert!(parsed["tools"][0]["parameters"].is_object());
+            assert!(parsed["input"].is_array());
         }
     }
 }

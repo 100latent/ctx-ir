@@ -1,5 +1,6 @@
-//! L3: Provider wire lowering (Anthropic, OpenAI, Gemini) paired with an invertible
-//! `EnvelopeTemplate` lens (`materialize()`, `lift_envelope()`) and translation validation.
+//! L3: Provider wire lowering (Anthropic, OpenAI Chat Completions, OpenAI Responses,
+//! Gemini) paired with an invertible `EnvelopeTemplate` lens (`materialize()`,
+//! `lift_envelope()`) and translation validation.
 
 use crate::l0::{
     canonicalize_json_value, sha256_hex, ProvenanceOrigin, ProviderTarget, SecurityLabel,
@@ -375,7 +376,8 @@ pub fn compile_l2_to_l3(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
 
     match layout.target_model.provider {
         ProviderTarget::Anthropic => lower_anthropic(layout),
-        ProviderTarget::OpenAI => lower_openai(layout),
+        ProviderTarget::OpenAI => lower_openai_family(layout, OpenAiWireMode::ChatCompletions),
+        ProviderTarget::OpenAiResponses => lower_openai_family(layout, OpenAiWireMode::Responses),
         ProviderTarget::Gemini => lower_gemini(layout),
     }
 }
@@ -766,17 +768,46 @@ fn normalize_openai_tool_schema(schema: &serde_json::Value) -> serde_json::Value
     }
 }
 
-fn lower_openai(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenAiWireMode {
+    ChatCompletions,
+    Responses,
+}
+
+fn openai_responses_reasoning_effort(thinking_budget: u32) -> Option<&'static str> {
+    if thinking_budget == 0 {
+        None
+    } else if thinking_budget <= 2048 {
+        Some("low")
+    } else if thinking_budget <= 8192 {
+        Some("medium")
+    } else {
+        Some("high")
+    }
+}
+
+fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArtifact, L3Error> {
     if layout.target_model.output_headroom == 0 {
         return Err(L3Error::InvalidGenerationBudget(
             "OpenAI output_headroom must be > 0".into(),
         ));
     }
 
-    let mut b = WireJsonBuilder::new(ProviderTarget::OpenAI, layout.target_model.model_id.clone());
-    b.push_literal("{\"max_completion_tokens\":");
+    let (provider, token_field, items_field) = match mode {
+        OpenAiWireMode::ChatCompletions => {
+            (ProviderTarget::OpenAI, "max_completion_tokens", "messages")
+        }
+        OpenAiWireMode::Responses => (
+            ProviderTarget::OpenAiResponses,
+            "max_output_tokens",
+            "input",
+        ),
+    };
+
+    let mut b = WireJsonBuilder::new(provider, layout.target_model.model_id.clone());
+    b.push_literal(&format!("{{\"{token_field}\":"));
     b.push_literal(&layout.target_model.output_headroom.to_string());
-    b.push_literal(",\"messages\":[");
+    b.push_literal(&format!(",\"{items_field}\":["));
 
     let mut msg_emitted = false;
     // Zones 1-3 strictly TrustedDeterministic -> "developer" role
@@ -855,83 +886,149 @@ fn lower_openai(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                             b.push_literal(",\"role\":\"assistant\"}");
                             idx += 1;
                         }
-                        TurnPartRole::AssistantToolUse { .. } => {
-                            b.push_literal("{\"role\":\"assistant\",\"tool_calls\":[");
-                            let mut first_tc = true;
-                            while idx < turn.parts.len() {
-                                if let TurnPartRole::AssistantToolUse {
-                                    call_id,
-                                    tool_name,
-                                    arguments,
-                                } = &turn.parts[idx].role
-                                {
-                                    if !first_tc {
-                                        b.push_literal(",");
-                                    }
-                                    first_tc = false;
-                                    let args_json = canonicalize_json_value(arguments)
-                                        .map_err(|e| L3Error::SerializationError(e.to_string()))?;
-                                    b.push_literal("{\"function\":{\"arguments\":");
-                                    b.push_json_string_slot(
-                                        &args_json,
-                                        SlotMeta {
-                                            origin: turn.parts[idx].label.provenance,
-                                            producer_ref: turn.parts[idx].part_id.clone(),
-                                            security_label: turn.parts[idx].label.clone(),
-                                        },
-                                    )?;
-                                    b.push_literal(",\"name\":");
-                                    b.push_json_string_slot(
+                        TurnPartRole::AssistantToolUse {
+                            call_id,
+                            tool_name,
+                            arguments,
+                        } => match mode {
+                            OpenAiWireMode::ChatCompletions => {
+                                b.push_literal("{\"role\":\"assistant\",\"tool_calls\":[");
+                                let mut first_tc = true;
+                                while idx < turn.parts.len() {
+                                    if let TurnPartRole::AssistantToolUse {
+                                        call_id,
                                         tool_name,
+                                        arguments,
+                                    } = &turn.parts[idx].role
+                                    {
+                                        if !first_tc {
+                                            b.push_literal(",");
+                                        }
+                                        first_tc = false;
+                                        let args_json = canonicalize_json_value(arguments)
+                                            .map_err(|e| {
+                                                L3Error::SerializationError(e.to_string())
+                                            })?;
+                                        b.push_literal("{\"function\":{\"arguments\":");
+                                        b.push_json_string_slot(
+                                            &args_json,
+                                            SlotMeta {
+                                                origin: turn.parts[idx].label.provenance,
+                                                producer_ref: turn.parts[idx].part_id.clone(),
+                                                security_label: turn.parts[idx].label.clone(),
+                                            },
+                                        )?;
+                                        b.push_literal(",\"name\":");
+                                        b.push_json_string_slot(
+                                            tool_name,
+                                            SlotMeta {
+                                                origin: turn.parts[idx].label.provenance,
+                                                producer_ref: format!(
+                                                    "{}:tool_name",
+                                                    turn.parts[idx].part_id
+                                                ),
+                                                security_label: turn.parts[idx].label.clone(),
+                                            },
+                                        )?;
+                                        b.push_literal("},\"id\":");
+                                        b.push_json_string_slot(
+                                            call_id,
+                                            SlotMeta {
+                                                origin: turn.parts[idx].label.provenance,
+                                                producer_ref: format!(
+                                                    "{}:call_id",
+                                                    turn.parts[idx].part_id
+                                                ),
+                                                security_label: turn.parts[idx].label.clone(),
+                                            },
+                                        )?;
+                                        b.push_literal(",\"type\":\"function\"}");
+                                        idx += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                b.push_literal("]}");
+                            }
+                            OpenAiWireMode::Responses => {
+                                let args_json = canonicalize_json_value(arguments)
+                                    .map_err(|e| L3Error::SerializationError(e.to_string()))?;
+                                b.push_literal("{\"arguments\":");
+                                b.push_json_string_slot(
+                                    &args_json,
+                                    SlotMeta {
+                                        origin: part.label.provenance,
+                                        producer_ref: part.part_id.clone(),
+                                        security_label: part.label.clone(),
+                                    },
+                                )?;
+                                b.push_literal(",\"call_id\":");
+                                b.push_json_string_slot(
+                                    call_id,
+                                    SlotMeta {
+                                        origin: part.label.provenance,
+                                        producer_ref: format!("{}:call_id", part.part_id),
+                                        security_label: part.label.clone(),
+                                    },
+                                )?;
+                                b.push_literal(",\"name\":");
+                                b.push_json_string_slot(
+                                    tool_name,
+                                    SlotMeta {
+                                        origin: part.label.provenance,
+                                        producer_ref: format!("{}:tool_name", part.part_id),
+                                        security_label: part.label.clone(),
+                                    },
+                                )?;
+                                b.push_literal(",\"type\":\"function_call\"}");
+                                idx += 1;
+                            }
+                        },
+                        TurnPartRole::ToolResult { call_id, .. } => {
+                            match mode {
+                                OpenAiWireMode::ChatCompletions => {
+                                    b.push_literal("{\"content\":");
+                                    b.push_json_string_slot(
+                                        &part.rendered_content,
                                         SlotMeta {
-                                            origin: turn.parts[idx].label.provenance,
-                                            producer_ref: format!(
-                                                "{}:tool_name",
-                                                turn.parts[idx].part_id
-                                            ),
-                                            security_label: turn.parts[idx].label.clone(),
+                                            origin: part.label.provenance,
+                                            producer_ref: part.part_id.clone(),
+                                            security_label: part.label.clone(),
                                         },
                                     )?;
-                                    b.push_literal("},\"id\":");
+                                    b.push_literal(",\"role\":\"tool\",\"tool_call_id\":");
                                     b.push_json_string_slot(
                                         call_id,
                                         SlotMeta {
-                                            origin: turn.parts[idx].label.provenance,
-                                            producer_ref: format!(
-                                                "{}:call_id",
-                                                turn.parts[idx].part_id
-                                            ),
-                                            security_label: turn.parts[idx].label.clone(),
+                                            origin: part.label.provenance,
+                                            producer_ref: format!("{}:tool_call_id", part.part_id),
+                                            security_label: part.label.clone(),
                                         },
                                     )?;
-                                    b.push_literal(",\"type\":\"function\"}");
-                                    idx += 1;
-                                } else {
-                                    break;
+                                    b.push_literal("}");
+                                }
+                                OpenAiWireMode::Responses => {
+                                    b.push_literal("{\"call_id\":");
+                                    b.push_json_string_slot(
+                                        call_id,
+                                        SlotMeta {
+                                            origin: part.label.provenance,
+                                            producer_ref: format!("{}:tool_call_id", part.part_id),
+                                            security_label: part.label.clone(),
+                                        },
+                                    )?;
+                                    b.push_literal(",\"output\":");
+                                    b.push_json_string_slot(
+                                        &part.rendered_content,
+                                        SlotMeta {
+                                            origin: part.label.provenance,
+                                            producer_ref: part.part_id.clone(),
+                                            security_label: part.label.clone(),
+                                        },
+                                    )?;
+                                    b.push_literal(",\"type\":\"function_call_output\"}");
                                 }
                             }
-                            b.push_literal("]}");
-                        }
-                        TurnPartRole::ToolResult { call_id, .. } => {
-                            b.push_literal("{\"content\":");
-                            b.push_json_string_slot(
-                                &part.rendered_content,
-                                SlotMeta {
-                                    origin: part.label.provenance,
-                                    producer_ref: part.part_id.clone(),
-                                    security_label: part.label.clone(),
-                                },
-                            )?;
-                            b.push_literal(",\"role\":\"tool\",\"tool_call_id\":");
-                            b.push_json_string_slot(
-                                call_id,
-                                SlotMeta {
-                                    origin: part.label.provenance,
-                                    producer_ref: format!("{}:tool_call_id", part.part_id),
-                                    security_label: part.label.clone(),
-                                },
-                            )?;
-                            b.push_literal("}");
                             idx += 1;
                         }
                     }
@@ -983,13 +1080,28 @@ fn lower_openai(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         },
     )?;
 
+    if mode == OpenAiWireMode::Responses {
+        if let Some(effort) = openai_responses_reasoning_effort(layout.target_model.thinking_budget)
+        {
+            b.push_literal(&format!(",\"reasoning\":{{\"effort\":\"{effort}\"}}"));
+        }
+    }
+
     if !layout.zone0_tool_catalog.is_empty() {
+        let (tool_prefix, tool_suffix) = match mode {
+            OpenAiWireMode::ChatCompletions => (
+                "{\"function\":{\"description\":",
+                "},\"type\":\"function\"}",
+            ),
+            OpenAiWireMode::Responses => ("{\"description\":", ",\"type\":\"function\"}"),
+        };
         b.push_literal(",\"tools\":[");
         for (idx, t) in layout.zone0_tool_catalog.iter().enumerate() {
             if idx > 0 {
                 b.push_literal(",");
             }
-            b.push_literal("{\"function\":{\"description\":");
+            let sanitized_schema = normalize_openai_tool_schema(&t.tool.input_schema);
+            b.push_literal(tool_prefix);
             b.push_json_string_slot(
                 &t.tool.description,
                 SlotMeta {
@@ -1008,7 +1120,6 @@ fn lower_openai(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 },
             )?;
             b.push_literal(",\"parameters\":");
-            let sanitized_schema = normalize_openai_tool_schema(&t.tool.input_schema);
             b.push_raw_json_slot(
                 &sanitized_schema,
                 SlotMeta {
@@ -1019,7 +1130,7 @@ fn lower_openai(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
             )?;
             b.push_literal(",\"strict\":");
             b.push_literal(if t.tool.strict { "true" } else { "false" });
-            b.push_literal("},\"type\":\"function\"}");
+            b.push_literal(tool_suffix);
         }
         b.push_literal("]");
     }
@@ -1715,17 +1826,28 @@ fn validate_provider_json(
                 )));
             }
         }
-        ProviderTarget::OpenAI => {
+        ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => {
+            let items_key = if provider == ProviderTarget::OpenAI {
+                "messages"
+            } else {
+                "input"
+            };
             if !obj.contains_key("model")
-                || !obj.contains_key("messages")
+                || !obj.contains_key(items_key)
                 || !obj.contains_key("prompt_cache_key")
             {
                 return Err(L3Error::ValidationFailed(
                     "OpenAI payload missing required top-level fields".into(),
                 ));
             }
+            if provider == ProviderTarget::OpenAiResponses && !obj.contains_key("max_output_tokens")
+            {
+                return Err(L3Error::ValidationFailed(
+                    "OpenAI Responses payload missing `max_output_tokens`".into(),
+                ));
+            }
             if obj
-                .get("messages")
+                .get(items_key)
                 .and_then(|v| v.as_array())
                 .map_or(true, Vec::is_empty)
             {
@@ -1744,14 +1866,18 @@ fn validate_provider_json(
                             "OpenAI tool entry must have `type: \"function\"`".into(),
                         ));
                     }
-                    let fn_obj = tool_obj
-                        .get("function")
-                        .and_then(|v| v.as_object())
-                        .ok_or_else(|| {
-                            L3Error::ValidationFailed(
-                                "OpenAI tool entry must contain a `function` object".into(),
-                            )
-                        })?;
+                    let fn_obj = if provider == ProviderTarget::OpenAI {
+                        tool_obj
+                            .get("function")
+                            .and_then(|v| v.as_object())
+                            .ok_or_else(|| {
+                                L3Error::ValidationFailed(
+                                    "OpenAI tool entry must contain a `function` object".into(),
+                                )
+                            })?
+                    } else {
+                        tool_obj
+                    };
                     if fn_obj
                         .get("name")
                         .and_then(|v| v.as_str())
@@ -1814,7 +1940,9 @@ mod tests {
                 provider,
                 model_id: match provider {
                     ProviderTarget::Anthropic => "claude-sonnet-5-5".into(),
-                    ProviderTarget::OpenAI => "gpt-6.2-sol".into(),
+                    ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => {
+                        "gpt-6.2-sol".into()
+                    }
                     ProviderTarget::Gemini => "gemini-4-neon".into(),
                 },
                 context_window: 128_000,
@@ -1977,6 +2105,7 @@ mod tests {
         for provider in [
             ProviderTarget::Anthropic,
             ProviderTarget::OpenAI,
+            ProviderTarget::OpenAiResponses,
             ProviderTarget::Gemini,
         ] {
             let input = sample_input(provider);
@@ -2014,6 +2143,28 @@ mod tests {
                     assert_eq!(
                         parsed["tools"][0]["function"]["parameters"]["properties"]["cache_control"]
                             ["type"],
+                        "string"
+                    );
+                }
+                ProviderTarget::OpenAiResponses => {
+                    let dev_msgs: Vec<&serde_json::Value> = parsed["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|m| m["role"] == "developer")
+                        .collect();
+                    let dev_str = serde_json::to_string(&dev_msgs).unwrap();
+                    assert!(!dev_str.contains("mem-1"));
+                    assert!(!parsed["prompt_cache_key"]
+                        .as_str()
+                        .unwrap()
+                        .contains("org-acme"));
+                    assert_eq!(parsed["reasoning"]["effort"], "low");
+                    assert_eq!(parsed["tools"][0]["type"], "function");
+                    assert_eq!(parsed["tools"][0]["name"], "lookup_record");
+                    assert!(parsed["tools"][0].get("function").is_none());
+                    assert_eq!(
+                        parsed["tools"][0]["parameters"]["properties"]["cache_control"]["type"],
                         "string"
                     );
                 }
@@ -2109,6 +2260,7 @@ mod tests {
         for provider in [
             ProviderTarget::Anthropic,
             ProviderTarget::OpenAI,
+            ProviderTarget::OpenAiResponses,
             ProviderTarget::Gemini,
         ] {
             let input = sample_input(provider);
@@ -2139,6 +2291,7 @@ mod tests {
 
         assert_eq!(producer_sets[0].1, producer_sets[1].1);
         assert_eq!(producer_sets[1].1, producer_sets[2].1);
+        assert_eq!(producer_sets[2].1, producer_sets[3].1);
     }
 
     #[test]
@@ -2180,5 +2333,72 @@ mod tests {
         let lifted = lift_envelope(&l3.envelope, &l3.wire_body).unwrap();
         let seg_refs: Vec<&[u8]> = lifted.decoded_segments.iter().map(Vec::as_slice).collect();
         assert_eq!(materialize(&l3.envelope, &seg_refs).unwrap(), l3.wire_body);
+    }
+
+    #[test]
+    fn openai_responses_lowering_emits_flat_tools_input_items_cache_key_and_lifts_invertibly() {
+        let oracle = FramingAwareOracle::default();
+        let mut input_a = sample_input(ProviderTarget::OpenAiResponses);
+        if let Some(tool) = input_a.units[0].tool_definition.as_mut() {
+            tool.input_schema = serde_json::json!({
+                "type": "object",
+                "cache_control": {"type": "ephemeral"},
+                "properties": {
+                    "id": {"type": "string"},
+                    "cache_control": {"type": "string"}
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            });
+        }
+
+        let l3_a = compile_l2_to_l3(
+            &compile_l1_to_l2(&compile_l0_to_l1(&input_a, &oracle).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let report = validate_wire_artifact(&l3_a).unwrap();
+        assert!(report.byte_exact_rebuild);
+        assert_eq!(report.unaccounted_bytes, 0);
+
+        let parsed: serde_json::Value = serde_json::from_slice(&l3_a.wire_body).unwrap();
+        assert_eq!(parsed["model"], "gpt-6.2-sol");
+        assert_eq!(parsed["max_output_tokens"], 4096);
+        assert_eq!(parsed["reasoning"]["effort"], "low");
+        assert!(parsed.get("messages").is_none());
+        assert!(parsed.get("max_completion_tokens").is_none());
+
+        let tool = &parsed["tools"][0];
+        assert_eq!(tool["type"], "function");
+        assert_eq!(tool["name"], "lookup_record");
+        assert!(tool.get("function").is_none());
+        assert!(tool["parameters"].get("cache_control").is_none());
+        assert_eq!(
+            tool["parameters"]["properties"]["cache_control"]["type"],
+            "string"
+        );
+
+        let input_items = parsed["input"].as_array().unwrap();
+        assert!(input_items
+            .iter()
+            .any(|item| item["type"] == "function_call" && item["call_id"] == "call_1"));
+        assert!(input_items
+            .iter()
+            .any(|item| item["type"] == "function_call_output" && item["call_id"] == "call_1"));
+
+        let lifted = lift_envelope(&l3_a.envelope, &l3_a.wire_body).unwrap();
+        let seg_refs: Vec<&[u8]> = lifted.decoded_segments.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            materialize(&l3_a.envelope, &seg_refs).unwrap(),
+            l3_a.wire_body
+        );
+
+        let mut input_b = input_a;
+        input_b.tenant_id = "org-beta".into();
+        let l3_b = compile_l2_to_l3(
+            &compile_l1_to_l2(&compile_l0_to_l1(&input_b, &oracle).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let parsed_b: serde_json::Value = serde_json::from_slice(&l3_b.wire_body).unwrap();
+        assert_ne!(parsed["prompt_cache_key"], parsed_b["prompt_cache_key"]);
     }
 }

@@ -1,6 +1,6 @@
 # `ctx-ir` (`ctxir`)
 
-A pure, zero-I/O Rust library implementing a multi-level **Context Compiler IR (`L0 -> IFC -> L1 -> L2 -> L3`)** with RFC 8785 JCS canonical digests, finite-lattice information-flow control, 4-way strictly monotonic budget water-filling, prompt-cache-stable 6-zone prefix layout, and an invertible wire `EnvelopeTemplate` lens for **Anthropic**, **OpenAI**, and **Gemini (`GenerateContent`)**.
+A pure, zero-I/O Rust library implementing a multi-level **Context Compiler IR (`L0 -> IFC -> L1 -> L2 -> L3`)** with RFC 8785 JCS canonical digests, finite-lattice information-flow control, 4-way strictly monotonic budget water-filling, prompt-cache-stable 6-zone prefix layout, and an invertible wire `EnvelopeTemplate` lens for **Anthropic**, **OpenAI Chat Completions**, **OpenAI Responses (`/v1/responses`)**, and **Gemini (`GenerateContent`)**.
 
 See [SPEC.md](./SPEC.md) for the full architectural specification.
 
@@ -11,7 +11,7 @@ flowchart LR
     L0["L0: SourceUnit + TurnGroup + JCS Digest"] --> IFC["IFC: Finite Product Lattice"]
     IFC --> L1["L1: Headroom + 4-Way Monotonic Water-Fill"]
     L1 --> L2["L2: 6-Zone Prefix Layout + append_delta + compact_turns"]
-    L2 --> L3["L3: Provider Lowering (Anthropic | OpenAI | Gemini)"]
+    L2 --> L3["L3: Provider Lowering (Anthropic | OpenAI Chat/Responses | Gemini)"]
     L3 --> LENS["Invertible Lens: materialize() / lift_envelope() / validate_wire_artifact()"]
 ```
 
@@ -23,7 +23,7 @@ flowchart LR
 | `src/ifc.rs` | Finite product information-flow control lattice (`evaluate_ifc`, `project_atom`), `ToolDefinition` provenance gating, caveat enforcement, irreversible-action web taint stripping, blind-evaluation elision, and exhaustive Cartesian tests. |
 | `src/l1.rs` | Headroom deduction (`min(requested, context_window) - output_headroom - thinking_budget`), `MeasureOracle` / `FramingAwareOracle`, fail-closed required-unit checks, 4-way strictly monotonic integer water-filling, and narrow digest-verified boxes-and-glue. |
 | `src/l2.rs` | Explicit 6-zone prefix layout (`ToolCatalog -> TenantPolicy -> RolePlaybook -> FrozenFacts -> MissionMemory -> HistoryAndDeltas`), strict `TrustedDeterministic` gating on Zones 0–3, injective data escaping, chronological `TailEntry` `append_delta`, and IFC-enforced `compact_turns`. |
-| `src/l3.rs` | Pure provider wire lowering (`Anthropic`, `OpenAI`, `Gemini`) keeping untrusted Zone 4 / deltas out of `system`/`developer`/`systemInstruction`, invertible `EnvelopeTemplate` lens (`materialize()`, `lift_envelope()`), and `validate_wire_artifact()`. |
+| `src/l3.rs` | Pure provider wire lowering (`Anthropic`, `OpenAI`, `OpenAiResponses`, `Gemini`) keeping untrusted Zone 4 / deltas out of `system`/`developer`/`systemInstruction`, invertible `EnvelopeTemplate` lens (`materialize()`, `lift_envelope()`), and `validate_wire_artifact()`. |
 
 ## Quickstart
 

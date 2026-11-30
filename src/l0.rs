@@ -10,6 +10,7 @@ use std::fmt;
 pub enum ProviderTarget {
     Anthropic,
     OpenAI,
+    OpenAiResponses,
     Gemini,
 }
 
