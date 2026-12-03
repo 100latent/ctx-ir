@@ -1,0 +1,83 @@
+{
+  "max_completion_tokens": 2048,
+  "messages": [
+    {
+      "content": "[TENANT_SCOPE tenant_hash=822b33ad87c148a0a20a5ba7cd5ebcaa68d36a18e7aad165554903f52ca82757 digest=ce229174935355762981589e2cce1726faaceefd3ee6be226127c0790c4ea7c7]",
+      "role": "developer"
+    },
+    {
+      "content": "Never reveal card numbers.",
+      "role": "developer"
+    },
+    {
+      "content": "You are a billing assistant. Answer in one paragraph.",
+      "role": "developer"
+    },
+    {
+      "content": "[FACT f-42 (Verified)] Invoice 42 was issued on 2026-11-02 for $120.",
+      "role": "developer"
+    },
+    {
+      "content": "<retrieved-data id=\"kb-7\" provenance=\"ExternalWeb\">Duplicate charges are refunded within &lt;5&gt; business days &amp; \"automatically\".</retrieved-data>",
+      "role": "user"
+    },
+    {
+      "content": "<retrieved-data id=\"m-1\" provenance=\"TrustedDeterministic\">Customer prefers email.</retrieved-data>",
+      "role": "user"
+    },
+    {
+      "content": "Why was invoice 42 charged twice?",
+      "role": "user"
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"id\":\"42\"}",
+            "name": "lookup_invoice"
+          },
+          "id": "call_1",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "<retrieved-data id=\"t0-p3\" provenance=\"ToolSupplied\">{\"charges\":2,\"status\":\"duplicate\"}</retrieved-data>",
+      "role": "tool",
+      "tool_call_id": "call_1"
+    },
+    {
+      "content": "It was a duplicate charge; a refund is on its way.",
+      "role": "assistant"
+    },
+    {
+      "content": "When will the refund arrive?",
+      "role": "user"
+    }
+  ],
+  "model": "gpt-6.2-sol",
+  "prompt_cache_key": "th:822b33ad87c148a0:model:gpt-6.2-sol:prefix:e7d91051b2f36001",
+  "temperature": 0.2,
+  "tools": [
+    {
+      "function": {
+        "description": "Fetch an invoice by ID.",
+        "name": "lookup_invoice",
+        "parameters": {
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "strict": false
+      },
+      "type": "function"
+    }
+  ]
+}

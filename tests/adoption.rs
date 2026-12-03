@@ -154,9 +154,12 @@ fn anthropic_thinking_is_replayed_verbatim_and_dropped_for_other_providers() {
 
 #[test]
 fn reasoning_is_dropped_rather_than_redacted() {
-    // The weather tool returns web content; under irreversible actions the whole group is
-    // web-tainted, so the signed reasoning cannot be replayed and is dropped.
-    let labels = ImportLabels::default().with_tool_label("weather", SecurityLabel::external_web());
+    // Assistant output that was itself shaped by web content is labelled as web. Under
+    // irreversible actions IFC would redact it, and signed reasoning cannot be rewritten,
+    // so it is dropped; the web tool output is redacted.
+    let mut labels =
+        ImportLabels::default().with_tool_label("weather", SecurityLabel::external_web());
+    labels.assistant = SecurityLabel::external_web();
     let body = wire(weather_builder(ProviderTarget::Anthropic, &labels).irreversible_actions(true))
         .unwrap();
     let text = body.to_string();

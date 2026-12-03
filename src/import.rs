@@ -156,8 +156,8 @@ impl<'a> Grouper<'a> {
     }
 
     fn start_turn(&mut self) {
-        if let Some(mut g) = self.current.take() {
-            g.aggregated_label = g.recompute_aggregated_label();
+        // Aggregated labels stay at bottom (no extra floor); see `ContextBuilder`.
+        if let Some(g) = self.current.take() {
             self.groups.push(g);
         }
     }

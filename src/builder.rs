@@ -521,8 +521,10 @@ impl ContextBuilder {
     }
 
     fn close_turn(&mut self) {
-        if let Some(mut group) = self.current.take() {
-            group.aggregated_label = group.recompute_aggregated_label();
+        // The group's aggregated label stays at bottom: it is a taint *floor* applied to
+        // every part, so pre-joining the part labels would mark the user's question as
+        // tool output whenever the turn contains a tool result. IFC computes the join.
+        if let Some(group) = self.current.take() {
             self.input.history.push(group);
         }
     }

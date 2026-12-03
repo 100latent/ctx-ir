@@ -1,0 +1,112 @@
+{
+  "max_tokens": 2048,
+  "messages": [
+    {
+      "content": [
+        {
+          "text": "<retrieved-data id=\"kb-7\" provenance=\"ExternalWeb\">Duplicate charges are refunded within &lt;5&gt; business days &amp; \"automatically\".</retrieved-data>",
+          "type": "text"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "<retrieved-data id=\"m-1\" provenance=\"TrustedDeterministic\">Customer prefers email.</retrieved-data>",
+          "type": "text"
+        },
+        {
+          "text": "Why was invoice 42 charged twice?",
+          "type": "text"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "content": [
+        {
+          "id": "call_1",
+          "input": {
+            "id": "42"
+          },
+          "name": "lookup_invoice",
+          "type": "tool_use"
+        }
+      ],
+      "role": "assistant"
+    },
+    {
+      "content": [
+        {
+          "content": "<retrieved-data id=\"t0-p3\" provenance=\"ToolSupplied\">{\"charges\":2,\"status\":\"duplicate\"}</retrieved-data>",
+          "tool_use_id": "call_1",
+          "type": "tool_result"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "content": [
+        {
+          "text": "It was a duplicate charge; a refund is on its way.",
+          "type": "text"
+        }
+      ],
+      "role": "assistant"
+    },
+    {
+      "content": [
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "When will the refund arrive?",
+          "type": "text"
+        }
+      ],
+      "role": "user"
+    }
+  ],
+  "model": "claude-sonnet-5-5",
+  "system": [
+    {
+      "text": "[TENANT_SCOPE tenant_hash=822b33ad87c148a0a20a5ba7cd5ebcaa68d36a18e7aad165554903f52ca82757 digest=69ce87bf5cc698bfe29c646d17d5b69c7fd0dfbcc8765c825c4d80f7987d993f]",
+      "type": "text"
+    },
+    {
+      "text": "Never reveal card numbers.",
+      "type": "text"
+    },
+    {
+      "cache_control": {
+        "type": "ephemeral"
+      },
+      "text": "You are a billing assistant. Answer in one paragraph.",
+      "type": "text"
+    },
+    {
+      "cache_control": {
+        "type": "ephemeral"
+      },
+      "text": "[FACT f-42 (Verified)] Invoice 42 was issued on 2026-11-02 for $120.",
+      "type": "text"
+    }
+  ],
+  "temperature": 0.2,
+  "tools": [
+    {
+      "description": "Fetch an invoice by ID.",
+      "input_schema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "lookup_invoice"
+    }
+  ]
+}
