@@ -396,13 +396,15 @@ pub fn compile_l2_to_l3(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
 }
 
 /// Lowers `L2Layout` like [`compile_l2_to_l3`], then measures the final request body with
-/// `oracle.measure_wire` and fails closed if it exceeds `layout.usable_input_budget`.
+/// `validate_wire_artifact`, measures the body with `oracle.measure_wire`, and fails
+/// closed if it exceeds `layout.usable_input_budget`.
 /// Earlier stages budget with per-unit estimates; this checks the bytes actually sent.
 pub fn compile_l2_to_l3_checked(
     layout: &L2Layout,
     oracle: &dyn MeasureOracle,
 ) -> Result<L3WireArtifact, L3Error> {
     let artifact = compile_l2_to_l3(layout)?;
+    validate_wire_artifact(&artifact)?;
     let measured_tokens = oracle.measure_wire(&artifact.wire_body);
     if measured_tokens > layout.usable_input_budget {
         return Err(L3Error::FinalBudgetExceeded {
@@ -727,6 +729,12 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
 
     if layout.target_model.thinking_budget > 0 {
         if anthropic_model_uses_budget_thinking(&layout.target_model.model_id) {
+            if layout.target_model.thinking_budget < 1_024 {
+                return Err(L3Error::InvalidGenerationBudget(format!(
+                    "model '{}' needs thinking budget_tokens >= 1024, got {}",
+                    layout.target_model.model_id, layout.target_model.thinking_budget
+                )));
+            }
             b.push_literal(",\"thinking\":{\"budget_tokens\":");
             b.push_literal(&layout.target_model.thinking_budget.to_string());
             b.push_literal(",\"type\":\"enabled\"}");
@@ -787,32 +795,37 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
 }
 
 /// Whether an Anthropic model ID predates adaptive thinking (Claude 4.5 and earlier), and
-/// so still takes `thinking: {type: "enabled", budget_tokens}`. Unrecognised IDs are
-/// treated as current models (adaptive thinking).
-fn anthropic_model_uses_budget_thinking(model_id: &str) -> bool {
-    let id = model_id.rsplit('/').next().unwrap_or(model_id);
-    let id = id.split('@').next().unwrap_or(id);
-    let id = id.strip_prefix("anthropic.").unwrap_or(id);
-    if id.starts_with("claude-3") {
-        return true;
+/// so still takes `thinking: {type: "enabled", budget_tokens}`. Accepts first-party IDs
+/// (`claude-sonnet-4-5-20250929`, `claude-3-7-sonnet-latest`), Bedrock IDs with or without
+/// a regional prefix (`us.anthropic.claude-3-5-sonnet-20240620-v1:0`), Vertex IDs
+/// (`claude-opus-4@20250514`) and path-style IDs. Unrecognised IDs are treated as current
+/// models (adaptive thinking).
+pub(crate) fn anthropic_model_uses_budget_thinking(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    let mut id = lower.as_str();
+    if let Some(pos) = id.rfind('/') {
+        id = &id[pos + 1..];
     }
-    for family in ["claude-opus-", "claude-sonnet-", "claude-haiku-"] {
-        if let Some(rest) = id.strip_prefix(family) {
-            let mut nums = rest.split('-').map_while(|p| {
-                (!p.is_empty() && p.len() <= 2 && p.bytes().all(|b| b.is_ascii_digit()))
-                    .then(|| p.parse::<u32>().ok())
-                    .flatten()
-            });
-            let major = nums.next();
-            let minor = nums.next().unwrap_or(0);
-            return match major {
-                Some(m) if m < 4 => true,
-                Some(4) => minor < 6,
-                _ => false,
-            };
-        }
+    if let Some(pos) = id.rfind("anthropic.") {
+        id = &id[pos + "anthropic.".len()..];
     }
-    false
+    let id = id.split(['@', ':']).next().unwrap_or(id);
+    let Some(rest) = id.strip_prefix("claude-") else {
+        return false;
+    };
+    let is_version =
+        |t: &str| !t.is_empty() && t.len() <= 2 && t.bytes().all(|b| b.is_ascii_digit());
+    let tokens: Vec<&str> = rest.split(['-', '.']).collect();
+    let Some(first_num) = tokens.iter().position(|t| is_version(t)) else {
+        return false;
+    };
+    let major: u32 = tokens[first_num].parse().unwrap_or(0);
+    let minor: u32 = tokens
+        .get(first_num + 1)
+        .filter(|t| is_version(t))
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0);
+    major < 4 || (major == 4 && minor < 6)
 }
 
 fn strip_cache_control_from_schema(node: &serde_json::Value) -> serde_json::Value {

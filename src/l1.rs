@@ -665,8 +665,24 @@ pub fn compile_l0_to_l1(
     }
     // The newest TurnGroup is the request being answered (the latest user turn or tool
     // results). It is always required: dropping it would yield a request with no question.
-    let pinned_latest_turn = candidate_turns.pop();
-    let pinned_turn_cost = pinned_latest_turn.as_ref().map_or(0, |t| t.token_cost);
+    // When it opens on the assistant side (for example a tool call with its results), the
+    // pin reaches back to the nearest group that opens with user text, so the kept
+    // history never starts with an assistant message.
+    let pin_start = candidate_turns
+        .iter()
+        .rposition(|t| t.group.starts_with_user())
+        .unwrap_or(candidate_turns.len().saturating_sub(1));
+    let pinned_turns: Vec<AdmittedTurn> = if candidate_turns.is_empty() {
+        Vec::new()
+    } else {
+        candidate_turns.split_off(pin_start)
+    };
+    let pinned_turn_cost = checked_sum_u32(pinned_turns.iter().map(|t| t.token_cost)).ok_or(
+        CompileError::MandatoryBudgetExceeded {
+            required_tokens: u32::MAX,
+            usable_budget: usable_input_budget,
+        },
+    )?;
 
     // Fail-closed mandatory check using overflow-checked u64 arithmetic
     let mandatory_units_cost = checked_sum_u32(
@@ -810,9 +826,10 @@ pub fn compile_l0_to_l1(
     // always ending with the pinned latest turn (already paid for in `mandatory_total`).
     let mut hist_cap_left = zone_caps[3];
     let mut kept_rev = Vec::new();
-    if let Some(latest) = pinned_latest_turn {
-        attempt_taint = attempt_taint.join(&latest.group.aggregated_label);
-        kept_rev.push(latest);
+    let pinned_count = pinned_turns.len();
+    for pinned in pinned_turns.into_iter().rev() {
+        attempt_taint = attempt_taint.join(&pinned.group.aggregated_label);
+        kept_rev.push(pinned);
     }
     let mut dropped_turns = Vec::new();
     let mut stopped_history = false;
@@ -834,7 +851,27 @@ pub fn compile_l0_to_l1(
         }
     }
     kept_rev.reverse();
-    dropped_turns.reverse();
+    // The oldest kept turn must open with user text. Drop leading assistant-opening
+    // turns from the optional part of the suffix (pinned turns already start on a user
+    // group when one exists). This keeps admission monotone in the budget: a larger
+    // budget keeps a longer suffix, whose first user-opening group is no later.
+    let mut leading_trim = 0usize;
+    while leading_trim < kept_rev.len().saturating_sub(pinned_count)
+        && !kept_rev[leading_trim].group.starts_with_user()
+    {
+        leading_trim += 1;
+    }
+    for trimmed in kept_rev.drain(..leading_trim) {
+        optional_used_by_zone[3] -= trimmed.token_cost;
+        dropped_turns.push(OmissionRecord {
+            unit_id: format!("turn:{}", trimmed.group.turn_index),
+            zone: OptionalZone::SupplementalHistory,
+            tier: PriorityTier::P0Critical,
+            score_bp: trimmed.group.turn_index.min(u32::from(u16::MAX)) as u16,
+            reason: OmissionReason::BudgetExceeded,
+        });
+    }
+    dropped_turns.sort_by_key(|o| o.score_bp);
     omissions.extend(dropped_turns);
 
     let optional_total_used =

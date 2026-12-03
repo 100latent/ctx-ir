@@ -2,8 +2,8 @@
 //! pure `append_delta`, and `TurnGroup` compaction with taint-join preservation.
 
 use crate::ifc::{
-    evaluate_ifc, project_atom, project_turn_group, safe_identifier, AtomClass, IfcDecision,
-    IfcRefusalReason, RetentionClass,
+    evaluate_ifc, opaque_handle, project_atom, project_turn_group, safe_identifier, AtomClass,
+    IfcDecision, IfcRefusalReason, RetentionClass,
 };
 use crate::l0::{
     canonicalize_json_value, sha256_hex, validate_turn_group_with_seen, AttemptPolicy,
@@ -240,6 +240,16 @@ pub fn escape_xml_attr(input: &str) -> String {
         }
     }
     out
+}
+
+/// The ID that goes in a `<retrieved-data id=...>` attribute. A redacted unit's ID is
+/// caller- or attacker-supplied text, so it is replaced by an opaque handle.
+fn wire_unit_id(unit_id: &str, redacted: bool) -> String {
+    if redacted {
+        opaque_handle(unit_id)
+    } else {
+        unit_id.to_string()
+    }
 }
 
 /// Wraps untrusted or retrieved data in an injectively escaped `<retrieved-data>` envelope.
@@ -560,7 +570,11 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
             zone4_mission_memory.push(DataSegment {
                 unit_id: item.unit_id.clone(),
                 display_name: item.display_name.clone(),
-                escaped_xml: escape_marked_data(&item.unit_id, item.label.provenance, &payload),
+                escaped_xml: escape_marked_data(
+                    &wire_unit_id(&item.unit_id, item.redacted),
+                    item.label.provenance,
+                    &payload,
+                ),
                 raw_payload: payload,
                 form: item.selected_form,
                 is_json,
@@ -611,7 +625,11 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
                 zone4_mission_memory.push(DataSegment {
                     unit_id: item.unit_id.clone(),
                     display_name: item.display_name.clone(),
-                    escaped_xml: escape_marked_data(&item.unit_id, item.label.provenance, &payload),
+                    escaped_xml: escape_marked_data(
+                        &wire_unit_id(&item.unit_id, item.redacted),
+                        item.label.provenance,
+                        &payload,
+                    ),
                     raw_payload: payload,
                     form: item.selected_form,
                     is_json,
@@ -722,11 +740,15 @@ pub fn append_delta(
                 });
             }
             _ => {
+                let redacted = matches!(decision, IfcDecision::AdmitRedactedProjection { .. });
                 let effective =
                     project_atom(&delta.atom, &delta.delta_id, &delta.display_name, decision);
                 let (raw, _) = render_atom_payload(&effective)?;
-                let rendered_content =
-                    escape_marked_data(&delta.delta_id, delta.label.provenance, &raw);
+                let rendered_content = escape_marked_data(
+                    &wire_unit_id(&delta.delta_id, redacted),
+                    delta.label.provenance,
+                    &raw,
+                );
                 next.attempt_taint = next.attempt_taint.join(&delta.label);
                 next.zone5_history_and_deltas
                     .entries
@@ -1120,6 +1142,12 @@ mod tests {
                 TurnGroup {
                     turn_index: 0,
                     parts: vec![
+                        TurnPartNode {
+                            id: "p-user".into(),
+                            role: TurnPartRole::UserText,
+                            label: SecurityLabel::bottom(),
+                            atom: ContentAtom::Text("Fetch the page".into()),
+                        },
                         TurnPartNode {
                             id: "p0".into(),
                             role: TurnPartRole::AssistantToolUse {
