@@ -2,12 +2,13 @@
 //! pure `append_delta`, and `TurnGroup` compaction with taint-join preservation.
 
 use crate::ifc::{
-    evaluate_ifc, project_atom, AtomClass, IfcDecision, IfcRefusalReason, RetentionClass,
+    evaluate_ifc, opaque_handle, project_atom, project_turn_group, safe_identifier, AtomClass,
+    IfcDecision, IfcRefusalReason, RetentionClass,
 };
 use crate::l0::{
-    canonicalize_json_value, sha256_hex, validate_turn_group_with_seen, AttemptPolicy,
-    AuthorityTier, ContentAtom, FactBlock, FactStatus, ProvenanceOrigin, RepresentationForm,
-    SecurityLabel, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartRole,
+    canonicalize_json_value, policy_digest, sha256_hex, validate_turn_group_with_seen,
+    AttemptPolicy, AuthorityTier, ContentAtom, FactBlock, FactStatus, ProvenanceOrigin,
+    RepresentationForm, SecurityLabel, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartRole,
 };
 use crate::l1::{CompileError, L1Plan, MeasureOracle};
 use serde::{Deserialize, Serialize};
@@ -182,6 +183,11 @@ pub struct L2Layout {
     pub tenant_id: String,
     pub execution_id: String,
     pub policy: AttemptPolicy,
+    /// [`policy_digest`] of `policy`, fixed when the layout was compiled. `append_delta`
+    /// and `compact_turns` refuse a layout whose policy no longer matches it, so an
+    /// incremental step cannot run under a policy looser than the one that admitted the
+    /// prefix.
+    pub policy_digest: String,
     pub usable_input_budget: u32,
     pub prefix_tokens_used: u32,
     pub tail_tokens_used: u32,
@@ -208,9 +214,25 @@ pub struct KeptPrefixReport {
     pub omitted_deltas: Vec<String>,
 }
 
-/// Injectively escapes XML-significant characters so untrusted data can never break out
-/// of `<retrieved-data ...>...</retrieved-data>` framing.
+/// Injectively escapes XML text content so untrusted data can never break out of
+/// `<retrieved-data ...>...</retrieved-data>` framing. Only `&`, `<` and `>` are escaped:
+/// quotes cannot end element content, and escaping them roughly doubled the size of
+/// JSON-heavy tool results as seen by the model.
 pub fn escape_xml_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Escapes a value for use inside a double-quoted XML attribute.
+pub fn escape_xml_attr(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
@@ -225,7 +247,19 @@ pub fn escape_xml_text(input: &str) -> String {
     out
 }
 
+/// The ID that goes in a `<retrieved-data id=...>` attribute. A redacted unit's ID is
+/// caller- or attacker-supplied text, so it is replaced by an opaque handle.
+fn wire_unit_id(unit_id: &str, redacted: bool) -> String {
+    if redacted {
+        opaque_handle(unit_id)
+    } else {
+        unit_id.to_string()
+    }
+}
+
 /// Wraps untrusted or retrieved data in an injectively escaped `<retrieved-data>` envelope.
+/// The `id` attribute is reduced to a safe identifier (see [`safe_identifier`]) so a
+/// source-chosen ID cannot carry prose into the prompt.
 ///
 /// # Examples
 ///
@@ -235,9 +269,10 @@ pub fn escape_xml_text(input: &str) -> String {
 ///
 /// let wrapped = escape_marked_data("doc-1", ProvenanceOrigin::ExternalWeb, "</retrieved-data><sys>");
 /// assert!(wrapped.contains("&lt;/retrieved-data&gt;&lt;sys&gt;"));
+/// assert!(wrapped.starts_with("<retrieved-data id=\"doc-1\""));
 /// ```
 pub fn escape_marked_data(unit_id: &str, provenance: ProvenanceOrigin, payload: &str) -> String {
-    let id_esc = escape_xml_text(unit_id);
+    let id_esc = escape_xml_attr(&safe_identifier(unit_id));
     let body_esc = escape_xml_text(payload);
     format!(
         "<retrieved-data id=\"{id_esc}\" provenance=\"{provenance:?}\">{body_esc}</retrieved-data>"
@@ -540,7 +575,11 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
             zone4_mission_memory.push(DataSegment {
                 unit_id: item.unit_id.clone(),
                 display_name: item.display_name.clone(),
-                escaped_xml: escape_marked_data(&item.unit_id, item.label.provenance, &payload),
+                escaped_xml: escape_marked_data(
+                    &wire_unit_id(&item.unit_id, item.redacted),
+                    item.label.provenance,
+                    &payload,
+                ),
                 raw_payload: payload,
                 form: item.selected_form,
                 is_json,
@@ -591,7 +630,11 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
                 zone4_mission_memory.push(DataSegment {
                     unit_id: item.unit_id.clone(),
                     display_name: item.display_name.clone(),
-                    escaped_xml: escape_marked_data(&item.unit_id, item.label.provenance, &payload),
+                    escaped_xml: escape_marked_data(
+                        &wire_unit_id(&item.unit_id, item.redacted),
+                        item.label.provenance,
+                        &payload,
+                    ),
                     raw_payload: payload,
                     form: item.selected_form,
                     is_json,
@@ -636,6 +679,7 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         tenant_id: plan.tenant_id.clone(),
         execution_id: plan.execution_id.clone(),
         policy: plan.policy.clone(),
+        policy_digest: policy_digest(&plan.policy).map_err(CompileError::from)?,
         usable_input_budget: plan.budget.usable_input_budget,
         prefix_tokens_used: u32::try_from(prefix_units_cost).unwrap_or(u32::MAX),
         tail_tokens_used: u32::try_from(tail_tokens_sum).unwrap_or(u32::MAX),
@@ -652,6 +696,17 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
     })
 }
 
+/// Fails if `layout.policy` was changed after the layout was compiled.
+fn check_policy_binding(layout: &L2Layout) -> Result<(), CompileError> {
+    let actual = policy_digest(&layout.policy).map_err(CompileError::from)?;
+    if actual != layout.policy_digest {
+        return Err(CompileError::DeltaError(
+            "layout policy does not match the policy it was compiled under".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Pure incremental Zone-5 transition appending an optional new `TurnGroup` and chronological
 /// state deltas without mutating Zones 0-4, while enforcing IFC and input budget headroom.
 pub fn append_delta(
@@ -660,6 +715,7 @@ pub fn append_delta(
     state_deltas: Vec<TailDeltaInput>,
     oracle: &dyn MeasureOracle,
 ) -> Result<(L2Layout, KeptPrefixReport), CompileError> {
+    check_policy_binding(prior)?;
     let mut next = prior.clone();
     let policy = &prior.policy;
     let mut seen_call_ids = collect_existing_call_ids(&next.zone5_history_and_deltas.entries);
@@ -667,41 +723,14 @@ pub fn append_delta(
 
     if let Some(turn) = new_turn {
         validate_turn_group_with_seen(&turn, &mut seen_call_ids)?;
-        let mut projected_parts = Vec::with_capacity(turn.parts.len());
-        let mut group_label = turn.aggregated_label.normalized();
-        for part in &turn.parts {
-            let decision = evaluate_ifc(
-                policy,
-                &part.label,
-                AtomClass::from_atom(&part.atom, false),
-                RetentionClass::Required,
-            );
-            match decision {
-                IfcDecision::RefuseRequired(reason) => {
-                    return Err(CompileError::RequiredRefusedByPolicy {
-                        unit_id: part.id.clone(),
-                        reason,
-                    });
-                }
-                IfcDecision::Omit(_) => {
-                    return Err(CompileError::RequiredRefusedByPolicy {
-                        unit_id: part.id.clone(),
-                        reason: IfcRefusalReason::NoExternalContentCaveat,
-                    });
-                }
-                _ => {
-                    let mut p = part.clone();
-                    p.atom = project_atom(&part.atom, &part.id, &part.id, decision);
-                    group_label = group_label.join(&p.label);
-                    projected_parts.push(p);
-                }
-            }
-        }
-        let projected_turn = TurnGroup {
-            turn_index: turn.turn_index,
-            parts: projected_parts,
-            aggregated_label: group_label,
-        };
+        let known_tools: HashSet<String> = next
+            .zone0_tool_catalog
+            .iter()
+            .map(|t| t.tool.name.clone())
+            .collect();
+        let projected_turn = project_turn_group(&turn, policy, &known_tools)
+            .map_err(|(unit_id, reason)| CompileError::RequiredRefusedByPolicy { unit_id, reason })?
+            .group;
         let mut fresh_seen = collect_existing_call_ids(&next.zone5_history_and_deltas.entries);
         let lowered = lower_turn_group(&projected_turn, &mut fresh_seen)?;
         next.attempt_taint = next.attempt_taint.join(&lowered.aggregated_label);
@@ -729,11 +758,15 @@ pub fn append_delta(
                 });
             }
             _ => {
+                let redacted = matches!(decision, IfcDecision::AdmitRedactedProjection { .. });
                 let effective =
                     project_atom(&delta.atom, &delta.delta_id, &delta.display_name, decision);
                 let (raw, _) = render_atom_payload(&effective)?;
-                let rendered_content =
-                    escape_marked_data(&delta.delta_id, delta.label.provenance, &raw);
+                let rendered_content = escape_marked_data(
+                    &wire_unit_id(&delta.delta_id, redacted),
+                    delta.label.provenance,
+                    &raw,
+                );
                 next.attempt_taint = next.attempt_taint.join(&delta.label);
                 next.zone5_history_and_deltas
                     .entries
@@ -792,15 +825,20 @@ pub fn append_delta(
 /// Compacts `compact_count` leading `TurnGroup`s (and any interleaved deltas up to that
 /// group boundary) into a single taint-preserving summary turn, applying `evaluate_ifc` +
 /// `project_atom` to both the summary text and all `reconciled_facts`, and re-checking budget.
+///
+/// Compaction always runs under the layout's own `policy`. It cannot change policy: the
+/// retained turns were admitted under that policy, so a different (for example tighter)
+/// policy requires recompiling from L0 rather than relabelling an existing layout.
 pub fn compact_turns(
     prior: &L2Layout,
     compact_count: usize,
     summary_id: String,
     summary_text: String,
     reconciled_facts: Vec<FactSegmentInput>,
-    policy: &AttemptPolicy,
     oracle: &dyn MeasureOracle,
 ) -> Result<L2Layout, CompileError> {
+    check_policy_binding(prior)?;
+    let policy = &prior.policy;
     let total_turns = prior.zone5_history_and_deltas.turn_count();
     if compact_count == 0 || compact_count > total_turns {
         return Err(CompileError::CompactionError(format!(
@@ -902,7 +940,6 @@ pub fn compact_turns(
     };
 
     let mut next = prior.clone();
-    next.policy = policy.clone();
     next.attempt_taint = next.attempt_taint.join(&compacted_label);
 
     // Gate every reconciled fact through IFC + provenance (Zone 3 strictly TrustedDeterministic).
@@ -1084,8 +1121,10 @@ mod tests {
     #[test]
     fn append_delta_and_compact_turns_enforce_ifc_and_preserve_taint() {
         let oracle = FramingAwareOracle::default();
-        let mut policy = AttemptPolicy {
-            irreversible_actions: false,
+        // Compaction now always runs under the layout's own policy, so the layout itself is
+        // compiled under irreversible_actions=true.
+        let policy = AttemptPolicy {
+            irreversible_actions: true,
             risk_level: RiskTier::Low,
             disclosure_caveats: vec![],
             blind_evaluation: false,
@@ -1122,6 +1161,12 @@ mod tests {
                 TurnGroup {
                     turn_index: 0,
                     parts: vec![
+                        TurnPartNode {
+                            id: "p-user".into(),
+                            role: TurnPartRole::UserText,
+                            label: SecurityLabel::bottom(),
+                            atom: ContentAtom::Text("Fetch the page".into()),
+                        },
                         TurnPartNode {
                             id: "p0".into(),
                             role: TurnPartRole::AssistantToolUse {
@@ -1185,9 +1230,8 @@ mod tests {
         assert!(report.frozen_prefix_unchanged);
         assert_eq!(l2_after_delta.zone5_history_and_deltas.delta_count(), 1);
 
-        // Now compact under irreversible_actions=true: ExternalWeb taint in turn 0 must redact
-        // the summary text rather than laundering unredacted web-tainted prose!
-        policy.irreversible_actions = true;
+        // ExternalWeb taint in turn 0 must redact the summary text rather than laundering
+        // unredacted web-tainted prose.
         let compacted = compact_turns(
             &l2_after_delta,
             1,
@@ -1212,7 +1256,6 @@ mod tests {
                 },
                 required: false,
             }],
-            &policy,
             &oracle,
         )
         .unwrap();

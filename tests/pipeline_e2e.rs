@@ -376,7 +376,6 @@ fn e2e_delta_and_compaction_round_trip_through_l3_lens() {
         "compacted-0".into(),
         "Reviewed PO-889; ledger reported disputed.".into(),
         vec![],
-        &input.policy,
         &oracle,
     )
     .unwrap();

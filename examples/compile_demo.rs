@@ -234,7 +234,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "summary-t0".into(),
         "Confirmed SLA-99 requires dual sign-off.".into(),
         vec![],
-        &l0.policy,
         &oracle,
     )?;
     let l3_compacted = compile_l2_to_l3(&compacted)?;

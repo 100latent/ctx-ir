@@ -367,6 +367,15 @@ pub struct TurnGroup {
 }
 
 impl TurnGroup {
+    /// True when the group opens with user text. Providers require a conversation to
+    /// start on the user side, so only such a group can be the oldest kept turn.
+    pub fn starts_with_user(&self) -> bool {
+        matches!(
+            self.parts.first().map(|p| &p.role),
+            Some(TurnPartRole::UserText)
+        )
+    }
+
     /// Computes the lattice join of all part labels in this group.
     pub fn recompute_aggregated_label(&self) -> SecurityLabel {
         let mut acc = self.aggregated_label.normalized();
@@ -410,6 +419,11 @@ pub enum L0Error {
         turn_index: u32,
         detail: String,
     },
+    /// A `TurnGroup` with no parts lowers to an empty provider message, which every
+    /// provider rejects.
+    EmptyTurnGroup {
+        turn_index: u32,
+    },
 }
 
 impl fmt::Display for L0Error {
@@ -435,6 +449,9 @@ impl fmt::Display for L0Error {
             ),
             Self::UnpairedToolCalls { turn_index, detail } => {
                 write!(f, "turn {turn_index} violates tool-call/result pairing: {detail}")
+            }
+            Self::EmptyTurnGroup { turn_index } => {
+                write!(f, "turn {turn_index} has no parts")
             }
         }
     }
@@ -500,6 +517,11 @@ pub fn validate_turn_group_with_seen(
     group: &TurnGroup,
     seen_call_ids: &mut HashSet<String>,
 ) -> Result<(), L0Error> {
+    if group.parts.is_empty() {
+        return Err(L0Error::EmptyTurnGroup {
+            turn_index: group.turn_index,
+        });
+    }
     let mut pending_calls: Vec<(String, String)> = Vec::new();
     let mut receiving_results = false;
 
@@ -760,6 +782,17 @@ pub fn canonical_json_l0(input: &L0ContextInput) -> Result<String, L0Error> {
     let value = serde_json::to_value(&normalized)
         .map_err(|e| L0Error::SerializationFailed(e.to_string()))?;
     canonicalize_json_value(&value)
+}
+
+/// SHA-256 over the canonical JSON of an `AttemptPolicy`, with caveats sorted and
+/// deduplicated so equivalent policies digest the same.
+pub fn policy_digest(policy: &AttemptPolicy) -> Result<String, L0Error> {
+    let mut normalized = policy.clone();
+    normalized.disclosure_caveats.sort();
+    normalized.disclosure_caveats.dedup();
+    let value = serde_json::to_value(&normalized)
+        .map_err(|e| L0Error::SerializationFailed(e.to_string()))?;
+    Ok(sha256_hex(canonicalize_json_value(&value)?.as_bytes()))
 }
 
 /// Computes the deterministic SHA-256 hex digest of an `L0ContextInput`.

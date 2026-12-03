@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **`l1`**: The newest `TurnGroup` (the request being answered) is now always required. Under budget pressure it could previously be dropped while compilation still succeeded, producing a request with no question; it now counts toward the mandatory budget and fails closed with `MandatoryBudgetExceeded` if it cannot fit. When the newest group opens on the assistant side (a tool call with its results), the pin reaches back to the nearest group that opens with user text. Leading assistant-opening turns are trimmed from the kept history and reported as omissions, so the history never starts with an assistant message. Removed `unreachable!` panics from library paths.
+- **`l0`**: `validate_turn_group` rejects an empty `TurnGroup` (`L0Error::EmptyTurnGroup`).
+- **`ifc`**: Redaction under `irreversible_actions` + `ExternalWeb` now covers every model-visible field. JSON object keys are no longer echoed (only a field count), display names, unit IDs and fact IDs become opaque handles (`opaque_handle`), so identifier-shaped attacker text cannot pass through. MIME types are limited to an allowlist (`safe_mime_type`), and digest strings that are not SHA-256 hex are re-hashed (`safe_sha256_hex`). History is projected a whole group at a time through the new `project_turn_group` (used by L1 and `append_delta`): each part is judged under the group's aggregated label joined with its own, both sides of a redacted tool call share one opaque `call_id`, and a redacted call keeps its `tool_name` only when a trusted tool catalog declares it. `<retrieved-data id=…>` attributes of redacted units and deltas also use opaque handles.
+- **`l2`**: `escape_xml_text` now escapes only `&`, `<` and `>` in element content (attributes use the new `escape_xml_attr`), which removes the ~2.3x inflation of JSON tool results. `<retrieved-data id=…>` attributes use `safe_identifier` (now `[A-Za-z0-9_-]{1,64}`, else an opaque handle).
+- **`l2`** (breaking): `compact_turns` no longer takes a `policy` argument; it always runs under the layout's own policy. Passing a different policy could relabel a layout and let previously admitted content through under rules it was never checked against. Recompile from L0 to change policy.
+- **`l2`**: `L2Layout` records `policy_digest`; `append_delta` and `compact_turns` refuse a layout whose `policy` was changed after compilation.
+- **`l3`**: Anthropic lowering emits `thinking: {"type": "adaptive"}` for Claude 4.6 and later (a fixed `budget_tokens` is rejected by current models) and keeps `{"type": "enabled", "budget_tokens"}` for older model IDs, including Bedrock (`us.anthropic.claude-…`), Vertex (`claude-…@date`) and `claude-3-x-family` forms. An older model with a thinking budget under 1024 now fails with `InvalidGenerationBudget`.
+- **`l3`**: Anthropic lowering now places a rolling `cache_control` breakpoint on the last content block of the conversation, so an agent loop's growing history is cached. At most 3 breakpoints go on the static prefix (end of system, end of Zones 1–2, Zone 4, then tools), chosen without looking at history so they do not move when history first appears. When the newest history entry adds more than 20 blocks (the cache lookback window) and a slot is free, the end of the previous entry also gets a breakpoint.
+- **`l3`**: `validate_wire_artifact` now rejects provider-invalid requests: duplicate or malformed tool names, non-object tool schemas, Anthropic conversations that do not start with `user` or do not alternate roles, empty Anthropic text blocks, Gemini conversations that do not start with `user`, and unknown Anthropic `thinking` types, adaptive thinking with `budget_tokens`, non-object `tool_use` input, whitespace-only system text, schema `type` other than exactly `"object"` (Gemini accepts any case), non-object `properties`, Gemini roles that do not alternate `user`/`model`, non-array Gemini `tools` or `functionDeclarations`, and Gemini function names over 128 characters. OpenAI lowering no longer silently replaces a non-object schema with an empty one.
+
+### Added
+- **`l1`**: `MeasureOracle::measure_wire` (default: 4 bytes per token) for measuring a lowered request body.
+- **`l3`**: `compile_l2_to_l3_checked` runs `validate_wire_artifact`, measures the final request with the oracle and fails closed with `L3Error::FinalBudgetExceeded`. `compile_to_l3` uses it, and when the request runs over it recompiles up to `MAX_BUDGET_RETRIES` times with part of the budget reserved, so optional content is dropped to make room.
+- **`l1`**: `FramingAwareOracle` counts JSON and XML escaping, the `<retrieved-data>` wrapper on every non-tool unit, and a larger media descriptor, so its estimates track the lowered request more closely.
+- **`l0`**: `policy_digest`.
+- **`tests/correctness_regressions.rs`**: Regression tests for each fix above.
+
+### Changed
+- Docs now list all four provider targets (Anthropic, OpenAI Chat Completions, OpenAI Responses, Gemini). The OpenAI Responses lowering landed after 0.1.0 and is part of this release.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added

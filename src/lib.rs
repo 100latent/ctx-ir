@@ -81,7 +81,7 @@ pub mod l3;
 use l0::L0ContextInput;
 use l1::{compile_l0_to_l1, CompileError, MeasureOracle};
 use l2::{compile_l1_to_l2, L2Layout};
-use l3::{compile_l2_to_l3, L3Error, L3WireArtifact};
+use l3::{compile_l2_to_l3_checked, L3Error, L3WireArtifact};
 use std::fmt;
 
 /// Unified error type for end-to-end compilation helpers.
@@ -124,12 +124,80 @@ pub fn compile_to_l2(
     Ok(l2)
 }
 
-/// Compiles `L0ContextInput` end-to-end through `IFC -> L1 -> L2 -> L3`.
+/// Compiles `L0ContextInput` end-to-end through `IFC -> L1 -> L2 -> L3`, then checks the
+/// final request body against the usable input budget (see
+/// [`l3::compile_l2_to_l3_checked`]).
+///
+/// Per-unit estimates can undercount the lowered request. When the final body measures
+/// over budget, the plan is recompiled with part of the budget reserved as extra fixed
+/// overhead (the usable budget itself is unchanged), so optional content is dropped to
+/// make room. The reserve scales the estimate by how far it undercounted. This retries at
+/// most [`MAX_BUDGET_RETRIES`] times, then returns the `FinalBudgetExceeded` error.
 pub fn compile_to_l3(
     input: &L0ContextInput,
     oracle: &dyn MeasureOracle,
 ) -> Result<L3WireArtifact, CompilePipelineError> {
-    let l2 = compile_to_l2(input, oracle)?;
-    let l3 = compile_l2_to_l3(&l2)?;
-    Ok(l3)
+    let mut reserved: u32 = 0;
+    let mut attempt = 0;
+    loop {
+        let reserving = ReservingOracle {
+            inner: oracle,
+            reserved,
+        };
+        let l2 = compile_to_l2(input, &reserving)?;
+        match compile_l2_to_l3_checked(&l2, oracle) {
+            Err(L3Error::FinalBudgetExceeded {
+                measured_tokens,
+                usable_budget,
+            }) if attempt < MAX_BUDGET_RETRIES => {
+                // Estimated content (excluding the current reserve) that measured as
+                // `measured_tokens`. Shrink the estimated room by the same ratio, with 5%
+                // slack so a near miss converges.
+                let estimated = u64::from(l2.prefix_tokens_used)
+                    .saturating_add(u64::from(l2.tail_tokens_used))
+                    .saturating_sub(u64::from(reserved))
+                    .max(1);
+                let target = estimated * u64::from(usable_budget) * 95
+                    / (u64::from(measured_tokens.max(1)) * 100);
+                let target_reserve = u64::from(usable_budget).saturating_sub(target);
+                let next = u32::try_from(target_reserve).unwrap_or(u32::MAX);
+                reserved = next.max(reserved.saturating_add(usable_budget / 50).max(1));
+                attempt += 1;
+            }
+            other => return Ok(other?),
+        }
+    }
+}
+
+/// How many times [`compile_to_l3`] recompiles after the final request runs over budget.
+pub const MAX_BUDGET_RETRIES: u32 = 3;
+
+/// Wraps an oracle and adds `reserved` tokens to the fixed overhead.
+struct ReservingOracle<'a> {
+    inner: &'a dyn MeasureOracle,
+    reserved: u32,
+}
+
+impl MeasureOracle for ReservingOracle<'_> {
+    fn measure_unit(
+        &self,
+        atom: &l0::ContentAtom,
+        display_name: &str,
+        tool: Option<&l0::ToolDefinition>,
+        provenance: l0::ProvenanceOrigin,
+    ) -> u32 {
+        self.inner
+            .measure_unit(atom, display_name, tool, provenance)
+    }
+    fn measure_turn(&self, turn: &l0::TurnGroup) -> u32 {
+        self.inner.measure_turn(turn)
+    }
+    fn measure_fixed_overhead(&self, target: &l0::TargetModelSpec) -> u32 {
+        self.inner
+            .measure_fixed_overhead(target)
+            .saturating_add(self.reserved)
+    }
+    fn measure_wire(&self, wire_body: &[u8]) -> u32 {
+        self.inner.measure_wire(wire_body)
+    }
 }
