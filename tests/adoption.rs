@@ -1,0 +1,259 @@
+//! Tests for the adoption surface: `ContextBuilder`, the message importers, reasoning
+//! replay and request passthrough.
+
+use ctx_ir::{
+    builder::ContextBuilder,
+    compile_to_l3,
+    import::{import_anthropic_messages, import_openai_chat, ImportError, ImportLabels},
+    l0::{FactStatus, PriorityTier, ProvenanceOrigin, ProviderTarget, SecurityLabel},
+    l1::FramingAwareOracle,
+    l3::{validate_wire_artifact, L3Error},
+    CompilePipelineError,
+};
+use serde_json::{json, Value};
+
+const PROVIDERS: [ProviderTarget; 4] = [
+    ProviderTarget::Anthropic,
+    ProviderTarget::OpenAI,
+    ProviderTarget::OpenAiResponses,
+    ProviderTarget::Gemini,
+];
+
+fn model_for(provider: ProviderTarget) -> &'static str {
+    match provider {
+        ProviderTarget::Anthropic => "claude-sonnet-5-5",
+        ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => "gpt-6.2-sol",
+        ProviderTarget::Gemini => "gemini-4-neon",
+    }
+}
+
+fn wire(builder: ContextBuilder) -> Result<Value, CompilePipelineError> {
+    let input = builder
+        .build()
+        .map_err(|e| CompilePipelineError::Compile(e.into()))?;
+    let artifact = compile_to_l3(&input, &FramingAwareOracle::default())?;
+    validate_wire_artifact(&artifact)?;
+    Ok(serde_json::from_slice(&artifact.wire_body).unwrap())
+}
+
+fn full_builder(provider: ProviderTarget) -> ContextBuilder {
+    ContextBuilder::new(provider, model_for(provider))
+        .tenant("acme")
+        .execution("run-1")
+        .org_policy("policy", "Never share card numbers.")
+        .system("sys", "You are a billing assistant.")
+        .fact(
+            "f1",
+            "Invoice 42 was issued on 2026-11-02.",
+            FactStatus::Verified,
+        )
+        .tool(
+            "lookup_invoice",
+            "Fetch an invoice.",
+            json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+        )
+        .memory("m1", "Customer prefers email.", PriorityTier::P2Normal)
+        .retrieved(
+            "kb-1",
+            "Duplicate charges are refunded within 5 days.",
+            ProvenanceOrigin::ExternalWeb,
+            PriorityTier::P1High,
+        )
+        .user("Why was invoice 42 charged twice?")
+        .tool_call("call_1", "lookup_invoice", json!({"id": "42"}))
+        .tool_result(
+            "call_1",
+            "lookup_invoice",
+            json!({"status": "duplicate"}),
+            false,
+        )
+        .assistant("It was a duplicate; a refund is on the way.")
+        .user("When will it arrive?")
+}
+
+#[test]
+fn builder_output_compiles_and_validates_for_every_provider() {
+    for provider in PROVIDERS {
+        let body = wire(full_builder(provider)).unwrap();
+        let text = body.to_string();
+        assert!(text.contains("When will it arrive?"), "{provider:?}");
+        assert!(text.contains("lookup_invoice"), "{provider:?}");
+    }
+}
+
+#[test]
+fn builder_rejects_invalid_history() {
+    let err = ContextBuilder::new(ProviderTarget::Anthropic, "claude-sonnet-5-5")
+        .user("Hi")
+        .tool_call("call_1", "lookup", json!({}))
+        .build()
+        .unwrap_err();
+    assert!(err.to_string().contains("call_1"), "{err}");
+}
+
+fn anthropic_transcript() -> Value {
+    json!([
+        {"role": "user", "content": "What's the weather in Oslo?"},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "I should call the weather tool.", "signature": "sig-abc"},
+            {"type": "redacted_thinking", "data": "ENCRYPTED"},
+            {"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {"city": "Oslo"}}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "4C, rain"}]}
+        ]}
+    ])
+}
+
+fn weather_builder(provider: ProviderTarget, labels: &ImportLabels) -> ContextBuilder {
+    let conversation =
+        import_anthropic_messages(&anthropic_transcript(), Some(&json!("Be brief.")), labels)
+            .unwrap();
+    ContextBuilder::new(provider, model_for(provider))
+        .thinking_budget(2_048)
+        .tool(
+            "weather",
+            "Current weather.",
+            json!({"type": "object", "properties": {}}),
+        )
+        .import(conversation)
+}
+
+#[test]
+fn anthropic_thinking_is_replayed_verbatim_and_dropped_for_other_providers() {
+    let body = wire(weather_builder(
+        ProviderTarget::Anthropic,
+        &ImportLabels::default(),
+    ))
+    .unwrap();
+    let assistant = &body["messages"][1];
+    assert_eq!(assistant["role"], "assistant");
+    let content = assistant["content"].as_array().unwrap();
+    assert_eq!(content[0]["type"], "thinking");
+    assert_eq!(content[0]["thinking"], "I should call the weather tool.");
+    assert_eq!(content[0]["signature"], "sig-abc");
+    assert!(content[0].get("cache_control").is_none());
+    assert_eq!(content[1]["type"], "redacted_thinking");
+    assert_eq!(content[1]["data"], "ENCRYPTED");
+    assert_eq!(content[2]["type"], "tool_use");
+
+    for provider in [
+        ProviderTarget::OpenAI,
+        ProviderTarget::OpenAiResponses,
+        ProviderTarget::Gemini,
+    ] {
+        let body = wire(weather_builder(provider, &ImportLabels::default())).unwrap();
+        let text = body.to_string();
+        assert!(
+            !text.contains("sig-abc") && !text.contains("ENCRYPTED"),
+            "{provider:?}"
+        );
+        assert!(text.contains("weather"), "{provider:?}");
+    }
+}
+
+#[test]
+fn reasoning_is_dropped_rather_than_redacted() {
+    // The weather tool returns web content; under irreversible actions the whole group is
+    // web-tainted, so the signed reasoning cannot be replayed and is dropped.
+    let labels = ImportLabels::default().with_tool_label("weather", SecurityLabel::external_web());
+    let body = wire(weather_builder(ProviderTarget::Anthropic, &labels).irreversible_actions(true))
+        .unwrap();
+    let text = body.to_string();
+    assert!(!text.contains("sig-abc") && !text.contains("ENCRYPTED"));
+    assert!(
+        !text.contains("4C, rain"),
+        "web tool output must be redacted"
+    );
+}
+
+#[test]
+fn openai_import_maps_tool_calls_and_reports_errors() {
+    let messages = json!([
+        {"role": "developer", "content": "Be brief."},
+        {"role": "user", "content": [{"type": "text", "text": "Weather?"}]},
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "weather", "arguments": "{\"city\":\"Oslo\"}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": "4C"},
+        {"role": "assistant", "content": "It is 4C."},
+        {"role": "user", "content": "Thanks"}
+    ]);
+    let conv = import_openai_chat(&messages, &ImportLabels::default()).unwrap();
+    assert_eq!(conv.system, vec!["Be brief.".to_string()]);
+    assert_eq!(conv.history.len(), 2);
+    assert_eq!(conv.history[0].parts.len(), 4);
+
+    let unknown = json!([{"role": "user", "content": "x"}, {"role": "tool", "tool_call_id": "nope", "content": "y"}]);
+    assert!(matches!(
+        import_openai_chat(&unknown, &ImportLabels::default()),
+        Err(ImportError::UnknownToolCall { .. })
+    ));
+    let bad_args = json!([{"role": "user", "content": "x"}, {"role": "assistant", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{not json"}}
+    ]}]);
+    assert!(matches!(
+        import_openai_chat(&bad_args, &ImportLabels::default()),
+        Err(ImportError::Malformed { .. })
+    ));
+    let unanswered = json!([{"role": "user", "content": "x"}, {"role": "assistant", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    ]}]);
+    assert!(matches!(
+        import_openai_chat(&unanswered, &ImportLabels::default()),
+        Err(ImportError::Invalid(_))
+    ));
+    let audio = json!([{"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}]);
+    assert!(matches!(
+        import_openai_chat(&audio, &ImportLabels::default()),
+        Err(ImportError::UnsupportedContent { .. })
+    ));
+}
+
+#[test]
+fn request_params_reach_each_provider() {
+    let with_params = |provider| {
+        ContextBuilder::new(provider, model_for(provider))
+            .system("sys", "Be brief.")
+            .user("Hi")
+            .temperature(0.25)
+            .top_p(0.9)
+            .extra_param("metadata", json!({"user_id": "u-1"}))
+    };
+    let a = wire(with_params(ProviderTarget::Anthropic).stop_sequences(["END"])).unwrap();
+    assert_eq!(a["temperature"], json!(0.25));
+    assert_eq!(a["top_p"], json!(0.9));
+    assert_eq!(a["stop_sequences"], json!(["END"]));
+    assert_eq!(a["metadata"]["user_id"], "u-1");
+
+    let o = wire(with_params(ProviderTarget::OpenAI).stop_sequences(["END"])).unwrap();
+    assert_eq!(o["stop"], json!(["END"]));
+    assert_eq!(o["temperature"], json!(0.25));
+
+    let g = wire(with_params(ProviderTarget::Gemini).stop_sequences(["END"])).unwrap();
+    assert_eq!(g["generationConfig"]["temperature"], json!(0.25));
+    assert_eq!(g["generationConfig"]["topP"], json!(0.9));
+    assert_eq!(g["generationConfig"]["stopSequences"], json!(["END"]));
+    assert!(g.get("temperature").is_none());
+    assert_eq!(g["metadata"]["user_id"], "u-1");
+
+    // Responses has no stop sequences.
+    assert!(matches!(
+        wire(with_params(ProviderTarget::OpenAiResponses).stop_sequences(["END"])),
+        Err(CompilePipelineError::Lower(L3Error::ValidationFailed(_)))
+    ));
+    // Passthrough cannot override a planned field.
+    for provider in PROVIDERS {
+        let reserved = if provider == ProviderTarget::Gemini {
+            "contents"
+        } else {
+            "model"
+        };
+        assert!(
+            wire(with_params(provider).extra_param(reserved, json!("x"))).is_err(),
+            "{provider:?} accepted extra `{reserved}`"
+        );
+    }
+    // Anthropic extended thinking only allows temperature 1.
+    assert!(wire(with_params(ProviderTarget::Anthropic).thinking_budget(2_048)).is_err());
+}

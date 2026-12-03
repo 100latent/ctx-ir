@@ -378,6 +378,18 @@ impl ContextBuilder {
         self
     }
 
+    /// Adds an imported conversation: each system text becomes a system unit
+    /// (`imported-system-N`) and each turn group is appended to the history.
+    pub fn import(mut self, conversation: crate::import::ImportedConversation) -> Self {
+        for (i, text) in conversation.system.into_iter().enumerate() {
+            self = self.system(format!("imported-system-{i}"), text);
+        }
+        for group in conversation.history {
+            self = self.turn(group);
+        }
+        self
+    }
+
     /// Starts a new turn with user text.
     pub fn user(self, text: impl Into<String>) -> Self {
         self.user_with_label(
