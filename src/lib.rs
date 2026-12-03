@@ -80,11 +80,13 @@ pub mod l0;
 pub mod l1;
 pub mod l2;
 pub mod l3;
+pub mod receipt;
 
 use l0::L0ContextInput;
 use l1::{compile_l0_to_l1, CompileError, MeasureOracle};
 use l2::{compile_l1_to_l2, L2Layout};
 use l3::{compile_l2_to_l3_checked, L3Error, L3WireArtifact};
+use receipt::{CompilationReceipt, CompilationResult};
 use std::fmt;
 
 /// Unified error type for end-to-end compilation helpers.
@@ -140,6 +142,17 @@ pub fn compile_to_l3(
     input: &L0ContextInput,
     oracle: &dyn MeasureOracle,
 ) -> Result<L3WireArtifact, CompilePipelineError> {
+    compile(input, oracle).map(|result| result.artifact)
+}
+
+/// Compiles like [`compile_to_l3`] and also returns the layout (for
+/// [`l2::append_delta`] on the next turn) and a [`CompilationReceipt`]: what was kept,
+/// redacted and omitted, the budget split, the measured request size, how many budget
+/// retries ran, and a [`receipt::CacheFingerprint`] for prompt-cache diagnostics.
+pub fn compile(
+    input: &L0ContextInput,
+    oracle: &dyn MeasureOracle,
+) -> Result<CompilationResult, CompilePipelineError> {
     let mut reserved: u32 = 0;
     let mut attempt = 0;
     loop {
@@ -147,8 +160,9 @@ pub fn compile_to_l3(
             inner: oracle,
             reserved,
         };
-        let l2 = compile_to_l2(input, &reserving)?;
-        match compile_l2_to_l3_checked(&l2, oracle) {
+        let plan = compile_l0_to_l1(input, &reserving)?;
+        let layout = compile_l1_to_l2(&plan)?;
+        match compile_l2_to_l3_checked(&layout, oracle) {
             Err(L3Error::FinalBudgetExceeded {
                 measured_tokens,
                 usable_budget,
@@ -156,8 +170,8 @@ pub fn compile_to_l3(
                 // Estimated content (excluding the current reserve) that measured as
                 // `measured_tokens`. Shrink the estimated room by the same ratio, with 5%
                 // slack so a near miss converges.
-                let estimated = u64::from(l2.prefix_tokens_used)
-                    .saturating_add(u64::from(l2.tail_tokens_used))
+                let estimated = u64::from(layout.prefix_tokens_used)
+                    .saturating_add(u64::from(layout.tail_tokens_used))
                     .saturating_sub(u64::from(reserved))
                     .max(1);
                 let target = estimated * u64::from(usable_budget) * 95
@@ -167,7 +181,18 @@ pub fn compile_to_l3(
                 reserved = next.max(reserved.saturating_add(usable_budget / 50).max(1));
                 attempt += 1;
             }
-            other => return Ok(other?),
+            Err(e) => return Err(e.into()),
+            Ok(artifact) => {
+                let measured = oracle.measure_wire(&artifact.wire_body);
+                let receipt = CompilationReceipt::build(
+                    &plan, &layout, &artifact, measured, attempt, reserved,
+                )?;
+                return Ok(CompilationResult {
+                    artifact,
+                    layout,
+                    receipt,
+                });
+            }
         }
     }
 }

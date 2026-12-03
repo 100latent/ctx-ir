@@ -98,6 +98,33 @@ matters most: it measures the final request, and `compile_to_l3` uses it to reco
 
 `max_output_tokens` and `thinking_budget` are reserved before anything else is admitted.
 
+## Receipts and cache diagnostics
+
+`ctx_ir::compile` does what `compile_to_l3` does and also returns the layout and a
+`CompilationReceipt`. The receipt lists each kept unit with its zone, token estimate and
+whether it was redacted; every omission with its reason; the budget split; the final
+request measured with your oracle; and how many budget retries ran. It serializes with
+serde, so you can log it next to the provider's response. It is a record built from the
+compiler's own output, not a signed attestation.
+
+`receipt.cache` is a `CacheFingerprint`: digests of the request settings, each prefix
+zone and each history entry. Keep the previous one and call
+`receipt::explain_cache(&previous, &next)` to see why a prompt cache stopped hitting:
+
+```rust,ignore
+let explanation = explain_cache(&last.receipt.cache, &now.receipt.cache);
+if !explanation.prefix_preserved() {
+    log::info!("cache break: {}", explanation.summary());
+}
+```
+
+It names the first change (a different model, changed settings, a changed zone, or a
+rewritten history entry) and how much is still reusable. Appending turns with
+`append_delta` always preserves the prefix; recompiling from L0 preserves it only when
+nothing ahead of the new turn changed. Providers add their own rules (minimum cacheable
+length, breakpoints, expiry), so a preserved prefix is required for a hit, not a promise
+of one. For an `append_delta` layout, use `CacheFingerprint::of(&layout)`.
+
 ## Request settings
 
 `temperature`, `top_p` and `stop_sequences` are mapped to each provider's field names
@@ -133,8 +160,9 @@ Most homegrown context pipelines have the same stages. They map onto ctx-ir like
 Run it in shadow first. Keep your pipeline serving traffic, compile the same inputs with
 ctx-ir alongside, and compare:
 
-- tokens per request, and how many requests needed the budget retry;
-- what each side dropped (`L1Plan::omissions` lists every omission with its reason);
+- tokens per request, and how many requests needed the budget retry
+  (`CompilationReceipt::{measured_wire_tokens, budget_retries}`);
+- what each side dropped (`CompilationReceipt::omissions` lists every omission with its reason);
 - whether retrieved or tool text ever reached a system prompt on your side (it cannot in
   ctx-ir);
 - prompt-cache hit rates once you switch a slice of traffic over.
