@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 /// Target LLM wire family supported by L3 lowering.
@@ -420,6 +420,38 @@ pub struct L0ContextInput {
     pub state_revision: u64,
     pub units: Vec<SourceUnit>,
     pub history: Vec<TurnGroup>,
+    /// Sampling settings and extra request fields passed through to the provider.
+    #[serde(default)]
+    pub request_params: RequestParams,
+}
+
+/// Request settings ctx-ir does not plan around but passes through to the provider.
+///
+/// `temperature`, `top_p` and `stop_sequences` are mapped to each provider's field names
+/// (Gemini puts them inside `generationConfig`). `extra` holds top-level request fields
+/// sent verbatim, such as `metadata`, `service_tier` or `user`; a key the lowering owns
+/// (`model`, `messages`, `tools`, token limits, thinking settings and so on) is rejected
+/// at lowering time so passthrough cannot override a planned field.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop_sequences: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl RequestParams {
+    /// True when nothing is set.
+    pub fn is_empty(&self) -> bool {
+        self.temperature.is_none()
+            && self.top_p.is_none()
+            && self.stop_sequences.is_empty()
+            && self.extra.is_empty()
+    }
 }
 
 /// Errors arising during L0 validation or canonical digest computation.

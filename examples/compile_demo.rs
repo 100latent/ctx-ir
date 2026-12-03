@@ -10,6 +10,7 @@ use ctx_ir::l3::{compile_l2_to_l3, lift_envelope, validate_wire_artifact};
 
 fn build_demo_input(provider: ProviderTarget) -> L0ContextInput {
     L0ContextInput {
+        request_params: Default::default(),
         schema_version: 1,
         tenant_id: "acme-corp".into(),
         execution_id: "exec-demo-001".into(),

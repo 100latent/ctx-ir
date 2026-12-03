@@ -15,6 +15,7 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
     let short_web_digest = canonical_atom_digest(&short_web).unwrap();
 
     L0ContextInput {
+        request_params: Default::default(),
         schema_version: 1,
         tenant_id: "tenant-bluebird".into(),
         execution_id: "exec-2026-11-28".into(),

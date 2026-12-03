@@ -16,6 +16,7 @@
 //! };
 //!
 //! let input = L0ContextInput {
+//!     request_params: Default::default(),
 //!     schema_version: 1,
 //!     tenant_id: "tenant-acme".into(),
 //!     execution_id: "exec-1".into(),

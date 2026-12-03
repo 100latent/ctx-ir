@@ -121,6 +121,7 @@ fn input(
     history: Vec<TurnGroup>,
 ) -> L0ContextInput {
     L0ContextInput {
+        request_params: Default::default(),
         schema_version: 1,
         tenant_id: "tenant-x".into(),
         execution_id: "exec-x".into(),

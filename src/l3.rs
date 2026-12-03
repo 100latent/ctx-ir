@@ -3,8 +3,8 @@
 //! `lift_envelope()`) and translation validation.
 
 use crate::l0::{
-    canonicalize_json_value, sha256_hex, ProvenanceOrigin, ProviderTarget, SecurityLabel,
-    TurnPartRole,
+    canonicalize_json_value, sha256_hex, ProvenanceOrigin, ProviderTarget, RequestParams,
+    SecurityLabel, TurnPartRole,
 };
 use crate::l1::MeasureOracle;
 use crate::l2::{L2Layout, LoweredTurnPart, TailEntry};
@@ -853,8 +853,106 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         b.push_literal("]");
     }
 
+    emit_request_params(
+        &mut b,
+        &layout.request_params,
+        ProviderTarget::Anthropic,
+        true,
+    )?;
     b.push_literal("}");
     Ok(b.finish(layout.attempt_taint.clone(), breakpoints_used))
+}
+
+/// Top-level request keys each lowering writes itself; `RequestParams::extra` may not
+/// set them.
+fn reserved_request_keys(provider: ProviderTarget) -> &'static [&'static str] {
+    match provider {
+        ProviderTarget::Anthropic => &[
+            "max_tokens",
+            "messages",
+            "model",
+            "stop_sequences",
+            "system",
+            "temperature",
+            "thinking",
+            "tools",
+            "top_p",
+        ],
+        ProviderTarget::OpenAI => &[
+            "max_completion_tokens",
+            "max_tokens",
+            "messages",
+            "model",
+            "prompt_cache_key",
+            "reasoning_effort",
+            "stop",
+            "temperature",
+            "tools",
+            "top_p",
+        ],
+        ProviderTarget::OpenAiResponses => &[
+            "input",
+            "instructions",
+            "max_output_tokens",
+            "model",
+            "prompt_cache_key",
+            "reasoning",
+            "temperature",
+            "tools",
+            "top_p",
+        ],
+        ProviderTarget::Gemini => &["contents", "generationConfig", "systemInstruction", "tools"],
+    }
+}
+
+/// Writes `RequestParams`. With `top_level` the sampling settings (except Gemini's) and
+/// `extra` are written as top-level keys; Gemini calls it once inside `generationConfig`
+/// (`top_level == false`, sampling only) and once at the top level (`extra` only).
+fn emit_request_params(
+    b: &mut WireJsonBuilder,
+    params: &RequestParams,
+    provider: ProviderTarget,
+    top_level: bool,
+) -> Result<(), L3Error> {
+    let gemini = provider == ProviderTarget::Gemini;
+    let sampling_here = gemini != top_level;
+    let json = |v: &serde_json::Value| {
+        canonicalize_json_value(v).map_err(|e| L3Error::SerializationError(e.to_string()))
+    };
+    if sampling_here {
+        let (temperature, top_p, stop) = match provider {
+            ProviderTarget::Anthropic => ("temperature", "top_p", Some("stop_sequences")),
+            ProviderTarget::OpenAI => ("temperature", "top_p", Some("stop")),
+            ProviderTarget::OpenAiResponses => ("temperature", "top_p", None),
+            ProviderTarget::Gemini => ("temperature", "topP", Some("stopSequences")),
+        };
+        if let Some(t) = &params.temperature {
+            b.push_literal(&format!(",\"{temperature}\":{t}"));
+        }
+        if let Some(p) = &params.top_p {
+            b.push_literal(&format!(",\"{top_p}\":{p}"));
+        }
+        if !params.stop_sequences.is_empty() {
+            let key = stop.ok_or_else(|| {
+                L3Error::ValidationFailed("OpenAI Responses does not accept stop sequences".into())
+            })?;
+            let list = json(&serde_json::json!(params.stop_sequences))?;
+            b.push_literal(&format!(",\"{key}\":{list}"));
+        }
+    }
+    if top_level {
+        let reserved = reserved_request_keys(provider);
+        for (key, value) in &params.extra {
+            if reserved.contains(&key.as_str()) {
+                return Err(L3Error::ValidationFailed(format!(
+                    "request_params.extra may not set `{key}`, which ctx-ir writes for {provider:?}"
+                )));
+            }
+            let key_json = json(&serde_json::Value::String(key.clone()))?;
+            b.push_literal(&format!(",{key_json}:{}", json(value)?));
+        }
+    }
+    Ok(())
 }
 
 /// Whether an Anthropic model ID predates adaptive thinking (Claude 4.5 and earlier), and
@@ -1307,6 +1405,11 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
         b.push_literal("]");
     }
 
+    let provider = match mode {
+        OpenAiWireMode::ChatCompletions => ProviderTarget::OpenAI,
+        OpenAiWireMode::Responses => ProviderTarget::OpenAiResponses,
+    };
+    emit_request_params(&mut b, &layout.request_params, provider, true)?;
     b.push_literal("}");
     Ok(b.finish(layout.attempt_taint.clone(), 1))
 }
@@ -1500,6 +1603,13 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         b.push_literal(&layout.target_model.thinking_budget.to_string());
         b.push_literal("}");
     }
+    // Gemini sampling settings live inside `generationConfig`.
+    emit_request_params(
+        &mut b,
+        &layout.request_params,
+        ProviderTarget::Gemini,
+        false,
+    )?;
     b.push_literal("}");
 
     let system_blocks = collect_trusted_system_blocks(layout)?;
@@ -1560,6 +1670,7 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         b.push_literal("]}]");
     }
 
+    emit_request_params(&mut b, &layout.request_params, ProviderTarget::Gemini, true)?;
     b.push_literal("}");
     Ok(b.finish(layout.attempt_taint.clone(), 0))
 }
@@ -2121,6 +2232,15 @@ fn validate_provider_json(
                     }
                 }
             }
+            if obj.contains_key("thinking")
+                && obj
+                    .get("temperature")
+                    .is_some_and(|t| t.as_f64() != Some(1.0))
+            {
+                return Err(L3Error::ValidationFailed(
+                    "Anthropic extended thinking requires temperature to be unset or 1".into(),
+                ));
+            }
             validate_alternating_roles(
                 obj.get("messages"),
                 "role",
@@ -2346,6 +2466,7 @@ mod tests {
 
     fn sample_input(provider: ProviderTarget) -> L0ContextInput {
         L0ContextInput {
+            request_params: Default::default(),
             schema_version: 1,
             tenant_id: "org-acme".into(),
             execution_id: "run-42".into(),

@@ -5,6 +5,7 @@ use crate::ifc::{
     evaluate_ifc, opaque_handle, project_atom, project_turn_group, safe_identifier, AtomClass,
     IfcDecision, IfcRefusalReason, RetentionClass,
 };
+use crate::l0::RequestParams;
 use crate::l0::{
     canonicalize_json_value, policy_digest, sha256_hex, validate_turn_group_with_seen,
     AttemptPolicy, AuthorityTier, ContentAtom, FactBlock, FactStatus, ProvenanceOrigin,
@@ -188,6 +189,7 @@ pub struct L2Layout {
     /// incremental step cannot run under a policy looser than the one that admitted the
     /// prefix.
     pub policy_digest: String,
+    pub request_params: RequestParams,
     pub usable_input_budget: u32,
     pub prefix_tokens_used: u32,
     pub tail_tokens_used: u32,
@@ -684,6 +686,7 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         execution_id: plan.execution_id.clone(),
         policy: plan.policy.clone(),
         policy_digest: policy_digest(&plan.policy).map_err(CompileError::from)?,
+        request_params: plan.request_params.clone(),
         usable_input_budget: plan.budget.usable_input_budget,
         prefix_tokens_used: u32::try_from(prefix_units_cost).unwrap_or(u32::MAX),
         tail_tokens_used: u32::try_from(tail_tokens_sum).unwrap_or(u32::MAX),
@@ -1083,6 +1086,7 @@ mod tests {
     fn zone1_header_ignores_execution_id_and_preserves_prefix_across_runs() {
         let oracle = FramingAwareOracle::default();
         let make_input = |exec_id: &str| L0ContextInput {
+            request_params: Default::default(),
             schema_version: 1,
             tenant_id: "tenant-alpha".into(),
             execution_id: exec_id.into(),
@@ -1139,6 +1143,7 @@ mod tests {
             hired_delegation: false,
         };
         let input = L0ContextInput {
+            request_params: Default::default(),
             schema_version: 1,
             tenant_id: "tenant-alpha".into(),
             execution_id: "exec-1".into(),

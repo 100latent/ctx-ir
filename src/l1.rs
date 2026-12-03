@@ -5,13 +5,13 @@ use crate::ifc::{
     evaluate_ifc, project_atom, project_turn_group, AtomClass, IfcDecision, IfcRefusalReason,
     OmissionReason, RetentionClass,
 };
-use crate::l0::ProviderTarget;
 use crate::l0::{
     canonical_atom_digest, canonicalize_json_value, validate_l0_input, AlternateForm,
     AttemptPolicy, AuthorityTier, ContentAtom, L0ContextInput, L0Error, OptionalZone, PriorityTier,
     ProvenanceOrigin, RepresentationForm, Retention, SecurityLabel, SourceUnit, TargetModelSpec,
     ToolDefinition, TurnGroup, TurnPartRole,
 };
+use crate::l0::{ProviderTarget, RequestParams};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -326,6 +326,7 @@ pub struct L1Plan {
     pub admitted_turns: Vec<AdmittedTurn>,
     pub omissions: Vec<OmissionRecord>,
     pub budget: BudgetAllocation,
+    pub request_params: RequestParams,
 }
 
 /// Computes usable input budget after deducting `output_headroom + thinking_budget`.
@@ -912,6 +913,7 @@ pub fn compile_l0_to_l1(
         execution_id: input.execution_id.clone(),
         state_revision: input.state_revision,
         policy: input.policy.clone(),
+        request_params: input.request_params.clone(),
         attempt_taint,
         admitted_units,
         admitted_turns: kept_rev,
@@ -1044,6 +1046,7 @@ mod tests {
     #[test]
     fn mandatory_over_budget_fails_closed() {
         let input = L0ContextInput {
+            request_params: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -1079,6 +1082,7 @@ mod tests {
     #[test]
     fn untrusted_tool_definition_is_refused_under_ifc() {
         let input = L0ContextInput {
+            request_params: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -1225,6 +1229,7 @@ mod tests {
         // Starts where the mandatory set (system unit + pinned latest turn) fits.
         for extra in (240..=2300).step_by(23) {
             let input = L0ContextInput {
+                request_params: Default::default(),
                 schema_version: 1,
                 tenant_id: "t1".into(),
                 execution_id: "e1".into(),
@@ -1301,6 +1306,7 @@ mod tests {
     fn verifiable_claim_and_tampered_alternate_digest_fail_closed() {
         let short_atom = ContentAtom::Text("short".into());
         let input = L0ContextInput {
+            request_params: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
