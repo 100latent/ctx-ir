@@ -487,11 +487,10 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         match entry {
             TailEntry::Turn(turn) => {
                 for part in &turn.parts {
-                    let role = match &part.role {
-                        TurnPartRole::UserText | TurnPartRole::ToolResult { .. } => "user",
-                        TurnPartRole::AssistantText | TurnPartRole::AssistantToolUse { .. } => {
-                            "assistant"
-                        }
+                    let role = if part.role.is_assistant() {
+                        "assistant"
+                    } else {
+                        "user"
                     };
                     push_grouped_part(&mut grouped_messages, role, UserOrTurnPart::TurnPart(part));
                 }
@@ -586,7 +585,15 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
             let emit_tail_bp =
                 tail_bp == Some((msg_idx, p_idx)) || lookback_bp == Some((msg_idx, p_idx));
             b.push_literal("{");
-            if (emit_z4_bp || emit_tail_bp) && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
+            // Thinking blocks cannot carry `cache_control`.
+            let is_reasoning = matches!(
+                item,
+                UserOrTurnPart::TurnPart(p) if matches!(p.role, TurnPartRole::AssistantReasoning { .. })
+            );
+            if (emit_z4_bp || emit_tail_bp)
+                && !is_reasoning
+                && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS
+            {
                 b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
                 breakpoints_used += 1;
             }
@@ -624,6 +631,44 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                     b.push_literal(",\"type\":\"text\"}");
                 }
                 UserOrTurnPart::TurnPart(part) => match &part.role {
+                    TurnPartRole::AssistantReasoning {
+                        signature,
+                        redacted,
+                        ..
+                    } => {
+                        if *redacted {
+                            b.push_literal("\"data\":");
+                            b.push_json_string_slot(
+                                &part.rendered_content,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: part.part_id.clone(),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            b.push_literal(",\"type\":\"redacted_thinking\"}");
+                        } else {
+                            b.push_literal("\"signature\":");
+                            b.push_json_string_slot(
+                                signature.as_deref().unwrap_or(""),
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: format!("{}:signature", part.part_id),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            b.push_literal(",\"thinking\":");
+                            b.push_json_string_slot(
+                                &part.rendered_content,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: part.part_id.clone(),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            b.push_literal(",\"type\":\"thinking\"}");
+                        }
+                    }
                     TurnPartRole::UserText | TurnPartRole::AssistantText => {
                         b.push_literal("\"text\":");
                         b.push_json_string_slot(
@@ -971,12 +1016,22 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
                 let mut idx = 0;
                 while idx < turn.parts.len() {
                     let part = &turn.parts[idx];
+                    // OpenAI reasoning items are not replayed yet.
+                    if matches!(part.role, TurnPartRole::AssistantReasoning { .. }) {
+                        idx += 1;
+                        continue;
+                    }
                     if msg_emitted {
                         b.push_literal(",");
                     }
                     msg_emitted = true;
 
                     match &part.role {
+                        TurnPartRole::AssistantReasoning { .. } => {
+                            return Err(L3Error::ValidationFailed(
+                                "reasoning parts are not replayed to OpenAI".into(),
+                            ));
+                        }
                         TurnPartRole::UserText => {
                             b.push_literal("{\"content\":");
                             b.push_json_string_slot(
@@ -1282,11 +1337,15 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         match entry {
             TailEntry::Turn(turn) => {
                 for part in &turn.parts {
-                    let role = match &part.role {
-                        TurnPartRole::UserText | TurnPartRole::ToolResult { .. } => "user",
-                        TurnPartRole::AssistantText | TurnPartRole::AssistantToolUse { .. } => {
-                            "model"
-                        }
+                    // Gemini thought signatures are not modelled yet; reasoning from any
+                    // provider is dropped (L1 already drops reasoning from other providers).
+                    if matches!(part.role, TurnPartRole::AssistantReasoning { .. }) {
+                        continue;
+                    }
+                    let role = if part.role.is_assistant() {
+                        "model"
+                    } else {
+                        "user"
                     };
                     push_grouped_part(&mut grouped_contents, role, UserOrTurnPart::TurnPart(part));
                 }
@@ -1349,6 +1408,11 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                     b.push_literal("}");
                 }
                 UserOrTurnPart::TurnPart(part) => match &part.role {
+                    TurnPartRole::AssistantReasoning { .. } => {
+                        return Err(L3Error::ValidationFailed(
+                            "reasoning parts are not replayed to Gemini".into(),
+                        ));
+                    }
                     TurnPartRole::UserText | TurnPartRole::AssistantText => {
                         b.push_literal("{\"text\":");
                         b.push_json_string_slot(

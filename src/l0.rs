@@ -347,6 +347,28 @@ pub enum TurnPartRole {
         tool_name: String,
         is_error: bool,
     },
+    /// Model reasoning from an earlier assistant turn, kept so it can be replayed to the
+    /// provider that produced it. The part's atom holds the reasoning text (or, when
+    /// `redacted`, the provider's opaque encrypted payload). Reasoning is signed by the
+    /// provider, so it is never rewritten: it is replayed verbatim to a target whose
+    /// provider equals `origin`, and dropped for any other target or when IFC would
+    /// redact it. Today only Anthropic `thinking` / `redacted_thinking` blocks are
+    /// replayed.
+    AssistantReasoning {
+        origin: ProviderTarget,
+        signature: Option<String>,
+        redacted: bool,
+    },
+}
+
+impl TurnPartRole {
+    /// True for parts the provider renders on the assistant side.
+    pub fn is_assistant(&self) -> bool {
+        matches!(
+            self,
+            Self::AssistantText | Self::AssistantToolUse { .. } | Self::AssistantReasoning { .. }
+        )
+    }
 }
 
 /// A part inside a `TurnGroup`.
@@ -575,7 +597,9 @@ pub fn validate_turn_group_with_seen(
                     receiving_results = false;
                 }
             }
-            TurnPartRole::UserText | TurnPartRole::AssistantText => {
+            TurnPartRole::UserText
+            | TurnPartRole::AssistantText
+            | TurnPartRole::AssistantReasoning { .. } => {
                 if !pending_calls.is_empty() {
                     return Err(L0Error::UnpairedToolCalls {
                         turn_index: group.turn_index,

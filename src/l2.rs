@@ -402,6 +402,10 @@ fn lower_turn_group(
     for part in &group.parts {
         let (raw_payload, _) = render_atom_payload(&part.atom)?;
         let rendered_content = match (&part.role, part.label.provenance) {
+            // Signed reasoning is replayed byte-for-byte; wrapping it would break the
+            // provider's signature check. IFC only admits it unredacted (see
+            // `project_turn_group`).
+            (TurnPartRole::AssistantReasoning { .. }, _) => raw_payload,
             (TurnPartRole::ToolResult { .. }, _)
             | (_, ProvenanceOrigin::ExternalWeb | ProvenanceOrigin::ToolSupplied) => {
                 escape_marked_data(&part.id, part.label.provenance, &raw_payload)
@@ -728,9 +732,13 @@ pub fn append_delta(
             .iter()
             .map(|t| t.tool.name.clone())
             .collect();
-        let projected_turn = project_turn_group(&turn, policy, &known_tools)
-            .map_err(|(unit_id, reason)| CompileError::RequiredRefusedByPolicy { unit_id, reason })?
-            .group;
+        let projected_turn =
+            project_turn_group(&turn, policy, &known_tools, prior.target_model.provider)
+                .map_err(|(unit_id, reason)| CompileError::RequiredRefusedByPolicy {
+                    unit_id,
+                    reason,
+                })?
+                .group;
         let mut fresh_seen = collect_existing_call_ids(&next.zone5_history_and_deltas.entries);
         let lowered = lower_turn_group(&projected_turn, &mut fresh_seen)?;
         next.attempt_taint = next.attempt_taint.join(&lowered.aggregated_label);

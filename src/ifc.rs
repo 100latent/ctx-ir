@@ -2,7 +2,8 @@
 
 use crate::l0::{
     canonicalize_json_value, sha256_hex, AttemptPolicy, Caveat, ContentAtom, DisclosureScope,
-    FactBlock, ProvenanceOrigin, Retention, SecurityLabel, TurnGroup, TurnPartNode, TurnPartRole,
+    FactBlock, ProvenanceOrigin, ProviderTarget, Retention, SecurityLabel, TurnGroup, TurnPartNode,
+    TurnPartRole,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -459,6 +460,9 @@ pub fn project_atom(
 pub struct ProjectedTurnGroup {
     pub group: TurnGroup,
     pub redacted_parts: usize,
+    /// Reasoning parts dropped because they came from another provider, or because IFC
+    /// would redact or refuse them (signed reasoning cannot be rewritten).
+    pub dropped_reasoning: usize,
 }
 
 /// Applies IFC to a whole `TurnGroup` as a unit.
@@ -478,6 +482,7 @@ pub fn project_turn_group(
     group: &TurnGroup,
     policy: &AttemptPolicy,
     known_tools: &HashSet<String>,
+    target: ProviderTarget,
 ) -> Result<ProjectedTurnGroup, (String, IfcRefusalReason)> {
     let floor = group.aggregated_label.normalized();
     let mut decisions = Vec::with_capacity(group.parts.len());
@@ -490,6 +495,16 @@ pub fn project_turn_group(
             AtomClass::from_atom(&part.atom, false),
             RetentionClass::Required,
         );
+        if let TurnPartRole::AssistantReasoning { origin, .. } = &part.role {
+            // Reasoning is replayed only verbatim, only to the provider that signed it,
+            // and only when IFC admits it in full. Otherwise it is dropped, not refused:
+            // the conversation stays valid without it.
+            let keep = *origin == target
+                && target == ProviderTarget::Anthropic
+                && matches!(decision, IfcDecision::AdmitFull { .. });
+            decisions.push((effective, keep.then_some(decision)));
+            continue;
+        }
         match decision {
             IfcDecision::RefuseRequired(reason) => return Err((part.id.clone(), reason)),
             IfcDecision::Omit(_) => {
@@ -504,7 +519,7 @@ pub fn project_turn_group(
             }
             IfcDecision::AdmitFull { .. } => {}
         }
-        decisions.push((effective, decision));
+        decisions.push((effective, Some(decision)));
     }
 
     let map_call = |call_id: &str, tool_name: &str| -> (String, String) {
@@ -522,8 +537,13 @@ pub fn project_turn_group(
 
     let mut parts = Vec::with_capacity(group.parts.len());
     let mut redacted_parts = 0usize;
+    let mut dropped_reasoning = 0usize;
     let mut joined = floor.clone();
     for (part, (effective, decision)) in group.parts.iter().zip(decisions) {
+        let Some(decision) = decision else {
+            dropped_reasoning += 1;
+            continue;
+        };
         let redact = matches!(decision, IfcDecision::AdmitRedactedProjection { .. });
         if redact {
             redacted_parts += 1;
@@ -578,6 +598,7 @@ pub fn project_turn_group(
             aggregated_label: joined,
         },
         redacted_parts,
+        dropped_reasoning,
     })
 }
 

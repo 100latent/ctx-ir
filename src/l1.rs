@@ -5,6 +5,7 @@ use crate::ifc::{
     evaluate_ifc, project_atom, project_turn_group, AtomClass, IfcDecision, IfcRefusalReason,
     OmissionReason, RetentionClass,
 };
+use crate::l0::ProviderTarget;
 use crate::l0::{
     canonical_atom_digest, canonicalize_json_value, validate_l0_input, AlternateForm,
     AttemptPolicy, AuthorityTier, ContentAtom, L0ContextInput, L0Error, OptionalZone, PriorityTier,
@@ -222,6 +223,9 @@ impl MeasureOracle for FramingAwareOracle {
         for part in &turn.parts {
             let role_bytes: u64 = match &part.role {
                 TurnPartRole::UserText | TurnPartRole::AssistantText => 16,
+                TurnPartRole::AssistantReasoning { signature, .. } => {
+                    32 + signature.as_ref().map_or(0, |s| s.len() as u64)
+                }
                 TurnPartRole::AssistantToolUse {
                     call_id,
                     tool_name,
@@ -474,9 +478,10 @@ fn evaluate_turn_group_ifc(
     group: &TurnGroup,
     policy: &AttemptPolicy,
     known_tools: &HashSet<String>,
+    target: ProviderTarget,
     oracle: &dyn MeasureOracle,
 ) -> Result<AdmittedTurn, CompileError> {
-    let projected = project_turn_group(group, policy, known_tools)
+    let projected = project_turn_group(group, policy, known_tools, target)
         .map_err(|(unit_id, reason)| CompileError::RequiredRefusedByPolicy { unit_id, reason })?;
     let token_cost = oracle.measure_turn(&projected.group);
     Ok(AdmittedTurn {
@@ -682,6 +687,7 @@ pub fn compile_l0_to_l1(
             group,
             &input.policy,
             &known_tools,
+            input.target_model.provider,
             oracle,
         )?);
     }
