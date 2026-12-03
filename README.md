@@ -19,6 +19,8 @@ flowchart LR
 
 | Module | Responsibility |
 |---|---|
+| `src/builder.rs` | `ContextBuilder`: fluent, validated construction of `L0ContextInput` with labelled defaults. |
+| `src/import.rs` | Importers from Anthropic Messages and OpenAI Chat Completions JSON into `TurnGroup` history. |
 | `src/l0.rs` | Canonical semantic inputs (`L0ContextInput`, `SourceUnit`, `FactBlock`, `TurnGroup`, `SecurityLabel`), `validate_l0_input`, RFC 8785 JCS `canonical_json_l0`, and SHA-256 `digest_l0`. |
 | `src/ifc.rs` | Finite product information-flow control lattice (`evaluate_ifc`, `project_atom`), `ToolDefinition` provenance gating, caveat enforcement, irreversible-action web taint stripping, blind-evaluation elision, and exhaustive Cartesian tests. |
 | `src/l1.rs` | Headroom deduction (`min(requested, context_window) - output_headroom - thinking_budget`), `MeasureOracle` / `FramingAwareOracle`, fail-closed required-unit checks, 4-way strictly monotonic integer water-filling, and narrow digest-verified boxes-and-glue. |
@@ -27,81 +29,74 @@ flowchart LR
 
 ## Quickstart
 
-Add to `Cargo.toml`:
+ctx-ir is not on crates.io yet. Depend on the repository:
 
 ```toml
 [dependencies]
-ctx-ir = "0.1"
+ctx-ir = { git = "https://github.com/100latent/ctx-ir" }
 ```
 
-Compile an `L0ContextInput` through `IFC -> L1 -> L2 -> L3` and verify the wire artifact:
+Build an input with `ContextBuilder`, compile it, and send `wire_body` as the request
+body. The builder labels each kind of content (trusted system prompt, tool output, web
+content and so on) so IFC and the zone layout can do their job:
 
 ```rust
 use ctx_ir::{
+    builder::ContextBuilder,
     compile_to_l3,
-    l0::{
-        AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, L0ContextInput,
-        ProviderTarget, RequiredReason, Retention, RiskTier, SecurityLabel, SourceUnit,
-        TargetModelSpec, TurnGroup, TurnPartNode, TurnPartRole,
-    },
+    l0::{FactStatus, PriorityTier, ProvenanceOrigin, ProviderTarget},
     l1::FramingAwareOracle,
-    l3::validate_wire_artifact,
 };
+use serde_json::json;
 
-let input = L0ContextInput {
-    request_params: Default::default(),
-    schema_version: 1,
-    tenant_id: "tenant-acme".into(),
-    execution_id: "exec-1".into(),
-    target_model: TargetModelSpec {
-        provider: ProviderTarget::Anthropic,
-        model_id: "claude-sonnet-5-5".into(),
-        context_window: 128_000,
-        requested_budget: Some(32_000),
-        output_headroom: 4_096,
-        thinking_budget: 1_024,
-        durable_zone_quantum: 4_096,
-    },
-    consumer: ConsumerProfile::AgentExecution,
-    policy: AttemptPolicy {
-        irreversible_actions: true,
-        risk_level: RiskTier::High,
-        disclosure_caveats: vec![],
-        blind_evaluation: false,
-        hired_delegation: false,
-    },
-    state_revision: 1,
-    units: vec![SourceUnit {
-        id: "sys".into(),
-        display_name: "System".into(),
-        authority: AuthorityTier::SystemInstruction,
-        label: SecurityLabel::bottom(),
-        retention: Retention::Required(RequiredReason::SystemLayer),
-        verifiable_claim: true,
-        atom: ContentAtom::Text("Follow policy strictly.".into()),
-        alternates: vec![],
-        tool_definition: None,
-    }],
-    history: vec![TurnGroup {
-        turn_index: 0,
-        parts: vec![TurnPartNode {
-            id: "u0".into(),
-            role: TurnPartRole::UserText,
-            label: SecurityLabel::bottom(),
-            atom: ContentAtom::Text("Summarize status.".into()),
-        }],
-        aggregated_label: SecurityLabel::bottom(),
-    }],
-};
+let input = ContextBuilder::new(ProviderTarget::Anthropic, "claude-sonnet-5-5")
+    .tenant("acme")
+    .execution("run-7")
+    .max_output_tokens(2_048)
+    .irreversible_actions(true) // redacts web content before the model can act on it
+    .system("sys", "You are a careful billing assistant.")
+    .fact("f-42", "Invoice 42 was issued on 2026-11-02.", FactStatus::Verified)
+    .tool("lookup_invoice", "Fetch an invoice by ID.", json!({
+        "type": "object",
+        "properties": {"id": {"type": "string"}}
+    }))
+    .retrieved("kb-7", "Refunds take 5 days.", ProvenanceOrigin::ExternalWeb, PriorityTier::P1High)
+    .user("Why was invoice 42 charged twice?")
+    .tool_call("call_1", "lookup_invoice", json!({"id": "42"}))
+    .tool_result("call_1", "lookup_invoice", json!({"status": "duplicate"}), false)
+    .build()?;
 
-let oracle = FramingAwareOracle::default();
-let artifact = compile_to_l3(&input, &oracle)?;
-let report = validate_wire_artifact(&artifact)?;
-assert!(report.byte_exact_rebuild);
+let artifact = compile_to_l3(&input, &FramingAwareOracle::default())?;
+// POST artifact.wire_body to https://api.anthropic.com/v1/messages
+assert!(!artifact.wire_body.is_empty());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Run the included end-to-end demo across all four provider targets:
+Change `ProviderTarget` to lower the same input for OpenAI Chat Completions, OpenAI
+Responses or Gemini.
+
+Already store conversations as provider JSON? Import them:
+
+```rust
+use ctx_ir::{builder::ContextBuilder, import::{import_anthropic_messages, ImportLabels}, l0::{ProviderTarget, SecurityLabel}};
+use serde_json::json;
+
+let messages = json!([{"role": "user", "content": "Summarize https://example.com"}]);
+// Results of the `fetch` tool come from the web; label them so IFC treats them as such.
+let labels = ImportLabels::default().with_tool_label("fetch", SecurityLabel::external_web());
+let conversation = import_anthropic_messages(&messages, None, &labels)?;
+let input = ContextBuilder::new(ProviderTarget::OpenAI, "gpt-6.2-sol")
+    .import(conversation)
+    .build()?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+See [docs/ADOPTING.md](./docs/ADOPTING.md) for the integration guide: labelling content,
+multi-turn agent loops with `append_delta`, budgets and tokenizers, persisting layouts,
+and moving an existing context pipeline onto ctx-ir. The lower-level types
+(`L0ContextInput`, `SourceUnit`, `TurnGroup`) stay available when you need full control.
+
+Run the end-to-end demo across all four provider targets:
 
 ```bash
 cargo run --example compile_demo

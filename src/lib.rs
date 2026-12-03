@@ -204,3 +204,8 @@ impl MeasureOracle for ReservingOracle<'_> {
         self.inner.measure_wire(wire_body)
     }
 }
+
+/// Compiles the README's Rust examples as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

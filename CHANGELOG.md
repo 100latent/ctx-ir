@@ -19,6 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`l3`**: `validate_wire_artifact` now rejects provider-invalid requests: duplicate or malformed tool names, non-object tool schemas, Anthropic conversations that do not start with `user` or do not alternate roles, empty Anthropic text blocks, Gemini conversations that do not start with `user`, and unknown Anthropic `thinking` types, adaptive thinking with `budget_tokens`, non-object `tool_use` input, whitespace-only system text, schema `type` other than exactly `"object"` (Gemini accepts any case), non-object `properties`, Gemini roles that do not alternate `user`/`model`, non-array Gemini `tools` or `functionDeclarations`, and Gemini function names over 128 characters. OpenAI lowering no longer silently replaces a non-object schema with an empty one.
 
 ### Added
+- **`builder`**: `ContextBuilder`, a fluent and validated way to build `L0ContextInput` with labelled defaults for system prompts, policies, facts, tools, memory, retrieved content and history.
+- **`import`**: `import_anthropic_messages` and `import_openai_chat` turn stored provider conversations into `TurnGroup` history, with per-tool labels (`ImportLabels::with_tool_label`). Unsupported content is refused, not dropped.
+- **`l0`** (breaking): `TurnPartRole::AssistantReasoning` for signed model reasoning. Anthropic `thinking` / `redacted_thinking` blocks are replayed verbatim to Anthropic targets, never wrapped, escaped or given a cache breakpoint, and dropped for other providers or when IFC would redact them. `project_turn_group` takes the target provider and reports `dropped_reasoning`.
+- **`l0`** (breaking): `L0ContextInput::request_params` (`RequestParams`): `temperature`, `top_p` and `stop_sequences` mapped to each provider's names (Gemini inside `generationConfig`), plus `extra` top-level fields. Keys ctx-ir writes itself are rejected. The validator rejects Anthropic extended thinking with a temperature other than 1.
+- **`l0`**: `SecurityLabel::{trusted, sender_supplied, tool_output, external_web, with}`, `TargetModelSpec::new`, `Default for AttemptPolicy`, and `From<&str | String | serde_json::Value> for ContentAtom`.
+- **`ifc`**: `is_redacted_atom` and `is_redacted_json` recognise content in redacted form.
+- **`l1`/`l2`**: `L1Plan::verify` and `L2Layout::verify` re-check a plan or layout loaded from storage (IFC decisions, redacted form, trusted zones, policy and prefix digests, taint coverage). `compile_l1_to_l2`, `append_delta`, `compact_turns` and `compile_l2_to_l3` run them. New `CompileError::InconsistentState`.
+- **`tests/golden/`**: exact wire requests for all four providers; regenerate with `CTX_IR_UPDATE_GOLDEN=1`.
+- **Docs**: README quickstart uses the builder and importer and is now doctested; new `docs/ADOPTING.md` integration guide and `examples/agent_loop.rs`.
 - **`l1`**: `MeasureOracle::measure_wire` (default: 4 bytes per token) for measuring a lowered request body.
 - **`l3`**: `compile_l2_to_l3_checked` runs `validate_wire_artifact`, measures the final request with the oracle and fails closed with `L3Error::FinalBudgetExceeded`. `compile_to_l3` uses it, and when the request runs over it recompiles up to `MAX_BUDGET_RETRIES` times with part of the budget reserved, so optional content is dropped to make room.
 - **`l1`**: `FramingAwareOracle` counts JSON and XML escaping, the `<retrieved-data>` wrapper on every non-tool unit, and a larger media descriptor, so its estimates track the lowered request more closely.
@@ -26,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`tests/correctness_regressions.rs`**: Regression tests for each fix above.
 
 ### Changed
+- **`l1`/`l2`** (breaking): `L1Plan` and `L2Layout` fields are private, with read-only getters of the same names. Persisted copies still round-trip through serde and are re-verified on use.
 - Docs now list all four provider targets (Anthropic, OpenAI Chat Completions, OpenAI Responses, Gemini). The OpenAI Responses lowering landed after 0.1.0 and is part of this release.
 
 ## [0.1.0] - 2026-11-28
