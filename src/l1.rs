@@ -128,22 +128,39 @@ impl FramingAwareOracle {
         u32::try_from(bytes.div_ceil(div)).unwrap_or(u32::MAX)
     }
 
+    /// Bytes `text` takes on the wire after XML text escaping (for `<retrieved-data>`
+    /// bodies) and then JSON string escaping. An upper bound for text that is not wrapped.
+    fn escaped_bytes(text: &str) -> u64 {
+        text.chars()
+            .map(|ch| match ch {
+                '&' => 5,
+                '<' | '>' => 4,
+                '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0C}' => 2,
+                c if (c as u32) < 0x20 => 6,
+                c => c.len_utf8() as u64,
+            })
+            .sum()
+    }
+
     fn atom_bytes(atom: &ContentAtom) -> u64 {
         match atom {
-            ContentAtom::Text(s) => s.len() as u64,
+            ContentAtom::Text(s) => Self::escaped_bytes(s),
             ContentAtom::TypedJson(v) => canonicalize_json_value(v)
-                .map(|c| c.len() as u64)
+                .map(|c| Self::escaped_bytes(&c))
                 .unwrap_or(u64::MAX / 4),
             ContentAtom::Fact(fb) => {
                 let meta_len = canonicalize_json_value(&fb.metadata)
                     .map(|c| c.len() as u64)
                     .unwrap_or(128);
-                (fb.fact_id.len() as u64)
-                    .saturating_add(fb.statement.len() as u64)
-                    .saturating_add(meta_len)
-                    .saturating_add(24)
+                // Facts are rendered as escaped JSON, so every key and quote costs bytes.
+                (Self::escaped_bytes(&fb.fact_id))
+                    .saturating_add(Self::escaped_bytes(&fb.statement))
+                    .saturating_add(meta_len.saturating_mul(2))
+                    .saturating_add(96)
             }
-            ContentAtom::MediaRef { .. } => 64,
+            // A media reference renders as a JSON descriptor (MIME type, digest, size,
+            // dimensions) inside a wrapper.
+            ContentAtom::MediaRef { .. } => 192,
             ContentAtom::DigestOnlyRef {
                 digest_sha256,
                 summary_hint,
@@ -184,9 +201,14 @@ impl MeasureOracle for FramingAwareOracle {
         if let Some(t) = tool {
             raw_bytes = raw_bytes.saturating_add(Self::tool_bytes(t));
         }
-        // Account for XML wrapper + escaping overhead on non-deterministic Zone 4 units
-        if provenance != ProvenanceOrigin::TrustedDeterministic && tool.is_none() {
-            raw_bytes = raw_bytes.saturating_add(56).saturating_add(raw_bytes / 10);
+        // Any non-tool unit can land in Zone 4 inside a `<retrieved-data>` wrapper (trusted
+        // units with a data authority go there too), so always pay for the wrapper and its
+        // opaque ID; escaping is already counted in `atom_bytes`.
+        if tool.is_none() {
+            raw_bytes = raw_bytes.saturating_add(80);
+            if provenance != ProvenanceOrigin::TrustedDeterministic {
+                raw_bytes = raw_bytes.saturating_add(raw_bytes / 20);
+            }
         }
         let payload_tokens = u64::from(self.bytes_to_tokens(raw_bytes));
         let total = u64::from(self.per_unit_framing_tokens)
@@ -1195,7 +1217,7 @@ mod tests {
         let mut prev_selected: Option<BudgetSnapshot> = None;
 
         // Starts where the mandatory set (system unit + pinned latest turn) fits.
-        for extra in (200..=2260).step_by(23) {
+        for extra in (240..=2300).step_by(23) {
             let input = L0ContextInput {
                 schema_version: 1,
                 tenant_id: "t1".into(),

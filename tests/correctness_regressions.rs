@@ -11,7 +11,7 @@ use ctx_ir::{
         TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
     },
     l1::{compile_l0_to_l1, CompileError, FramingAwareOracle, MeasureOracle},
-    l3::{compile_l2_to_l3, validate_wire_artifact, L3Error},
+    l3::{compile_l2_to_l3, compile_l2_to_l3_checked, validate_wire_artifact, L3Error},
     CompilePipelineError,
 };
 use serde_json::{json, Value};
@@ -557,6 +557,9 @@ fn final_request_is_checked_against_the_usable_budget() {
             u32::try_from(wire_body.len()).unwrap()
         }
     }
+    let strict = StrictWireOracle(FramingAwareOracle::default());
+
+    // Only mandatory content: nothing can be dropped, so the compile fails closed.
     let l0 = input(
         model(ProviderTarget::Anthropic, "claude-sonnet-5-5", 4_000, 0),
         false,
@@ -565,9 +568,51 @@ fn final_request_is_checked_against_the_usable_budget() {
     );
     assert!(compile_to_l3(&l0, &FramingAwareOracle::default()).is_ok());
     assert!(matches!(
-        compile_to_l3(&l0, &StrictWireOracle(FramingAwareOracle::default())),
+        compile_to_l3(&l0, &strict),
         Err(CompilePipelineError::Lower(
             L3Error::FinalBudgetExceeded { .. }
+        )) | Err(CompilePipelineError::Compile(
+            CompileError::MandatoryBudgetExceeded { .. }
         ))
     ));
+
+    // With optional content, the retry reserves the overshoot and drops optional units
+    // until the measured request fits.
+    let optional_note = |id: &str| SourceUnit {
+        id: id.into(),
+        display_name: id.into(),
+        authority: AuthorityTier::ExternalObservation,
+        label: label(
+            AuthorityTier::ExternalObservation,
+            ProvenanceOrigin::SenderSupplied,
+        ),
+        retention: Retention::Optional {
+            tier: PriorityTier::P1High,
+            score_bp: 5_000,
+            zone_hint: OptionalZone::MissionMemory,
+        },
+        verifiable_claim: false,
+        atom: ContentAtom::Text("note ".repeat(600)),
+        alternates: vec![],
+        tool_definition: None,
+    };
+    let l0 = input(
+        model(ProviderTarget::Anthropic, "claude-sonnet-5-5", 6_000, 0),
+        false,
+        vec![
+            system_unit("Be brief."),
+            optional_note("note-a"),
+            optional_note("note-b"),
+            optional_note("note-c"),
+            optional_note("note-d"),
+        ],
+        vec![user_turn(0, "Summarize the notes.")],
+    );
+    let loose = compile_to_l2(&l0, &strict).unwrap();
+    assert!(
+        compile_l2_to_l3_checked(&loose, &strict).is_err(),
+        "fixture must overshoot on the first attempt"
+    );
+    let artifact = compile_to_l3(&l0, &strict).unwrap();
+    assert!(strict.measure_wire(&artifact.wire_body) <= 6_000 - 2_000);
 }
