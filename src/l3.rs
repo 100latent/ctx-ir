@@ -2750,4 +2750,119 @@ mod tests {
         let parsed_b: serde_json::Value = serde_json::from_slice(&l3_b.wire_body).unwrap();
         assert_ne!(parsed["prompt_cache_key"], parsed_b["prompt_cache_key"]);
     }
+
+    #[test]
+    fn anthropic_model_classifier_covers_platform_id_forms() {
+        for id in [
+            "claude-3-opus-20240229",
+            "claude-3-7-sonnet-latest",
+            "claude-sonnet-4-5-20250929",
+            "claude-opus-4-20250514",
+            "CLAUDE-HAIKU-4-5",
+            "us.anthropic.claude-3-5-sonnet-20240620-v1:0",
+            "apac.anthropic.claude-sonnet-4-20250514-v1:0",
+            "claude-opus-4-1@20250805",
+            "publishers/anthropic/models/claude-3-5-haiku",
+            "claude-instant-1.2",
+        ] {
+            assert!(anthropic_model_uses_budget_thinking(id), "{id}");
+        }
+        for id in [
+            "claude-sonnet-4-6",
+            "claude-opus-5-5",
+            "eu.anthropic.claude-opus-5-5-v1:0",
+            "claude-fable-5-2",
+            "my-custom-model",
+        ] {
+            assert!(!anthropic_model_uses_budget_thinking(id), "{id}");
+        }
+    }
+
+    fn anthropic_ok() -> serde_json::Value {
+        serde_json::json!({
+            "max_tokens": 4096,
+            "model": "claude-sonnet-5-5",
+            "system": [{"text": "Be brief.", "type": "text"}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Hi."}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "c1", "name": "lookup", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": "ok"}
+                ]}
+            ],
+            "thinking": {"type": "adaptive"},
+            "tools": [{"name": "lookup", "description": "d",
+                       "input_schema": {"type": "object", "properties": {}}}]
+        })
+    }
+
+    fn gemini_ok() -> serde_json::Value {
+        serde_json::json!({
+            "systemInstruction": {"parts": [{"text": "Be brief."}]},
+            "generationConfig": {"maxOutputTokens": 1024},
+            "contents": [
+                {"role": "user", "parts": [{"text": "Hi."}]},
+                {"role": "model", "parts": [{"text": "Hello."}]},
+                {"role": "user", "parts": [{"text": "More."}]}
+            ],
+            "tools": [{"functionDeclarations": [
+                {"name": "lookup", "parameters": {"type": "OBJECT", "properties": {}}}
+            ]}]
+        })
+    }
+
+    #[test]
+    fn provider_validator_accepts_valid_and_rejects_invalid_shapes() {
+        let anthropic =
+            |v: &serde_json::Value| validate_provider_json(ProviderTarget::Anthropic, v, 0);
+        let gemini = |v: &serde_json::Value| validate_provider_json(ProviderTarget::Gemini, v, 0);
+        anthropic(&anthropic_ok()).unwrap();
+        gemini(&gemini_ok()).unwrap();
+
+        let mut v = anthropic_ok();
+        v["thinking"] = serde_json::json!({"type": "adaptive", "budget_tokens": 2048});
+        assert!(
+            anthropic(&v).is_err(),
+            "adaptive thinking with budget_tokens"
+        );
+
+        let mut v = anthropic_ok();
+        v["messages"][1]["content"][0]["input"] = serde_json::json!("not an object");
+        assert!(anthropic(&v).is_err(), "tool_use input must be an object");
+
+        let mut v = anthropic_ok();
+        v["system"][0]["text"] = serde_json::json!("   ");
+        assert!(anthropic(&v).is_err(), "whitespace system text");
+
+        let mut v = anthropic_ok();
+        v["tools"][0]["input_schema"]["type"] = serde_json::json!("OBJECT");
+        assert!(anthropic(&v).is_err(), "JSON Schema type is case-sensitive");
+
+        let mut v = anthropic_ok();
+        v["tools"][0]["input_schema"]["properties"] = serde_json::json!([]);
+        assert!(anthropic(&v).is_err(), "properties must be an object");
+
+        let mut v = gemini_ok();
+        v["contents"][1]["role"] = serde_json::json!("user");
+        assert!(gemini(&v).is_err(), "Gemini roles must alternate");
+
+        let mut v = gemini_ok();
+        v["tools"] = serde_json::json!({"functionDeclarations": []});
+        assert!(gemini(&v).is_err(), "Gemini tools must be an array");
+
+        let mut v = gemini_ok();
+        v["tools"][0]["functionDeclarations"] = serde_json::json!({"name": "x"});
+        assert!(gemini(&v).is_err(), "functionDeclarations must be an array");
+
+        let mut v = gemini_ok();
+        v["tools"][0]["functionDeclarations"][0]["name"] = serde_json::json!("a".repeat(128));
+        gemini(&v).unwrap();
+        v["tools"][0]["functionDeclarations"][0]["name"] = serde_json::json!("a".repeat(129));
+        assert!(
+            gemini(&v).is_err(),
+            "Gemini names are at most 128 characters"
+        );
+    }
 }
