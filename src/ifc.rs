@@ -334,6 +334,56 @@ fn summarize_json_shape(val: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// True when a JSON value holds no free text: every string is a redaction marker, an
+/// opaque handle, a hex digest, an allowlisted MIME type or a shape summary. Used to
+/// check that stored redacted content really is redacted.
+pub fn is_redacted_json(val: &serde_json::Value) -> bool {
+    fn safe_string(s: &str) -> bool {
+        let hex = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit());
+        s == "irreversible_web_taint"
+            || s == "non-canonical"
+            || matches!(s, "null" | "bool" | "number")
+            || (s.starts_with("string(len=") && s.ends_with(')'))
+            || (s.len() == 34 && s.starts_with("h-") && hex(&s[2..]))
+            || (s.len() == 64 && hex(s))
+            || REDACTION_SAFE_MIME_TYPES.contains(&s)
+            || s == "application/octet-stream"
+    }
+    fn walk(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::String(s) => safe_string(s),
+            serde_json::Value::Array(a) => a.iter().all(walk),
+            serde_json::Value::Object(m) => m.values().all(walk),
+            _ => true,
+        }
+    }
+    val.get("redacted") == Some(&serde_json::Value::Bool(true)) && walk(val)
+}
+
+/// True when `atom` has the form [`project_atom`] gives redacted content.
+pub fn is_redacted_atom(atom: &ContentAtom) -> bool {
+    match atom {
+        ContentAtom::Text(_) | ContentAtom::MediaRef { .. } => false,
+        ContentAtom::TypedJson(v) => is_redacted_json(v),
+        ContentAtom::DigestOnlyRef {
+            digest_sha256,
+            summary_hint,
+            ..
+        } => {
+            summary_hint.is_none()
+                && is_redacted_json(&json!({"redacted": true, "d": digest_sha256}))
+        }
+        ContentAtom::Fact(f) => {
+            is_redacted_json(&json!({"redacted": true, "id": f.fact_id}))
+                && f.statement
+                    .strip_prefix("[REDACTED: ")
+                    .and_then(|r| r.strip_suffix(']'))
+                    .is_some_and(|h| is_redacted_json(&json!({"redacted": true, "h": h})))
+                && is_redacted_json(&f.metadata)
+        }
+    }
+}
+
 /// Redacted stand-in for an arbitrary JSON value (tool-call arguments, metadata): keeps
 /// only its digest and coarse shape.
 pub fn redact_json_value(val: &serde_json::Value) -> serde_json::Value {

@@ -180,7 +180,7 @@ fn latest_turn_is_kept_under_budget_pressure() {
     );
     let plan = compile_l0_to_l1(&l0, &oracle).unwrap();
     let last = plan
-        .admitted_turns
+        .admitted_turns()
         .last()
         .expect("latest turn must be kept");
     assert_eq!(last.group.turn_index, 2);
@@ -338,7 +338,7 @@ fn json_tool_results_are_not_inflated_by_quote_escaping() {
     );
     let l2 = compile_to_l2(&l0, &oracle).unwrap();
     let rendered = l2
-        .zone5_history_and_deltas
+        .zone5_history_and_deltas()
         .turns()
         .flat_map(|t| t.parts.iter())
         .find(|p| p.part_id == "res")
@@ -835,7 +835,7 @@ fn assistant_opening_latest_turn_pins_back_to_its_user_turn() {
     );
     let plan = compile_l0_to_l1(&l0, &oracle).unwrap();
     let kept: Vec<u32> = plan
-        .admitted_turns
+        .admitted_turns()
         .iter()
         .map(|t| t.group.turn_index)
         .collect();
@@ -862,13 +862,13 @@ fn leading_assistant_turn_is_trimmed_from_kept_history() {
     );
     let plan = compile_l0_to_l1(&l0, &oracle).unwrap();
     let kept: Vec<u32> = plan
-        .admitted_turns
+        .admitted_turns()
         .iter()
         .map(|t| t.group.turn_index)
         .collect();
     assert_eq!(kept, vec![2]);
-    assert!(plan.omissions.iter().any(|o| o.unit_id == "turn:1"));
-    assert!(plan.omissions.iter().any(|o| o.unit_id == "turn:0"));
+    assert!(plan.omissions().iter().any(|o| o.unit_id == "turn:1"));
+    assert!(plan.omissions().iter().any(|o| o.unit_id == "turn:0"));
     validate_wire_artifact(&compile_to_l3(&l0, &oracle).unwrap()).unwrap();
 }
 
@@ -1044,8 +1044,8 @@ fn long_newest_entry_gets_a_lookback_breakpoint() {
     assert!(paths.len() <= 4);
 }
 
-/// `append_delta` and `compact_turns` refuse a layout whose policy was loosened after it
-/// was compiled.
+/// `append_delta` and `compact_turns` refuse a stored layout whose policy was loosened
+/// after it was compiled.
 #[test]
 fn incremental_steps_refuse_a_loosened_policy() {
     let oracle = FramingAwareOracle::default();
@@ -1055,11 +1055,14 @@ fn incremental_steps_refuse_a_loosened_policy() {
         vec![system_unit("Be brief.")],
         vec![user_turn(0, "Hi.")],
     );
-    let mut layout = compile_to_l2(&l0, &oracle).unwrap();
+    let layout = compile_to_l2(&l0, &oracle).unwrap();
     assert!(
         ctx_ir::l2::append_delta(&layout, Some(user_turn(1, "More.")), vec![], &oracle).is_ok()
     );
-    layout.policy.irreversible_actions = false;
+    // Fields are private, so the only way to loosen the policy is to edit a stored copy.
+    let mut stored = serde_json::to_value(&layout).unwrap();
+    stored["policy"]["irreversible_actions"] = json!(false);
+    let layout: ctx_ir::l2::L2Layout = serde_json::from_value(stored).unwrap();
     assert!(
         ctx_ir::l2::append_delta(&layout, Some(user_turn(1, "More.")), vec![], &oracle).is_err()
     );

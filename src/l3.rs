@@ -382,6 +382,9 @@ fn collect_trusted_system_blocks(layout: &L2Layout) -> Result<Vec<TrustedSystemB
 
 /// Lowers `L2Layout` into a provider-specific `L3WireArtifact` with invertible `EnvelopeTemplate`.
 pub fn compile_l2_to_l3(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
+    layout
+        .verify()
+        .map_err(|e| L3Error::ValidationFailed(e.to_string()))?;
     if layout.zone4_mission_memory.is_empty() && layout.zone5_history_and_deltas.entries.is_empty()
     {
         return Err(L3Error::EmptyConversation);
