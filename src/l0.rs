@@ -124,6 +124,43 @@ pub struct SecurityLabel {
 }
 
 impl SecurityLabel {
+    /// A label for content the application itself produced (system prompts, policies,
+    /// tool catalogs, verified facts). Only this provenance may enter Zones 0-3.
+    pub fn trusted(authority: AuthorityTier) -> Self {
+        Self::with(authority, ProvenanceOrigin::TrustedDeterministic)
+    }
+
+    /// A label for content a person typed (user messages), and by convention earlier
+    /// assistant output.
+    pub fn sender_supplied(authority: AuthorityTier) -> Self {
+        Self::with(authority, ProvenanceOrigin::SenderSupplied)
+    }
+
+    /// A label for tool output.
+    pub fn tool_output() -> Self {
+        Self::with(AuthorityTier::ToolOutput, ProvenanceOrigin::ToolSupplied)
+    }
+
+    /// A label for content fetched from the web or another untrusted source. Under
+    /// `irreversible_actions` such content is redacted.
+    pub fn external_web() -> Self {
+        Self::with(
+            AuthorityTier::ExternalObservation,
+            ProvenanceOrigin::ExternalWeb,
+        )
+    }
+
+    /// An `Internal`, tenant-scoped label with the given authority and provenance.
+    pub fn with(authority: AuthorityTier, provenance: ProvenanceOrigin) -> Self {
+        Self {
+            authority,
+            disclosure: DisclosureScope::Internal,
+            provenance,
+            content_key_ids: Vec::new(),
+            encryption_scope: EncryptionScope::Tenant,
+        }
+    }
+
     /// Bottom element of the security label lattice.
     pub fn bottom() -> Self {
         Self {
@@ -423,6 +460,54 @@ pub struct L0ContextInput {
     /// Sampling settings and extra request fields passed through to the provider.
     #[serde(default)]
     pub request_params: RequestParams,
+}
+
+impl TargetModelSpec {
+    /// A target with a 200k-token window, 4096 output tokens, no thinking budget, no
+    /// requested budget cap and a 4096-token durable-zone quantum. Adjust the fields or
+    /// use [`crate::builder::ContextBuilder`].
+    pub fn new(provider: ProviderTarget, model_id: impl Into<String>) -> Self {
+        Self {
+            provider,
+            model_id: model_id.into(),
+            context_window: 200_000,
+            requested_budget: None,
+            output_headroom: 4_096,
+            thinking_budget: 0,
+            durable_zone_quantum: 4_096,
+        }
+    }
+}
+
+impl Default for AttemptPolicy {
+    /// Low risk, reversible actions, no caveats.
+    fn default() -> Self {
+        Self {
+            irreversible_actions: false,
+            risk_level: RiskTier::Low,
+            disclosure_caveats: Vec::new(),
+            blind_evaluation: false,
+            hired_delegation: false,
+        }
+    }
+}
+
+impl From<&str> for ContentAtom {
+    fn from(value: &str) -> Self {
+        Self::Text(value.to_string())
+    }
+}
+
+impl From<String> for ContentAtom {
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
+}
+
+impl From<serde_json::Value> for ContentAtom {
+    fn from(value: serde_json::Value) -> Self {
+        Self::TypedJson(value)
+    }
 }
 
 /// Request settings ctx-ir does not plan around but passes through to the provider.
