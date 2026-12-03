@@ -395,9 +395,9 @@ pub fn compile_l2_to_l3(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     }
 }
 
-/// Lowers `L2Layout` like [`compile_l2_to_l3`], then measures the final request body with
-/// `validate_wire_artifact`, measures the body with `oracle.measure_wire`, and fails
-/// closed if it exceeds `layout.usable_input_budget`.
+/// Lowers `L2Layout` like [`compile_l2_to_l3`], then runs [`validate_wire_artifact`],
+/// measures the final request body with `oracle.measure_wire`, and fails closed if it
+/// exceeds `layout.usable_input_budget`.
 /// Earlier stages budget with per-unit estimates; this checks the bytes actually sent.
 pub fn compile_l2_to_l3_checked(
     layout: &L2Layout,
@@ -481,6 +481,8 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
             },
         );
     }
+    // (message index, part index, blocks contributed) at the end of each Zone 5 entry.
+    let mut zone5_entry_ends: Vec<(usize, usize, usize)> = Vec::new();
     for entry in &layout.zone5_history_and_deltas.entries {
         match entry {
             TailEntry::Turn(turn) => {
@@ -506,6 +508,13 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 );
             }
         }
+        let blocks = match entry {
+            TailEntry::Turn(turn) => turn.parts.len(),
+            TailEntry::Delta(_) => 1,
+        };
+        if let Some((_, parts)) = grouped_messages.last() {
+            zone5_entry_ends.push((grouped_messages.len() - 1, parts.len() - 1, blocks));
+        }
     }
 
     let has_z4_breakpoint = !layout.zone4_mission_memory.is_empty()
@@ -514,38 +523,47 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     let last_zone2_idx = system_blocks.iter().rposition(|blk| blk.zone <= 2);
     let last_zone3_idx = system_blocks.iter().rposition(|blk| blk.zone == 3);
 
-    // Budget up to 4 breakpoints. Anthropic caches by prefix (tools -> system -> messages),
-    // so priority goes to the breakpoints that cover the most reusable bytes:
-    //   1. the end of the conversation (rolling), so an agent loop's growing history is
-    //      read from cache on the next turn;
-    //   2. the end of the system prompt (covers tools + system);
+    // Budget up to 4 breakpoints. Anthropic caches by prefix (tools -> system -> messages).
+    // At most 3 go on the static prefix, chosen without looking at Zone 5, so the prefix
+    // breakpoints do not move when history first appears:
+    //   1. the end of the system prompt (Zone 3 when present, else Zones 1-2);
+    //   2. the end of Zones 1-2 when Zone 3 is present (survives a facts change);
     //   3. the end of Zone 4 context;
-    //   4. the end of the tool catalog, then the end of Zones 1-2 when Zone 3 is present.
-    let place_tail_bp = !layout.zone5_history_and_deltas.entries.is_empty();
-    let mut bp_remaining = MAX_ANTHROPIC_BREAKPOINTS - usize::from(place_tail_bp);
+    //   4. the end of the tool catalog, if a static slot is still free.
+    // The fourth slot is the rolling breakpoint on the last block of the conversation, so
+    // an agent loop's growing history is read from cache on the next turn. A cache lookup
+    // only walks back 20 blocks, so when the newest entry adds more than that and a slot
+    // is spare, the end of the previous entry gets a breakpoint too.
+    const MAX_STATIC_BREAKPOINTS: usize = 3;
+    const CACHE_LOOKBACK_BLOCKS: usize = 20;
+    let mut static_remaining = MAX_STATIC_BREAKPOINTS;
     let mut sys_bp_indices = HashSet::new();
     let primary_sys = last_zone3_idx.or(last_zone2_idx);
     let secondary_sys = last_zone3_idx.and(last_zone2_idx);
-    if let Some(idx) = primary_sys {
-        if bp_remaining > 0 {
-            sys_bp_indices.insert(idx);
-            bp_remaining -= 1;
+    for idx in [primary_sys, secondary_sys].into_iter().flatten() {
+        if static_remaining > 0 && sys_bp_indices.insert(idx) {
+            static_remaining -= 1;
         }
     }
-    let place_z4_msg_bp = has_z4_breakpoint && bp_remaining > 0;
+    let place_z4_msg_bp = has_z4_breakpoint && static_remaining > 0;
     if place_z4_msg_bp {
-        bp_remaining -= 1;
+        static_remaining -= 1;
     }
-    let place_tool_bp = !layout.zone0_tool_catalog.is_empty() && bp_remaining > 0;
+    let place_tool_bp = !layout.zone0_tool_catalog.is_empty() && static_remaining > 0;
     if place_tool_bp {
-        bp_remaining -= 1;
+        static_remaining -= 1;
     }
-    if let Some(idx) = secondary_sys {
-        if bp_remaining > 0 && sys_bp_indices.insert(idx) {
-            bp_remaining -= 1;
+    let static_used = MAX_STATIC_BREAKPOINTS - static_remaining;
+    let tail_bp = zone5_entry_ends.last().map(|&(m, p, _)| (m, p));
+    let lookback_bp = match zone5_entry_ends.as_slice() {
+        [.., (pm, pp, _), (_, _, last_blocks)]
+            if *last_blocks > CACHE_LOOKBACK_BLOCKS
+                && static_used + 2 <= MAX_ANTHROPIC_BREAKPOINTS =>
+        {
+            Some((*pm, *pp))
         }
-    }
-    let _ = bp_remaining;
+        _ => None,
+    };
 
     // Track last Zone4 part index inside grouped_messages[0] if any
     let z4_bp_part_idx = if place_z4_msg_bp {
@@ -553,7 +571,6 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     } else {
         None
     };
-    let last_msg_idx = grouped_messages.len().saturating_sub(1);
 
     b.push_literal(",\"messages\":[");
     for (msg_idx, (role, parts)) in grouped_messages.iter().enumerate() {
@@ -566,7 +583,8 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 b.push_literal(",");
             }
             let emit_z4_bp = msg_idx == 0 && z4_bp_part_idx == Some(p_idx);
-            let emit_tail_bp = place_tail_bp && msg_idx == last_msg_idx && p_idx + 1 == parts.len();
+            let emit_tail_bp =
+                tail_bp == Some((msg_idx, p_idx)) || lookback_bp == Some((msg_idx, p_idx));
             b.push_literal("{");
             if (emit_z4_bp || emit_tail_bp) && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
                 b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
