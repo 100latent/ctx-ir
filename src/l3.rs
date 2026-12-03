@@ -1896,7 +1896,7 @@ fn count_anthropic_breakpoint_sites(obj: &serde_json::Map<String, serde_json::Va
 enum ToolNameRule {
     /// Anthropic and OpenAI: `^[a-zA-Z0-9_-]{1,64}$`.
     Standard,
-    /// Gemini: starts with a letter or underscore; `[a-zA-Z0-9_.:-]`, at most 64.
+    /// Gemini: starts with a letter or underscore; `[a-zA-Z0-9_.:-]`, at most 128.
     Gemini,
 }
 
@@ -1911,7 +1911,7 @@ fn validate_tool_names(names: &[&str], rule: ToolNameRule, provider: &str) -> Re
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             }
             ToolNameRule::Gemini => {
-                (1..=64).contains(&name.len())
+                (1..=128).contains(&name.len())
                     && name
                         .bytes()
                         .next()
@@ -1939,16 +1939,40 @@ fn validate_tool_names(names: &[&str], rule: ToolNameRule, provider: &str) -> Re
     Ok(())
 }
 
-fn validate_object_schema(schema: Option<&serde_json::Value>, what: &str) -> Result<(), L3Error> {
+/// How strictly the schema's `type` keyword is compared with `"object"`.
+#[derive(Clone, Copy)]
+enum SchemaTypeCase {
+    /// Anthropic and OpenAI (JSON Schema): exactly `"object"`.
+    Exact,
+    /// Gemini (OpenAPI subset): `"OBJECT"` and `"object"` are both accepted.
+    Insensitive,
+}
+
+fn validate_object_schema(
+    schema: Option<&serde_json::Value>,
+    what: &str,
+    case: SchemaTypeCase,
+) -> Result<(), L3Error> {
     let obj = schema
         .and_then(|v| v.as_object())
         .ok_or_else(|| L3Error::ValidationFailed(format!("{what} must be a JSON object schema")))?;
-    match obj.get("type").and_then(|v| v.as_str()) {
-        Some(t) if t.eq_ignore_ascii_case("object") => Ok(()),
-        other => Err(L3Error::ValidationFailed(format!(
-            "{what} must have `type: \"object\"`, got {other:?}"
-        ))),
+    let type_ok = match (obj.get("type").and_then(|v| v.as_str()), case) {
+        (Some(t), SchemaTypeCase::Exact) => t == "object",
+        (Some(t), SchemaTypeCase::Insensitive) => t.eq_ignore_ascii_case("object"),
+        (None, _) => false,
+    };
+    if !type_ok {
+        return Err(L3Error::ValidationFailed(format!(
+            "{what} must have `type: \"object\"`, got {:?}",
+            obj.get("type")
+        )));
     }
+    if obj.get("properties").is_some_and(|p| !p.is_object()) {
+        return Err(L3Error::ValidationFailed(format!(
+            "{what} `properties` must be a JSON object"
+        )));
+    }
+    Ok(())
 }
 
 /// Checks that a message list starts with `first` and alternates `first`/`second` roles.
@@ -2001,7 +2025,13 @@ fn validate_provider_json(
             }
             if let Some(thinking) = obj.get("thinking") {
                 match thinking.get("type").and_then(|v| v.as_str()) {
-                    Some("adaptive") => {}
+                    Some("adaptive") => {
+                        if thinking.get("budget_tokens").is_some() {
+                            return Err(L3Error::ValidationFailed(
+                                "Anthropic adaptive thinking does not take `budget_tokens`".into(),
+                            ));
+                        }
+                    }
                     Some("enabled") => {
                         let budget = thinking
                             .get("budget_tokens")
@@ -2045,6 +2075,13 @@ fn validate_provider_json(
                         )
                     })?;
                 for block in content {
+                    if block.get("type").and_then(|v| v.as_str()) == Some("tool_use")
+                        && !block.get("input").is_some_and(|v| v.is_object())
+                    {
+                        return Err(L3Error::ValidationFailed(
+                            "Anthropic tool_use `input` must be a JSON object".into(),
+                        ));
+                    }
                     if block.get("type").and_then(|v| v.as_str()) == Some("text")
                         && block
                             .get("text")
@@ -2057,6 +2094,20 @@ fn validate_provider_json(
                     }
                 }
             }
+            let system_ok = match obj.get("system") {
+                Some(serde_json::Value::String(t)) => !t.trim().is_empty(),
+                Some(serde_json::Value::Array(blocks)) => blocks.iter().all(|blk| {
+                    blk.get("text")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|t| !t.trim().is_empty())
+                }),
+                _ => false,
+            };
+            if !system_ok {
+                return Err(L3Error::ValidationFailed(
+                    "Anthropic system blocks must contain non-whitespace text".into(),
+                ));
+            }
             if let Some(tools_val) = obj.get("tools") {
                 let tools = tools_val.as_array().ok_or_else(|| {
                     L3Error::ValidationFailed("Anthropic `tools` must be an array".into())
@@ -2064,7 +2115,11 @@ fn validate_provider_json(
                 let mut names = Vec::with_capacity(tools.len());
                 for tool in tools {
                     names.push(tool.get("name").and_then(|v| v.as_str()).unwrap_or(""));
-                    validate_object_schema(tool.get("input_schema"), "Anthropic input_schema")?;
+                    validate_object_schema(
+                        tool.get("input_schema"),
+                        "Anthropic input_schema",
+                        SchemaTypeCase::Exact,
+                    )?;
                 }
                 validate_tool_names(&names, ToolNameRule::Standard, "Anthropic")?;
             }
@@ -2142,7 +2197,11 @@ fn validate_provider_json(
                             "OpenAI function tool must have non-empty `name`".into(),
                         ));
                     }
-                    validate_object_schema(fn_obj.get("parameters"), "OpenAI function parameters")?;
+                    validate_object_schema(
+                        fn_obj.get("parameters"),
+                        "OpenAI function parameters",
+                        SchemaTypeCase::Exact,
+                    )?;
                     names.push(fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or(""));
                 }
                 validate_tool_names(&names, ToolNameRule::Standard, "OpenAI")?;
@@ -2164,11 +2223,7 @@ fn validate_provider_json(
             {
                 return Err(L3Error::EmptyConversation);
             }
-            if obj["contents"][0].get("role").and_then(|v| v.as_str()) != Some("user") {
-                return Err(L3Error::ValidationFailed(
-                    "Gemini contents must start with a `user` turn".into(),
-                ));
-            }
+            validate_alternating_roles(obj.get("contents"), "role", "user", "model", "Gemini")?;
             for content in obj["contents"].as_array().into_iter().flatten() {
                 if content
                     .get("parts")
@@ -2180,18 +2235,29 @@ fn validate_provider_json(
                     ));
                 }
             }
-            if let Some(tools) = obj.get("tools").and_then(|v| v.as_array()) {
+            if let Some(tools_val) = obj.get("tools") {
+                let tools = tools_val.as_array().ok_or_else(|| {
+                    L3Error::ValidationFailed("Gemini `tools` must be an array".into())
+                })?;
                 let mut names = Vec::new();
                 for tool in tools {
-                    for decl in tool
-                        .get("functionDeclarations")
-                        .and_then(|v| v.as_array())
-                        .into_iter()
-                        .flatten()
-                    {
+                    let decls = match tool.get("functionDeclarations") {
+                        None => None,
+                        Some(serde_json::Value::Array(d)) => Some(d),
+                        Some(_) => {
+                            return Err(L3Error::ValidationFailed(
+                                "Gemini `functionDeclarations` must be an array".into(),
+                            ))
+                        }
+                    };
+                    for decl in decls.into_iter().flatten() {
                         names.push(decl.get("name").and_then(|v| v.as_str()).unwrap_or(""));
                         if let Some(params) = decl.get("parameters") {
-                            validate_object_schema(Some(params), "Gemini function parameters")?;
+                            validate_object_schema(
+                                Some(params),
+                                "Gemini function parameters",
+                                SchemaTypeCase::Insensitive,
+                            )?;
                         }
                     }
                 }
