@@ -616,6 +616,21 @@ fn final_request_is_checked_against_the_usable_budget() {
     );
     let artifact = compile_to_l3(&l0, &strict).unwrap();
     assert!(strict.measure_wire(&artifact.wire_body) <= 6_000 - 2_000);
+
+    // The receipt records the retry, the reserve and the units it dropped.
+    let result = ctx_ir::compile(&l0, &strict).unwrap();
+    assert_eq!(result.artifact, artifact);
+    let receipt = &result.receipt;
+    assert!(receipt.budget_retries >= 1);
+    assert!(receipt.reserved_tokens > 0);
+    assert_eq!(
+        receipt.measured_wire_tokens,
+        strict.measure_wire(&artifact.wire_body)
+    );
+    assert!(receipt
+        .omissions
+        .iter()
+        .any(|o| o.unit_id.starts_with("note-")));
 }
 
 // ---------------------------------------------------------------------------------------

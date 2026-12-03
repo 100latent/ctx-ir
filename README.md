@@ -75,6 +75,10 @@ assert!(!artifact.wire_body.is_empty());
 Change `ProviderTarget` to lower the same input for OpenAI Chat Completions, OpenAI
 Responses or Gemini.
 
+Use `ctx_ir::compile` instead to also get the layout for the next turn and a receipt of
+what was kept, redacted and dropped, with prompt-cache diagnostics (see
+[docs/ADOPTING.md](docs/ADOPTING.md#receipts-and-cache-diagnostics)).
+
 Already store conversations as provider JSON? Import them:
 
 ```rust
