@@ -10,6 +10,7 @@ use ctx_ir::l3::{compile_l2_to_l3, lift_envelope, validate_wire_artifact};
 
 fn build_demo_input(provider: ProviderTarget) -> L0ContextInput {
     L0ContextInput {
+        request_params: Default::default(),
         schema_version: 1,
         tenant_id: "acme-corp".into(),
         execution_id: "exec-demo-001".into(),
@@ -205,8 +206,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "[{:?}] l0_digest={} usable_budget={} used={} wire_bytes={} slots={} byte_exact={} lifted_spans={}",
             provider,
             &l0_digest[..12],
-            l1.budget.usable_input_budget,
-            l1.budget.total_used,
+            l1.budget().usable_input_budget,
+            l1.budget().total_used,
             report.total_wire_bytes,
             report.slot_count,
             report.byte_exact_rebuild,

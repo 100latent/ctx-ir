@@ -1,0 +1,148 @@
+# Adopting ctx-ir
+
+This guide is for an application or agent runtime that already builds prompts and wants
+ctx-ir to do it instead. It covers how to describe your content, how to run a
+multi-turn agent loop, budgets, persistence, and how to move an existing context
+pipeline over without a flag day.
+
+## What ctx-ir does for you
+
+You give ctx-ir everything that *could* go into a request, labelled with where it came
+from and how much it matters. ctx-ir:
+
+1. **Applies information-flow control (IFC).** Content is admitted, redacted or refused
+   according to the attempt's policy. With `irreversible_actions` on, anything from the
+   web is replaced by a digest-and-shape stub before the model can act on it, including
+   tool-call arguments, IDs and tool names.
+2. **Fits a budget.** Required content is checked first and fails closed. Optional content
+   is water-filled across facts, memory and history by priority, and the newest turn is
+   always kept. After lowering, the real request is measured again; if it runs over,
+   ctx-ir recompiles with room held back.
+3. **Lays out a cache-stable prefix.** Tools, tenant policy, role instructions and facts
+   (all trusted) come first, then mission memory and retrieved data, then history. Adding a
+   turn never changes the prefix, so provider prompt caches keep hitting. Anthropic cache
+   breakpoints are placed for you.
+4. **Lowers to the provider's wire format** for Anthropic Messages, OpenAI Chat
+   Completions, OpenAI Responses and Gemini `GenerateContent`, and validates the result
+   against each provider's rules before you send it.
+
+It does no I/O. You send `L3WireArtifact::wire_body` with your own HTTP client.
+
+## Describing your content
+
+Use `ContextBuilder` (see the README quickstart). Each method picks a label; the label is
+what IFC and the zone layout act on, so choose by **where the content came from**, not by
+what it says.
+
+| Content | Method | Lands in |
+|---|---|---|
+| Your own system prompt | `system` | system (Zone 2) |
+| Tenant or org rules | `org_policy` | system (Zone 1) |
+| Facts your app has verified | `fact` | system (Zone 3) |
+| Tool definitions | `tool` | tools (Zone 0) |
+| Memory your app wrote | `memory` | first user message (Zone 4) |
+| Search results, fetched pages, documents | `retrieved` with `ProvenanceOrigin::ExternalWeb` | first user message (Zone 4), wrapped in `<retrieved-data>` |
+| What the user typed | `user` | history |
+| Earlier model output | `assistant`, `tool_call`, `reasoning` | history |
+| Tool output | `tool_result`, or `tool_result_with_label(.., SecurityLabel::external_web())` for tools that read the web | history, wrapped in `<retrieved-data>` |
+
+Only `TrustedDeterministic` content can reach the system zones. Anything else is placed in
+user-role messages and escaped, so retrieved text cannot pose as instructions.
+
+Rules of thumb:
+
+- If a tool can return text an outsider controls (web fetch, search, email, tickets), label
+  its results `external_web`. With `ImportLabels::with_tool_label` you can do this per tool
+  when importing.
+- Turn on `irreversible_actions` for any attempt that can spend money, send messages or
+  change data. That is what makes web content get redacted.
+- `TurnGroup::aggregated_label` is a *floor*: every part in the group is judged at least
+  that tainted. The builder and importers leave it at bottom. Raise it only when a whole
+  turn should be treated as tainted.
+
+## Importing existing conversations
+
+`import::import_anthropic_messages` and `import::import_openai_chat` turn a stored message
+list into turn groups. A new group starts at each user message with text; tool results
+join the group of the call they answer. Anthropic `thinking` and `redacted_thinking`
+blocks become reasoning parts. Content ctx-ir does not model yet (documents, audio,
+server-side tool results) is refused with `ImportError::UnsupportedContent` rather than
+dropped. Images become media descriptors; their bytes are not re-sent yet.
+
+## Agent loops
+
+Compile the full input once, then add each new turn with `l2::append_delta`, and lower
+with `l3::compile_l2_to_l3_checked`. `append_delta` applies IFC to the new turn, leaves
+Zones 0-4 byte-identical (its `KeptPrefixReport` proves it) and fails if the budget would
+be exceeded. When history gets long, `l2::compact_turns` replaces the oldest turns with a
+summary you supply; the summary inherits the taint of what it replaces.
+
+See `examples/agent_loop.rs`.
+
+### Reasoning replay
+
+Anthropic requires the thinking blocks of the current tool loop to be sent back
+unchanged. Reasoning parts (`TurnPartRole::AssistantReasoning`) are replayed byte-for-byte
+to the provider that produced them, never wrapped or escaped, and never given a cache
+breakpoint. They are dropped, not refused, when the target is a different provider or
+when IFC would have to redact them (a signed block cannot be rewritten). OpenAI reasoning
+items and Gemini thought signatures are not replayed yet.
+
+## Budgets and tokenizers
+
+`FramingAwareOracle` estimates tokens from bytes (4 bytes per token by default) and counts
+escaping and wrappers. For tighter budgets implement `l1::MeasureOracle` with your
+provider's tokenizer or token-count endpoint results. `measure_wire` is the one that
+matters most: it measures the final request, and `compile_to_l3` uses it to recompile
+(up to `MAX_BUDGET_RETRIES` times) when the estimate was low.
+
+`max_output_tokens` and `thinking_budget` are reserved before anything else is admitted.
+
+## Request settings
+
+`temperature`, `top_p` and `stop_sequences` are mapped to each provider's field names
+(inside `generationConfig` for Gemini). Other top-level fields, such as `metadata`,
+`service_tier` or `tool_choice`, go through `extra_param`. A key ctx-ir writes itself
+(`model`, `messages`, `tools`, token limits, thinking) is rejected rather than overridden.
+
+## Persisting plans and layouts
+
+`L1Plan` and `L2Layout` serialize with serde, so a long-running agent can store its layout
+between turns. Their fields are private: the only ways to get one are the compiler and
+deserialization. Every stage re-checks what it is given (`L1Plan::verify`,
+`L2Layout::verify`): redacted content must still be in redacted form, tool definitions and
+system zones must be trusted, the policy must match its digest, the prefix must match its
+digest, and the attempt taint must cover every label.
+
+These checks catch accidental or partial edits. They do not authenticate: someone who can
+rewrite a stored layout wholesale can make it consistent. Keep stored layouts where you
+trust the writer, or recompile from L0.
+
+## Moving an existing pipeline over
+
+Most homegrown context pipelines have the same stages. They map onto ctx-ir like this:
+
+| Your stage | ctx-ir |
+|---|---|
+| Gather sources | build `SourceUnit`s (or use `ContextBuilder`), one per source, with a label |
+| Rank and filter | `Retention::Optional { tier, score_bp, zone_hint }` plus IFC; ctx-ir does the dropping |
+| Budget | L1 (`compile_l0_to_l1`), with your tokenizer behind `MeasureOracle` |
+| Format and compile | L2 layout and L3 lowering |
+| Validate | `validate_wire_artifact`, which `compile_to_l3` runs for you |
+
+Run it in shadow first. Keep your pipeline serving traffic, compile the same inputs with
+ctx-ir alongside, and compare:
+
+- tokens per request, and how many requests needed the budget retry;
+- what each side dropped (`L1Plan::omissions` lists every omission with its reason);
+- whether retrieved or tool text ever reached a system prompt on your side (it cannot in
+  ctx-ir);
+- prompt-cache hit rates once you switch a slice of traffic over.
+
+Switch when the comparison holds up, starting with one consumer.
+
+## Stability
+
+`tests/golden/` holds the exact request each provider lowering produces for one
+representative input. A change to those files changes the bytes every caller sends, which
+can invalidate their prompt caches, so it is reviewed like an API change.

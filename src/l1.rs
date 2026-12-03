@@ -2,8 +2,8 @@
 //! water-filling across 4 independent slots, and narrow boxes-and-glue for non-verifiable spans.
 
 use crate::ifc::{
-    evaluate_ifc, project_atom, project_turn_group, AtomClass, IfcDecision, IfcRefusalReason,
-    OmissionReason, RetentionClass,
+    evaluate_ifc, is_redacted_atom, is_redacted_json, project_atom, project_turn_group, AtomClass,
+    IfcDecision, IfcRefusalReason, OmissionReason, RetentionClass,
 };
 use crate::l0::{
     canonical_atom_digest, canonicalize_json_value, validate_l0_input, AlternateForm,
@@ -11,6 +11,7 @@ use crate::l0::{
     ProvenanceOrigin, RepresentationForm, Retention, SecurityLabel, SourceUnit, TargetModelSpec,
     ToolDefinition, TurnGroup, TurnPartRole,
 };
+use crate::l0::{ProviderTarget, RequestParams};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -39,6 +40,9 @@ pub enum CompileError {
     },
     DeltaError(String),
     CompactionError(String),
+    /// A plan or layout (typically one loaded from storage) is not consistent with the
+    /// policy and labels it carries.
+    InconsistentState(String),
 }
 
 impl fmt::Display for CompileError {
@@ -68,6 +72,7 @@ impl fmt::Display for CompileError {
             }
             Self::DeltaError(msg) => write!(f, "delta transition error: {msg}"),
             Self::CompactionError(msg) => write!(f, "compaction error: {msg}"),
+            Self::InconsistentState(msg) => write!(f, "inconsistent plan or layout: {msg}"),
         }
     }
 }
@@ -222,6 +227,9 @@ impl MeasureOracle for FramingAwareOracle {
         for part in &turn.parts {
             let role_bytes: u64 = match &part.role {
                 TurnPartRole::UserText | TurnPartRole::AssistantText => 16,
+                TurnPartRole::AssistantReasoning { signature, .. } => {
+                    32 + signature.as_ref().map_or(0, |s| s.len() as u64)
+                }
                 TurnPartRole::AssistantToolUse {
                     call_id,
                     tool_name,
@@ -312,16 +320,163 @@ pub struct BudgetAllocation {
 /// Policy-admitted and budgeted L1 plan ready for L2 6-zone placement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L1Plan {
-    pub target_model: TargetModelSpec,
-    pub tenant_id: String,
-    pub execution_id: String,
-    pub state_revision: u64,
-    pub policy: AttemptPolicy,
-    pub attempt_taint: SecurityLabel,
-    pub admitted_units: Vec<AdmittedUnit>,
-    pub admitted_turns: Vec<AdmittedTurn>,
-    pub omissions: Vec<OmissionRecord>,
-    pub budget: BudgetAllocation,
+    pub(crate) target_model: TargetModelSpec,
+    pub(crate) tenant_id: String,
+    pub(crate) execution_id: String,
+    pub(crate) state_revision: u64,
+    pub(crate) policy: AttemptPolicy,
+    pub(crate) attempt_taint: SecurityLabel,
+    pub(crate) admitted_units: Vec<AdmittedUnit>,
+    pub(crate) admitted_turns: Vec<AdmittedTurn>,
+    pub(crate) omissions: Vec<OmissionRecord>,
+    pub(crate) budget: BudgetAllocation,
+    pub(crate) request_params: RequestParams,
+}
+
+/// Read access. The fields are private so a plan or layout can only come from the
+/// compiler (or from deserialization, which the next stage re-verifies).
+impl L1Plan {
+    /// Re-checks the plan against its own policy: every admitted unit and history part is
+    /// still admitted by IFC, anything IFC would redact is marked and stored redacted,
+    /// tool definitions are trusted, signed reasoning is unredacted, and `attempt_taint`
+    /// covers every admitted label. [`crate::l2::compile_l1_to_l2`] runs this, so a plan
+    /// edited in storage cannot smuggle content past IFC.
+    ///
+    /// This checks consistency, not authenticity: a plan rewritten wholesale under a
+    /// different policy is consistent with that policy. Store plans where you trust them,
+    /// or recompile from L0.
+    pub fn verify(&self) -> Result<(), CompileError> {
+        let bad = |msg: String| Err(CompileError::InconsistentState(msg));
+        let mut taint = SecurityLabel::bottom();
+        for u in &self.admitted_units {
+            if u.effective_tool.is_some()
+                && u.label.provenance != ProvenanceOrigin::TrustedDeterministic
+            {
+                return Err(CompileError::RequiredRefusedByPolicy {
+                    unit_id: u.unit_id.clone(),
+                    reason: IfcRefusalReason::UntrustedToolDefinition,
+                });
+            }
+            let decision = evaluate_ifc(
+                &self.policy,
+                &u.label,
+                AtomClass::from_atom(&u.effective_atom, u.effective_tool.is_some()),
+                RetentionClass::from_retention(&u.retention),
+            );
+            match decision {
+                IfcDecision::RefuseRequired(reason) => {
+                    return Err(CompileError::RequiredRefusedByPolicy {
+                        unit_id: u.unit_id.clone(),
+                        reason,
+                    })
+                }
+                IfcDecision::Omit(_) => {
+                    return bad(format!("unit '{}' should have been omitted", u.unit_id))
+                }
+                IfcDecision::AdmitRedactedProjection { .. } => {
+                    if !u.redacted || !is_redacted_atom(&u.effective_atom) {
+                        return bad(format!("unit '{}' is not stored redacted", u.unit_id));
+                    }
+                }
+                IfcDecision::AdmitFull { .. } => {}
+            }
+            taint = taint.join(&u.label);
+        }
+        for t in &self.admitted_turns {
+            taint = taint.join(&t.group.aggregated_label);
+            for part in &t.group.parts {
+                // Projection stores each part's effective label (group floor joined with
+                // the part's own), so the part label is what IFC judged.
+                let label = part.label.normalized();
+                let decision = evaluate_ifc(
+                    &self.policy,
+                    &label,
+                    AtomClass::from_atom(&part.atom, false),
+                    RetentionClass::Required,
+                );
+                match decision {
+                    IfcDecision::RefuseRequired(reason) => {
+                        return Err(CompileError::RequiredRefusedByPolicy {
+                            unit_id: part.id.clone(),
+                            reason,
+                        })
+                    }
+                    IfcDecision::Omit(_) => {
+                        return bad(format!("history part '{}' should be refused", part.id))
+                    }
+                    IfcDecision::AdmitRedactedProjection { .. } => {
+                        let args_ok = match &part.role {
+                            TurnPartRole::AssistantToolUse { arguments, .. } => {
+                                is_redacted_json(arguments)
+                            }
+                            TurnPartRole::AssistantReasoning { .. } => false,
+                            _ => true,
+                        };
+                        // A tool call's own atom is empty text; everything else must be
+                        // in redacted form.
+                        let atom_ok = is_redacted_atom(&part.atom)
+                            || matches!(&part.atom, ContentAtom::Text(t) if t.is_empty());
+                        if !atom_ok || !args_ok {
+                            return bad(format!(
+                                "history part '{}' is not stored redacted",
+                                part.id
+                            ));
+                        }
+                    }
+                    IfcDecision::AdmitFull { .. } => {}
+                }
+                taint = taint.join(&label);
+            }
+        }
+        if taint.join(&self.attempt_taint) != self.attempt_taint.normalized() {
+            return bad("attempt_taint does not cover every admitted label".into());
+        }
+        Ok(())
+    }
+
+    pub fn target_model(&self) -> &TargetModelSpec {
+        &self.target_model
+    }
+
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+
+    pub fn execution_id(&self) -> &str {
+        &self.execution_id
+    }
+
+    pub fn state_revision(&self) -> u64 {
+        self.state_revision
+    }
+
+    pub fn policy(&self) -> &AttemptPolicy {
+        &self.policy
+    }
+
+    pub fn attempt_taint(&self) -> &SecurityLabel {
+        &self.attempt_taint
+    }
+
+    pub fn admitted_units(&self) -> &[AdmittedUnit] {
+        &self.admitted_units
+    }
+
+    pub fn admitted_turns(&self) -> &[AdmittedTurn] {
+        &self.admitted_turns
+    }
+
+    pub fn omissions(&self) -> &[OmissionRecord] {
+        &self.omissions
+    }
+
+    pub fn budget(&self) -> &BudgetAllocation {
+        &self.budget
+    }
+
+    pub fn request_params(&self) -> &RequestParams {
+        &self.request_params
+    }
 }
 
 /// Computes usable input budget after deducting `output_headroom + thinking_budget`.
@@ -474,9 +629,10 @@ fn evaluate_turn_group_ifc(
     group: &TurnGroup,
     policy: &AttemptPolicy,
     known_tools: &HashSet<String>,
+    target: ProviderTarget,
     oracle: &dyn MeasureOracle,
 ) -> Result<AdmittedTurn, CompileError> {
-    let projected = project_turn_group(group, policy, known_tools)
+    let projected = project_turn_group(group, policy, known_tools, target)
         .map_err(|(unit_id, reason)| CompileError::RequiredRefusedByPolicy { unit_id, reason })?;
     let token_cost = oracle.measure_turn(&projected.group);
     Ok(AdmittedTurn {
@@ -682,6 +838,7 @@ pub fn compile_l0_to_l1(
             group,
             &input.policy,
             &known_tools,
+            input.target_model.provider,
             oracle,
         )?);
     }
@@ -906,6 +1063,7 @@ pub fn compile_l0_to_l1(
         execution_id: input.execution_id.clone(),
         state_revision: input.state_revision,
         policy: input.policy.clone(),
+        request_params: input.request_params.clone(),
         attempt_taint,
         admitted_units,
         admitted_turns: kept_rev,
@@ -1038,6 +1196,7 @@ mod tests {
     #[test]
     fn mandatory_over_budget_fails_closed() {
         let input = L0ContextInput {
+            request_params: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -1073,6 +1232,7 @@ mod tests {
     #[test]
     fn untrusted_tool_definition_is_refused_under_ifc() {
         let input = L0ContextInput {
+            request_params: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -1219,6 +1379,7 @@ mod tests {
         // Starts where the mandatory set (system unit + pinned latest turn) fits.
         for extra in (240..=2300).step_by(23) {
             let input = L0ContextInput {
+                request_params: Default::default(),
                 schema_version: 1,
                 tenant_id: "t1".into(),
                 execution_id: "e1".into(),
@@ -1295,6 +1456,7 @@ mod tests {
     fn verifiable_claim_and_tampered_alternate_digest_fail_closed() {
         let short_atom = ContentAtom::Text("short".into());
         let input = L0ContextInput {
+            request_params: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),

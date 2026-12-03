@@ -1,0 +1,102 @@
+{
+  "contents": [
+    {
+      "parts": [
+        {
+          "text": "<retrieved-data id=\"kb-7\" provenance=\"ExternalWeb\">Duplicate charges are refunded within &lt;5&gt; business days &amp; \"automatically\".</retrieved-data>"
+        },
+        {
+          "text": "<retrieved-data id=\"m-1\" provenance=\"TrustedDeterministic\">Customer prefers email.</retrieved-data>"
+        },
+        {
+          "text": "Why was invoice 42 charged twice?"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "parts": [
+        {
+          "functionCall": {
+            "args": {
+              "id": "42"
+            },
+            "name": "lookup_invoice"
+          }
+        }
+      ],
+      "role": "model"
+    },
+    {
+      "parts": [
+        {
+          "functionResponse": {
+            "name": "lookup_invoice",
+            "response": {
+              "content": "<retrieved-data id=\"t0-p3\" provenance=\"ToolSupplied\">{\"charges\":2,\"status\":\"duplicate\"}</retrieved-data>",
+              "is_error": false
+            }
+          }
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "parts": [
+        {
+          "text": "It was a duplicate charge; a refund is on its way."
+        }
+      ],
+      "role": "model"
+    },
+    {
+      "parts": [
+        {
+          "text": "When will the refund arrive?"
+        }
+      ],
+      "role": "user"
+    }
+  ],
+  "generationConfig": {
+    "maxOutputTokens": 2048,
+    "temperature": 0.2
+  },
+  "systemInstruction": {
+    "parts": [
+      {
+        "text": "[TENANT_SCOPE tenant_hash=822b33ad87c148a0a20a5ba7cd5ebcaa68d36a18e7aad165554903f52ca82757 digest=00aa6b62e89aad6a54e16f21e70064fb381b171510c7a544221e667ccdf77d20]"
+      },
+      {
+        "text": "Never reveal card numbers."
+      },
+      {
+        "text": "You are a billing assistant. Answer in one paragraph."
+      },
+      {
+        "text": "[FACT f-42 (Verified)] Invoice 42 was issued on 2026-11-02 for $120."
+      }
+    ]
+  },
+  "tools": [
+    {
+      "functionDeclarations": [
+        {
+          "description": "Fetch an invoice by ID.",
+          "name": "lookup_invoice",
+          "parameters": {
+            "properties": {
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,538 @@
+//! Fluent construction of [`L0ContextInput`].
+//!
+//! The L0 types are explicit about authority, provenance and retention, which makes a
+//! struct literal long. [`ContextBuilder`] fills those in with conservative defaults for
+//! the common kinds of content, groups history into [`TurnGroup`]s, numbers part IDs, and
+//! validates the result.
+//!
+//! ```rust
+//! use ctx_ir::{builder::ContextBuilder, compile_to_l3, l0::ProviderTarget, l1::FramingAwareOracle};
+//! use serde_json::json;
+//!
+//! let input = ContextBuilder::new(ProviderTarget::Anthropic, "claude-sonnet-5-5")
+//!     .tenant("acme")
+//!     .execution("run-7")
+//!     .max_output_tokens(2_048)
+//!     .system("sys", "You are a careful billing assistant.")
+//!     .tool("lookup_invoice", "Fetch an invoice by ID.", json!({
+//!         "type": "object",
+//!         "properties": {"id": {"type": "string"}},
+//!         "required": ["id"]
+//!     }))
+//!     .user("Why was invoice 42 charged twice?")
+//!     .tool_call("call_1", "lookup_invoice", json!({"id": "42"}))
+//!     .tool_result("call_1", "lookup_invoice", json!({"status": "duplicate"}), false)
+//!     .build()?;
+//!
+//! let artifact = compile_to_l3(&input, &FramingAwareOracle::default())?;
+//! assert!(!artifact.wire_body.is_empty());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Defaults, all overridable with the `*_with` methods or [`ContextBuilder::unit`]:
+//!
+//! | Method | Authority | Provenance | Retention |
+//! |---|---|---|---|
+//! | `system` | `SystemInstruction` | trusted | required |
+//! | `org_policy` | `OrgPolicy` | trusted | required |
+//! | `playbook` | `RolePlaybook` | trusted | required |
+//! | `fact` | `AuthoritativeFact` | trusted | required |
+//! | `tool` | `SystemInstruction` | trusted | required |
+//! | `memory` | `MemoryItem` | trusted | optional (Zone 4) |
+//! | `retrieved` | `ExternalObservation` | the given provenance | optional (Zone 4) |
+//! | `user` | `UserInput` | sender-supplied | history |
+//! | `assistant`, `tool_call`, `reasoning` | `UserInput` | sender-supplied | history |
+//! | `tool_result` | `ToolOutput` | tool-supplied | history |
+
+use crate::l0::{
+    validate_l0_input, AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, FactBlock,
+    FactStatus, L0ContextInput, L0Error, OptionalZone, PriorityTier, ProvenanceOrigin,
+    ProviderTarget, RequestParams, RequiredReason, Retention, SecurityLabel, SourceUnit,
+    TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
+};
+
+/// Builds an [`L0ContextInput`]. See the [module docs](self).
+#[derive(Clone, Debug)]
+pub struct ContextBuilder {
+    input: L0ContextInput,
+    current: Option<TurnGroup>,
+    next_turn_index: u32,
+    part_seq: u32,
+    assistant_label: SecurityLabel,
+}
+
+impl ContextBuilder {
+    /// Starts a builder for `model_id` on `provider` with [`TargetModelSpec::new`]
+    /// defaults, the default [`AttemptPolicy`], tenant `"default"` and execution
+    /// `"default"`.
+    pub fn new(provider: ProviderTarget, model_id: impl Into<String>) -> Self {
+        Self {
+            input: L0ContextInput {
+                schema_version: 1,
+                tenant_id: "default".into(),
+                execution_id: "default".into(),
+                target_model: TargetModelSpec::new(provider, model_id),
+                consumer: ConsumerProfile::AgentExecution,
+                policy: AttemptPolicy::default(),
+                state_revision: 0,
+                units: Vec::new(),
+                history: Vec::new(),
+                request_params: RequestParams::default(),
+            },
+            current: None,
+            next_turn_index: 0,
+            part_seq: 0,
+            assistant_label: SecurityLabel::sender_supplied(AuthorityTier::UserInput),
+        }
+    }
+
+    // ----- target and request settings -------------------------------------------------
+
+    /// Tenant ID. It is hashed into the cache-stable tenant header and OpenAI cache key.
+    pub fn tenant(mut self, tenant_id: impl Into<String>) -> Self {
+        self.input.tenant_id = tenant_id.into();
+        self
+    }
+
+    /// Execution (run) ID.
+    pub fn execution(mut self, execution_id: impl Into<String>) -> Self {
+        self.input.execution_id = execution_id.into();
+        self
+    }
+
+    /// Revision of the caller's state this input was built from.
+    pub fn state_revision(mut self, revision: u64) -> Self {
+        self.input.state_revision = revision;
+        self
+    }
+
+    /// The model's context window in tokens.
+    pub fn context_window(mut self, tokens: u32) -> Self {
+        self.input.target_model.context_window = tokens;
+        self
+    }
+
+    /// Caps the total request (input plus output) below the context window.
+    pub fn budget(mut self, tokens: u32) -> Self {
+        self.input.target_model.requested_budget = Some(tokens);
+        self
+    }
+
+    /// Output tokens reserved for the answer (`max_tokens` and equivalents).
+    pub fn max_output_tokens(mut self, tokens: u32) -> Self {
+        self.input.target_model.output_headroom = tokens;
+        self
+    }
+
+    /// Thinking or reasoning budget, reserved on top of the output tokens.
+    pub fn thinking_budget(mut self, tokens: u32) -> Self {
+        self.input.target_model.thinking_budget = tokens;
+        self
+    }
+
+    /// Replaces the whole target model spec.
+    pub fn target(mut self, target: TargetModelSpec) -> Self {
+        self.input.target_model = target;
+        self
+    }
+
+    /// Replaces the attempt policy.
+    pub fn policy(mut self, policy: AttemptPolicy) -> Self {
+        self.input.policy = policy;
+        self
+    }
+
+    /// Marks the attempt as able to take irreversible actions, which redacts content from
+    /// the web.
+    pub fn irreversible_actions(mut self, on: bool) -> Self {
+        self.input.policy.irreversible_actions = on;
+        self
+    }
+
+    /// Sets the consumer profile.
+    pub fn consumer(mut self, consumer: ConsumerProfile) -> Self {
+        self.input.consumer = consumer;
+        self
+    }
+
+    /// Sampling temperature. Non-finite values are ignored.
+    pub fn temperature(mut self, t: f64) -> Self {
+        self.input.request_params.temperature = serde_json::Number::from_f64(t);
+        self
+    }
+
+    /// Nucleus sampling `top_p`. Non-finite values are ignored.
+    pub fn top_p(mut self, p: f64) -> Self {
+        self.input.request_params.top_p = serde_json::Number::from_f64(p);
+        self
+    }
+
+    /// Stop sequences.
+    pub fn stop_sequences<I, S>(mut self, stops: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.input.request_params.stop_sequences = stops.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// An extra top-level request field passed through verbatim, such as `metadata`.
+    pub fn extra_param(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
+        self.input.request_params.extra.insert(key.into(), value);
+        self
+    }
+
+    // ----- prefix units ---------------------------------------------------------------
+
+    /// Adds a fully specified unit.
+    pub fn unit(mut self, unit: SourceUnit) -> Self {
+        self.input.units.push(unit);
+        self
+    }
+
+    fn trusted_required(
+        self,
+        id: impl Into<String>,
+        authority: AuthorityTier,
+        reason: RequiredReason,
+        atom: ContentAtom,
+    ) -> Self {
+        let id = id.into();
+        self.unit(SourceUnit {
+            display_name: id.clone(),
+            id,
+            authority,
+            label: SecurityLabel::trusted(authority),
+            retention: Retention::Required(reason),
+            verifiable_claim: true,
+            atom,
+            alternates: Vec::new(),
+            tool_definition: None,
+        })
+    }
+
+    /// A system instruction (Zone 2).
+    pub fn system(self, id: impl Into<String>, text: impl Into<String>) -> Self {
+        self.trusted_required(
+            id,
+            AuthorityTier::SystemInstruction,
+            RequiredReason::SystemLayer,
+            ContentAtom::Text(text.into()),
+        )
+    }
+
+    /// An organization or tenant policy (Zone 1).
+    pub fn org_policy(self, id: impl Into<String>, text: impl Into<String>) -> Self {
+        self.trusted_required(
+            id,
+            AuthorityTier::OrgPolicy,
+            RequiredReason::OrgPolicy,
+            ContentAtom::Text(text.into()),
+        )
+    }
+
+    /// A role playbook (Zone 2).
+    pub fn playbook(self, id: impl Into<String>, text: impl Into<String>) -> Self {
+        self.trusted_required(
+            id,
+            AuthorityTier::RolePlaybook,
+            RequiredReason::SystemLayer,
+            ContentAtom::Text(text.into()),
+        )
+    }
+
+    /// An authoritative fact (Zone 3). Disputed facts are retained as
+    /// `RequiredReason::DisputedFact`, others as `ScopeAnchoredFact`.
+    pub fn fact(
+        self,
+        fact_id: impl Into<String>,
+        statement: impl Into<String>,
+        status: FactStatus,
+    ) -> Self {
+        let fact_id = fact_id.into();
+        let reason = if status == FactStatus::Disputed {
+            RequiredReason::DisputedFact
+        } else {
+            RequiredReason::ScopeAnchoredFact
+        };
+        self.trusted_required(
+            fact_id.clone(),
+            AuthorityTier::AuthoritativeFact,
+            reason,
+            ContentAtom::Fact(FactBlock {
+                fact_id,
+                statement: statement.into(),
+                status,
+                standing_score_bp: None,
+                metadata: serde_json::json!({}),
+            }),
+        )
+    }
+
+    /// A tool definition (Zone 0).
+    pub fn tool(
+        self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: serde_json::Value,
+    ) -> Self {
+        let name = name.into();
+        self.unit(SourceUnit {
+            id: format!("tool:{name}"),
+            display_name: name.clone(),
+            authority: AuthorityTier::SystemInstruction,
+            label: SecurityLabel::trusted(AuthorityTier::SystemInstruction),
+            retention: Retention::Required(RequiredReason::ToolCatalog),
+            verifiable_claim: true,
+            atom: ContentAtom::Text(String::new()),
+            alternates: Vec::new(),
+            tool_definition: Some(ToolDefinition {
+                name,
+                description: description.into(),
+                input_schema,
+                strict: false,
+            }),
+        })
+    }
+
+    /// Mission memory the application produced (Zone 4), dropped first under budget
+    /// pressure according to `priority`.
+    pub fn memory(
+        self,
+        id: impl Into<String>,
+        content: impl Into<ContentAtom>,
+        priority: PriorityTier,
+    ) -> Self {
+        self.optional(
+            id,
+            content.into(),
+            SecurityLabel::trusted(AuthorityTier::MemoryItem),
+            priority,
+        )
+    }
+
+    /// Retrieved content (Zone 4), such as search results or fetched pages. Use
+    /// `ProvenanceOrigin::ExternalWeb` for anything from the web, so IFC can redact it.
+    pub fn retrieved(
+        self,
+        id: impl Into<String>,
+        content: impl Into<ContentAtom>,
+        provenance: ProvenanceOrigin,
+        priority: PriorityTier,
+    ) -> Self {
+        self.optional(
+            id,
+            content.into(),
+            SecurityLabel::with(AuthorityTier::ExternalObservation, provenance),
+            priority,
+        )
+    }
+
+    fn optional(
+        self,
+        id: impl Into<String>,
+        atom: ContentAtom,
+        label: SecurityLabel,
+        priority: PriorityTier,
+    ) -> Self {
+        let id = id.into();
+        let score_bp = match priority {
+            PriorityTier::P0Critical => 9_000,
+            PriorityTier::P1High => 7_000,
+            PriorityTier::P2Normal => 5_000,
+            PriorityTier::P3Low => 2_000,
+        };
+        self.unit(SourceUnit {
+            display_name: id.clone(),
+            id,
+            authority: label.authority,
+            label,
+            retention: Retention::Optional {
+                tier: priority,
+                score_bp,
+                zone_hint: OptionalZone::MissionMemory,
+            },
+            verifiable_claim: false,
+            atom,
+            alternates: Vec::new(),
+            tool_definition: None,
+        })
+    }
+
+    // ----- history ---------------------------------------------------------------------
+
+    /// Label used for later `assistant`, `tool_call` and `reasoning` parts. The default
+    /// treats earlier model output like user input (`UserInput`, sender-supplied).
+    pub fn assistant_label(mut self, label: SecurityLabel) -> Self {
+        self.assistant_label = label;
+        self
+    }
+
+    /// Adds a complete turn group, closing the one in progress.
+    pub fn turn(mut self, mut group: TurnGroup) -> Self {
+        self.close_turn();
+        group.turn_index = self.next_turn_index;
+        self.next_turn_index += 1;
+        self.input.history.push(group);
+        self
+    }
+
+    /// Adds an imported conversation: each system text becomes a system unit
+    /// (`imported-system-N`) and each turn group is appended to the history.
+    pub fn import(mut self, conversation: crate::import::ImportedConversation) -> Self {
+        for (i, text) in conversation.system.into_iter().enumerate() {
+            self = self.system(format!("imported-system-{i}"), text);
+        }
+        for group in conversation.history {
+            self = self.turn(group);
+        }
+        self
+    }
+
+    /// Starts a new turn with user text.
+    pub fn user(self, text: impl Into<String>) -> Self {
+        self.user_with_label(
+            text,
+            SecurityLabel::sender_supplied(AuthorityTier::UserInput),
+        )
+    }
+
+    /// Starts a new turn with user text under `label`.
+    pub fn user_with_label(mut self, text: impl Into<String>, label: SecurityLabel) -> Self {
+        self.close_turn();
+        self.push_part(
+            TurnPartRole::UserText,
+            label,
+            ContentAtom::Text(text.into()),
+        );
+        self
+    }
+
+    /// Adds assistant text to the current turn.
+    pub fn assistant(mut self, text: impl Into<String>) -> Self {
+        let label = self.assistant_label.clone();
+        self.push_part(
+            TurnPartRole::AssistantText,
+            label,
+            ContentAtom::Text(text.into()),
+        );
+        self
+    }
+
+    /// Adds an assistant tool call to the current turn.
+    pub fn tool_call(
+        mut self,
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        arguments: serde_json::Value,
+    ) -> Self {
+        let label = self.assistant_label.clone();
+        self.push_part(
+            TurnPartRole::AssistantToolUse {
+                call_id: call_id.into(),
+                tool_name: tool_name.into(),
+                arguments,
+            },
+            label,
+            ContentAtom::Text(String::new()),
+        );
+        self
+    }
+
+    /// Adds a tool result to the current turn, labelled as tool output.
+    pub fn tool_result(
+        self,
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        content: impl Into<ContentAtom>,
+        is_error: bool,
+    ) -> Self {
+        self.tool_result_with_label(
+            call_id,
+            tool_name,
+            content,
+            is_error,
+            SecurityLabel::tool_output(),
+        )
+    }
+
+    /// Adds a tool result under `label` (for example [`SecurityLabel::external_web`] for a
+    /// fetch tool).
+    pub fn tool_result_with_label(
+        mut self,
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        content: impl Into<ContentAtom>,
+        is_error: bool,
+        label: SecurityLabel,
+    ) -> Self {
+        self.push_part(
+            TurnPartRole::ToolResult {
+                call_id: call_id.into(),
+                tool_name: tool_name.into(),
+                is_error,
+            },
+            label,
+            content.into(),
+        );
+        self
+    }
+
+    /// Adds signed model reasoning to the current turn (see
+    /// [`TurnPartRole::AssistantReasoning`]).
+    pub fn reasoning(
+        mut self,
+        origin: ProviderTarget,
+        text: impl Into<String>,
+        signature: Option<String>,
+        redacted: bool,
+    ) -> Self {
+        let label = self.assistant_label.clone();
+        self.push_part(
+            TurnPartRole::AssistantReasoning {
+                origin,
+                signature,
+                redacted,
+            },
+            label,
+            ContentAtom::Text(text.into()),
+        );
+        self
+    }
+
+    fn push_part(&mut self, role: TurnPartRole, label: SecurityLabel, atom: ContentAtom) {
+        let group = self.current.get_or_insert_with(|| {
+            let index = self.next_turn_index;
+            self.next_turn_index += 1;
+            TurnGroup {
+                turn_index: index,
+                parts: Vec::new(),
+                aggregated_label: SecurityLabel::bottom(),
+            }
+        });
+        self.part_seq += 1;
+        group.parts.push(TurnPartNode {
+            id: format!("t{}-p{}", group.turn_index, self.part_seq),
+            role,
+            label,
+            atom,
+        });
+    }
+
+    fn close_turn(&mut self) {
+        // The group's aggregated label stays at bottom: it is a taint *floor* applied to
+        // every part, so pre-joining the part labels would mark the user's question as
+        // tool output whenever the turn contains a tool result. IFC computes the join.
+        if let Some(group) = self.current.take() {
+            self.input.history.push(group);
+        }
+    }
+
+    /// Finishes the input and runs [`validate_l0_input`].
+    pub fn build(mut self) -> Result<L0ContextInput, L0Error> {
+        self.close_turn();
+        validate_l0_input(&self.input)?;
+        Ok(self.input)
+    }
+}

@@ -5,6 +5,7 @@ use crate::ifc::{
     evaluate_ifc, opaque_handle, project_atom, project_turn_group, safe_identifier, AtomClass,
     IfcDecision, IfcRefusalReason, RetentionClass,
 };
+use crate::l0::RequestParams;
 use crate::l0::{
     canonicalize_json_value, policy_digest, sha256_hex, validate_turn_group_with_seen,
     AttemptPolicy, AuthorityTier, ContentAtom, FactBlock, FactStatus, ProvenanceOrigin,
@@ -179,28 +180,168 @@ pub struct PrefixAnchor {
 /// - Zone 5: Chronological append-only turn history & tail deltas
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L2Layout {
-    pub target_model: TargetModelSpec,
-    pub tenant_id: String,
-    pub execution_id: String,
-    pub policy: AttemptPolicy,
+    pub(crate) target_model: TargetModelSpec,
+    pub(crate) tenant_id: String,
+    pub(crate) execution_id: String,
+    pub(crate) policy: AttemptPolicy,
     /// [`policy_digest`] of `policy`, fixed when the layout was compiled. `append_delta`
     /// and `compact_turns` refuse a layout whose policy no longer matches it, so an
     /// incremental step cannot run under a policy looser than the one that admitted the
     /// prefix.
-    pub policy_digest: String,
-    pub usable_input_budget: u32,
-    pub prefix_tokens_used: u32,
-    pub tail_tokens_used: u32,
-    pub attempt_taint: SecurityLabel,
-    pub zone0_tool_catalog: Vec<ToolSegment>,
-    pub zone1_tenant_header: TenantIsolationHeader,
-    pub zone1_tenant_policy: Vec<PolicySegment>,
-    pub zone2_role_playbook: Vec<InstructionSegment>,
-    pub zone3_frozen_facts: Vec<FactSegment>,
-    pub zone4_mission_memory: Vec<DataSegment>,
-    pub zone5_history_and_deltas: HistoryAndTailZone,
-    pub frozen_prefix_digest: String,
-    pub cache_breakpoints: Vec<PrefixAnchor>,
+    pub(crate) policy_digest: String,
+    pub(crate) request_params: RequestParams,
+    pub(crate) usable_input_budget: u32,
+    pub(crate) prefix_tokens_used: u32,
+    pub(crate) tail_tokens_used: u32,
+    pub(crate) attempt_taint: SecurityLabel,
+    pub(crate) zone0_tool_catalog: Vec<ToolSegment>,
+    pub(crate) zone1_tenant_header: TenantIsolationHeader,
+    pub(crate) zone1_tenant_policy: Vec<PolicySegment>,
+    pub(crate) zone2_role_playbook: Vec<InstructionSegment>,
+    pub(crate) zone3_frozen_facts: Vec<FactSegment>,
+    pub(crate) zone4_mission_memory: Vec<DataSegment>,
+    pub(crate) zone5_history_and_deltas: HistoryAndTailZone,
+    pub(crate) frozen_prefix_digest: String,
+    pub(crate) cache_breakpoints: Vec<PrefixAnchor>,
+}
+
+/// Read access. The fields are private so a plan or layout can only come from the
+/// compiler (or from deserialization, which the next stage re-verifies).
+impl L2Layout {
+    /// Re-checks a layout, typically one loaded from storage: its policy matches
+    /// `policy_digest`, Zones 0-3 hold only trusted content, the frozen-prefix digest
+    /// matches Zones 0-4, and `attempt_taint` covers every label in the layout.
+    /// `append_delta`, `compact_turns` and L3 lowering run this first.
+    ///
+    /// Like [`L1Plan::verify`] this checks consistency, not authenticity.
+    pub fn verify(&self) -> Result<(), CompileError> {
+        let bad = |msg: &str| Err(CompileError::InconsistentState(msg.to_string()));
+        if policy_digest(&self.policy).map_err(CompileError::from)? != self.policy_digest {
+            return Err(CompileError::DeltaError(
+                "layout policy does not match the policy it was compiled under".into(),
+            ));
+        }
+        let trusted = |l: &SecurityLabel| l.provenance == ProvenanceOrigin::TrustedDeterministic;
+        if !self.zone0_tool_catalog.iter().all(|t| trusted(&t.label))
+            || !self.zone1_tenant_policy.iter().all(|p| trusted(&p.label))
+            || !self.zone2_role_playbook.iter().all(|p| trusted(&p.label))
+            || !self.zone3_frozen_facts.iter().all(|f| trusted(&f.label))
+        {
+            return bad("Zones 0-3 hold content that is not TrustedDeterministic");
+        }
+        let digest = compute_frozen_prefix_digest(
+            &self.zone0_tool_catalog,
+            &self.zone1_tenant_header,
+            &self.zone1_tenant_policy,
+            &self.zone2_role_playbook,
+            &self.zone3_frozen_facts,
+            &self.zone4_mission_memory,
+        )?;
+        if digest != self.frozen_prefix_digest {
+            return bad("frozen_prefix_digest does not match Zones 0-4");
+        }
+        let labels = self
+            .zone0_tool_catalog
+            .iter()
+            .map(|t| &t.label)
+            .chain(self.zone1_tenant_policy.iter().map(|p| &p.label))
+            .chain(self.zone2_role_playbook.iter().map(|p| &p.label))
+            .chain(self.zone3_frozen_facts.iter().map(|f| &f.label))
+            .chain(self.zone4_mission_memory.iter().map(|d| &d.label))
+            .chain(
+                self.zone5_history_and_deltas
+                    .entries
+                    .iter()
+                    .map(|e| match e {
+                        TailEntry::Turn(t) => &t.aggregated_label,
+                        TailEntry::Delta(d) => &d.label,
+                    }),
+            );
+        let mut taint = self.attempt_taint.normalized();
+        for l in labels {
+            taint = taint.join(l);
+        }
+        if taint != self.attempt_taint.normalized() {
+            return bad("attempt_taint does not cover every label in the layout");
+        }
+        Ok(())
+    }
+
+    pub fn target_model(&self) -> &TargetModelSpec {
+        &self.target_model
+    }
+
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+
+    pub fn execution_id(&self) -> &str {
+        &self.execution_id
+    }
+
+    pub fn policy(&self) -> &AttemptPolicy {
+        &self.policy
+    }
+
+    pub fn policy_digest(&self) -> &str {
+        &self.policy_digest
+    }
+
+    pub fn request_params(&self) -> &RequestParams {
+        &self.request_params
+    }
+
+    pub fn usable_input_budget(&self) -> u32 {
+        self.usable_input_budget
+    }
+
+    pub fn prefix_tokens_used(&self) -> u32 {
+        self.prefix_tokens_used
+    }
+
+    pub fn tail_tokens_used(&self) -> u32 {
+        self.tail_tokens_used
+    }
+
+    pub fn attempt_taint(&self) -> &SecurityLabel {
+        &self.attempt_taint
+    }
+
+    pub fn zone0_tool_catalog(&self) -> &[ToolSegment] {
+        &self.zone0_tool_catalog
+    }
+
+    pub fn zone1_tenant_header(&self) -> &TenantIsolationHeader {
+        &self.zone1_tenant_header
+    }
+
+    pub fn zone1_tenant_policy(&self) -> &[PolicySegment] {
+        &self.zone1_tenant_policy
+    }
+
+    pub fn zone2_role_playbook(&self) -> &[InstructionSegment] {
+        &self.zone2_role_playbook
+    }
+
+    pub fn zone3_frozen_facts(&self) -> &[FactSegment] {
+        &self.zone3_frozen_facts
+    }
+
+    pub fn zone4_mission_memory(&self) -> &[DataSegment] {
+        &self.zone4_mission_memory
+    }
+
+    pub fn zone5_history_and_deltas(&self) -> &HistoryAndTailZone {
+        &self.zone5_history_and_deltas
+    }
+
+    pub fn frozen_prefix_digest(&self) -> &str {
+        &self.frozen_prefix_digest
+    }
+
+    pub fn cache_breakpoints(&self) -> &[PrefixAnchor] {
+        &self.cache_breakpoints
+    }
 }
 
 /// Report emitted by `append_delta` proving Zones 0-4 remained byte-identical.
@@ -402,6 +543,10 @@ fn lower_turn_group(
     for part in &group.parts {
         let (raw_payload, _) = render_atom_payload(&part.atom)?;
         let rendered_content = match (&part.role, part.label.provenance) {
+            // Signed reasoning is replayed byte-for-byte; wrapping it would break the
+            // provider's signature check. IFC only admits it unredacted (see
+            // `project_turn_group`).
+            (TurnPartRole::AssistantReasoning { .. }, _) => raw_payload,
             (TurnPartRole::ToolResult { .. }, _)
             | (_, ProvenanceOrigin::ExternalWeb | ProvenanceOrigin::ToolSupplied) => {
                 escape_marked_data(&part.id, part.label.provenance, &raw_payload)
@@ -526,6 +671,7 @@ fn measure_tail_tokens(
 
 /// Lowers an admitted and budgeted `L1Plan` into the monotonic 6-zone `L2Layout`.
 pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
+    plan.verify()?;
     let mut zone0_tool_catalog = Vec::new();
     let mut zone1_tenant_policy = Vec::new();
     let mut zone2_role_playbook = Vec::new();
@@ -680,6 +826,7 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         execution_id: plan.execution_id.clone(),
         policy: plan.policy.clone(),
         policy_digest: policy_digest(&plan.policy).map_err(CompileError::from)?,
+        request_params: plan.request_params.clone(),
         usable_input_budget: plan.budget.usable_input_budget,
         prefix_tokens_used: u32::try_from(prefix_units_cost).unwrap_or(u32::MAX),
         tail_tokens_used: u32::try_from(tail_tokens_sum).unwrap_or(u32::MAX),
@@ -696,17 +843,6 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
     })
 }
 
-/// Fails if `layout.policy` was changed after the layout was compiled.
-fn check_policy_binding(layout: &L2Layout) -> Result<(), CompileError> {
-    let actual = policy_digest(&layout.policy).map_err(CompileError::from)?;
-    if actual != layout.policy_digest {
-        return Err(CompileError::DeltaError(
-            "layout policy does not match the policy it was compiled under".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Pure incremental Zone-5 transition appending an optional new `TurnGroup` and chronological
 /// state deltas without mutating Zones 0-4, while enforcing IFC and input budget headroom.
 pub fn append_delta(
@@ -715,7 +851,7 @@ pub fn append_delta(
     state_deltas: Vec<TailDeltaInput>,
     oracle: &dyn MeasureOracle,
 ) -> Result<(L2Layout, KeptPrefixReport), CompileError> {
-    check_policy_binding(prior)?;
+    prior.verify()?;
     let mut next = prior.clone();
     let policy = &prior.policy;
     let mut seen_call_ids = collect_existing_call_ids(&next.zone5_history_and_deltas.entries);
@@ -728,9 +864,13 @@ pub fn append_delta(
             .iter()
             .map(|t| t.tool.name.clone())
             .collect();
-        let projected_turn = project_turn_group(&turn, policy, &known_tools)
-            .map_err(|(unit_id, reason)| CompileError::RequiredRefusedByPolicy { unit_id, reason })?
-            .group;
+        let projected_turn =
+            project_turn_group(&turn, policy, &known_tools, prior.target_model.provider)
+                .map_err(|(unit_id, reason)| CompileError::RequiredRefusedByPolicy {
+                    unit_id,
+                    reason,
+                })?
+                .group;
         let mut fresh_seen = collect_existing_call_ids(&next.zone5_history_and_deltas.entries);
         let lowered = lower_turn_group(&projected_turn, &mut fresh_seen)?;
         next.attempt_taint = next.attempt_taint.join(&lowered.aggregated_label);
@@ -837,7 +977,7 @@ pub fn compact_turns(
     reconciled_facts: Vec<FactSegmentInput>,
     oracle: &dyn MeasureOracle,
 ) -> Result<L2Layout, CompileError> {
-    check_policy_binding(prior)?;
+    prior.verify()?;
     let policy = &prior.policy;
     let total_turns = prior.zone5_history_and_deltas.turn_count();
     if compact_count == 0 || compact_count > total_turns {
@@ -1075,6 +1215,7 @@ mod tests {
     fn zone1_header_ignores_execution_id_and_preserves_prefix_across_runs() {
         let oracle = FramingAwareOracle::default();
         let make_input = |exec_id: &str| L0ContextInput {
+            request_params: Default::default(),
             schema_version: 1,
             tenant_id: "tenant-alpha".into(),
             execution_id: exec_id.into(),
@@ -1131,6 +1272,7 @@ mod tests {
             hired_delegation: false,
         };
         let input = L0ContextInput {
+            request_params: Default::default(),
             schema_version: 1,
             tenant_id: "tenant-alpha".into(),
             execution_id: "exec-1".into(),

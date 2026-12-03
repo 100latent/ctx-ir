@@ -2,7 +2,8 @@
 
 use crate::l0::{
     canonicalize_json_value, sha256_hex, AttemptPolicy, Caveat, ContentAtom, DisclosureScope,
-    FactBlock, ProvenanceOrigin, Retention, SecurityLabel, TurnGroup, TurnPartNode, TurnPartRole,
+    FactBlock, ProvenanceOrigin, ProviderTarget, Retention, SecurityLabel, TurnGroup, TurnPartNode,
+    TurnPartRole,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -333,6 +334,56 @@ fn summarize_json_shape(val: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// True when a JSON value holds no free text: every string is a redaction marker, an
+/// opaque handle, a hex digest, an allowlisted MIME type or a shape summary. Used to
+/// check that stored redacted content really is redacted.
+pub fn is_redacted_json(val: &serde_json::Value) -> bool {
+    fn safe_string(s: &str) -> bool {
+        let hex = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit());
+        s == "irreversible_web_taint"
+            || s == "non-canonical"
+            || matches!(s, "null" | "bool" | "number")
+            || (s.starts_with("string(len=") && s.ends_with(')'))
+            || (s.len() == 34 && s.starts_with("h-") && hex(&s[2..]))
+            || (s.len() == 64 && hex(s))
+            || REDACTION_SAFE_MIME_TYPES.contains(&s)
+            || s == "application/octet-stream"
+    }
+    fn walk(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::String(s) => safe_string(s),
+            serde_json::Value::Array(a) => a.iter().all(walk),
+            serde_json::Value::Object(m) => m.values().all(walk),
+            _ => true,
+        }
+    }
+    val.get("redacted") == Some(&serde_json::Value::Bool(true)) && walk(val)
+}
+
+/// True when `atom` has the form [`project_atom`] gives redacted content.
+pub fn is_redacted_atom(atom: &ContentAtom) -> bool {
+    match atom {
+        ContentAtom::Text(_) | ContentAtom::MediaRef { .. } => false,
+        ContentAtom::TypedJson(v) => is_redacted_json(v),
+        ContentAtom::DigestOnlyRef {
+            digest_sha256,
+            summary_hint,
+            ..
+        } => {
+            summary_hint.is_none()
+                && is_redacted_json(&json!({"redacted": true, "d": digest_sha256}))
+        }
+        ContentAtom::Fact(f) => {
+            is_redacted_json(&json!({"redacted": true, "id": f.fact_id}))
+                && f.statement
+                    .strip_prefix("[REDACTED: ")
+                    .and_then(|r| r.strip_suffix(']'))
+                    .is_some_and(|h| is_redacted_json(&json!({"redacted": true, "h": h})))
+                && is_redacted_json(&f.metadata)
+        }
+    }
+}
+
 /// Redacted stand-in for an arbitrary JSON value (tool-call arguments, metadata): keeps
 /// only its digest and coarse shape.
 pub fn redact_json_value(val: &serde_json::Value) -> serde_json::Value {
@@ -459,6 +510,9 @@ pub fn project_atom(
 pub struct ProjectedTurnGroup {
     pub group: TurnGroup,
     pub redacted_parts: usize,
+    /// Reasoning parts dropped because they came from another provider, or because IFC
+    /// would redact or refuse them (signed reasoning cannot be rewritten).
+    pub dropped_reasoning: usize,
 }
 
 /// Applies IFC to a whole `TurnGroup` as a unit.
@@ -478,6 +532,7 @@ pub fn project_turn_group(
     group: &TurnGroup,
     policy: &AttemptPolicy,
     known_tools: &HashSet<String>,
+    target: ProviderTarget,
 ) -> Result<ProjectedTurnGroup, (String, IfcRefusalReason)> {
     let floor = group.aggregated_label.normalized();
     let mut decisions = Vec::with_capacity(group.parts.len());
@@ -490,6 +545,16 @@ pub fn project_turn_group(
             AtomClass::from_atom(&part.atom, false),
             RetentionClass::Required,
         );
+        if let TurnPartRole::AssistantReasoning { origin, .. } = &part.role {
+            // Reasoning is replayed only verbatim, only to the provider that signed it,
+            // and only when IFC admits it in full. Otherwise it is dropped, not refused:
+            // the conversation stays valid without it.
+            let keep = *origin == target
+                && target == ProviderTarget::Anthropic
+                && matches!(decision, IfcDecision::AdmitFull { .. });
+            decisions.push((effective, keep.then_some(decision)));
+            continue;
+        }
         match decision {
             IfcDecision::RefuseRequired(reason) => return Err((part.id.clone(), reason)),
             IfcDecision::Omit(_) => {
@@ -504,7 +569,7 @@ pub fn project_turn_group(
             }
             IfcDecision::AdmitFull { .. } => {}
         }
-        decisions.push((effective, decision));
+        decisions.push((effective, Some(decision)));
     }
 
     let map_call = |call_id: &str, tool_name: &str| -> (String, String) {
@@ -522,8 +587,13 @@ pub fn project_turn_group(
 
     let mut parts = Vec::with_capacity(group.parts.len());
     let mut redacted_parts = 0usize;
+    let mut dropped_reasoning = 0usize;
     let mut joined = floor.clone();
     for (part, (effective, decision)) in group.parts.iter().zip(decisions) {
+        let Some(decision) = decision else {
+            dropped_reasoning += 1;
+            continue;
+        };
         let redact = matches!(decision, IfcDecision::AdmitRedactedProjection { .. });
         if redact {
             redacted_parts += 1;
@@ -578,6 +648,7 @@ pub fn project_turn_group(
             aggregated_label: joined,
         },
         redacted_parts,
+        dropped_reasoning,
     })
 }
 

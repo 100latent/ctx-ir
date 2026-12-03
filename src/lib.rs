@@ -16,6 +16,7 @@
 //! };
 //!
 //! let input = L0ContextInput {
+//!     request_params: Default::default(),
 //!     schema_version: 1,
 //!     tenant_id: "tenant-acme".into(),
 //!     execution_id: "exec-1".into(),
@@ -72,7 +73,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub mod builder;
 pub mod ifc;
+pub mod import;
 pub mod l0;
 pub mod l1;
 pub mod l2;
@@ -201,3 +204,8 @@ impl MeasureOracle for ReservingOracle<'_> {
         self.inner.measure_wire(wire_body)
     }
 }
+
+/// Compiles the README's Rust examples as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 /// Target LLM wire family supported by L3 lowering.
@@ -124,6 +124,43 @@ pub struct SecurityLabel {
 }
 
 impl SecurityLabel {
+    /// A label for content the application itself produced (system prompts, policies,
+    /// tool catalogs, verified facts). Only this provenance may enter Zones 0-3.
+    pub fn trusted(authority: AuthorityTier) -> Self {
+        Self::with(authority, ProvenanceOrigin::TrustedDeterministic)
+    }
+
+    /// A label for content a person typed (user messages), and by convention earlier
+    /// assistant output.
+    pub fn sender_supplied(authority: AuthorityTier) -> Self {
+        Self::with(authority, ProvenanceOrigin::SenderSupplied)
+    }
+
+    /// A label for tool output.
+    pub fn tool_output() -> Self {
+        Self::with(AuthorityTier::ToolOutput, ProvenanceOrigin::ToolSupplied)
+    }
+
+    /// A label for content fetched from the web or another untrusted source. Under
+    /// `irreversible_actions` such content is redacted.
+    pub fn external_web() -> Self {
+        Self::with(
+            AuthorityTier::ExternalObservation,
+            ProvenanceOrigin::ExternalWeb,
+        )
+    }
+
+    /// An `Internal`, tenant-scoped label with the given authority and provenance.
+    pub fn with(authority: AuthorityTier, provenance: ProvenanceOrigin) -> Self {
+        Self {
+            authority,
+            disclosure: DisclosureScope::Internal,
+            provenance,
+            content_key_ids: Vec::new(),
+            encryption_scope: EncryptionScope::Tenant,
+        }
+    }
+
     /// Bottom element of the security label lattice.
     pub fn bottom() -> Self {
         Self {
@@ -347,6 +384,28 @@ pub enum TurnPartRole {
         tool_name: String,
         is_error: bool,
     },
+    /// Model reasoning from an earlier assistant turn, kept so it can be replayed to the
+    /// provider that produced it. The part's atom holds the reasoning text (or, when
+    /// `redacted`, the provider's opaque encrypted payload). Reasoning is signed by the
+    /// provider, so it is never rewritten: it is replayed verbatim to a target whose
+    /// provider equals `origin`, and dropped for any other target or when IFC would
+    /// redact it. Today only Anthropic `thinking` / `redacted_thinking` blocks are
+    /// replayed.
+    AssistantReasoning {
+        origin: ProviderTarget,
+        signature: Option<String>,
+        redacted: bool,
+    },
+}
+
+impl TurnPartRole {
+    /// True for parts the provider renders on the assistant side.
+    pub fn is_assistant(&self) -> bool {
+        matches!(
+            self,
+            Self::AssistantText | Self::AssistantToolUse { .. } | Self::AssistantReasoning { .. }
+        )
+    }
 }
 
 /// A part inside a `TurnGroup`.
@@ -398,6 +457,86 @@ pub struct L0ContextInput {
     pub state_revision: u64,
     pub units: Vec<SourceUnit>,
     pub history: Vec<TurnGroup>,
+    /// Sampling settings and extra request fields passed through to the provider.
+    #[serde(default)]
+    pub request_params: RequestParams,
+}
+
+impl TargetModelSpec {
+    /// A target with a 200k-token window, 4096 output tokens, no thinking budget, no
+    /// requested budget cap and a 4096-token durable-zone quantum. Adjust the fields or
+    /// use [`crate::builder::ContextBuilder`].
+    pub fn new(provider: ProviderTarget, model_id: impl Into<String>) -> Self {
+        Self {
+            provider,
+            model_id: model_id.into(),
+            context_window: 200_000,
+            requested_budget: None,
+            output_headroom: 4_096,
+            thinking_budget: 0,
+            durable_zone_quantum: 4_096,
+        }
+    }
+}
+
+impl Default for AttemptPolicy {
+    /// Low risk, reversible actions, no caveats.
+    fn default() -> Self {
+        Self {
+            irreversible_actions: false,
+            risk_level: RiskTier::Low,
+            disclosure_caveats: Vec::new(),
+            blind_evaluation: false,
+            hired_delegation: false,
+        }
+    }
+}
+
+impl From<&str> for ContentAtom {
+    fn from(value: &str) -> Self {
+        Self::Text(value.to_string())
+    }
+}
+
+impl From<String> for ContentAtom {
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
+}
+
+impl From<serde_json::Value> for ContentAtom {
+    fn from(value: serde_json::Value) -> Self {
+        Self::TypedJson(value)
+    }
+}
+
+/// Request settings ctx-ir does not plan around but passes through to the provider.
+///
+/// `temperature`, `top_p` and `stop_sequences` are mapped to each provider's field names
+/// (Gemini puts them inside `generationConfig`). `extra` holds top-level request fields
+/// sent verbatim, such as `metadata`, `service_tier` or `user`; a key the lowering owns
+/// (`model`, `messages`, `tools`, token limits, thinking settings and so on) is rejected
+/// at lowering time so passthrough cannot override a planned field.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop_sequences: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl RequestParams {
+    /// True when nothing is set.
+    pub fn is_empty(&self) -> bool {
+        self.temperature.is_none()
+            && self.top_p.is_none()
+            && self.stop_sequences.is_empty()
+            && self.extra.is_empty()
+    }
 }
 
 /// Errors arising during L0 validation or canonical digest computation.
@@ -575,7 +714,9 @@ pub fn validate_turn_group_with_seen(
                     receiving_results = false;
                 }
             }
-            TurnPartRole::UserText | TurnPartRole::AssistantText => {
+            TurnPartRole::UserText
+            | TurnPartRole::AssistantText
+            | TurnPartRole::AssistantReasoning { .. } => {
                 if !pending_calls.is_empty() {
                     return Err(L0Error::UnpairedToolCalls {
                         turn_index: group.turn_index,
