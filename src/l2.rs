@@ -6,9 +6,9 @@ use crate::ifc::{
     IfcDecision, IfcRefusalReason, RetentionClass,
 };
 use crate::l0::{
-    canonicalize_json_value, sha256_hex, validate_turn_group_with_seen, AttemptPolicy,
-    AuthorityTier, ContentAtom, FactBlock, FactStatus, ProvenanceOrigin, RepresentationForm,
-    SecurityLabel, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartRole,
+    canonicalize_json_value, policy_digest, sha256_hex, validate_turn_group_with_seen,
+    AttemptPolicy, AuthorityTier, ContentAtom, FactBlock, FactStatus, ProvenanceOrigin,
+    RepresentationForm, SecurityLabel, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartRole,
 };
 use crate::l1::{CompileError, L1Plan, MeasureOracle};
 use serde::{Deserialize, Serialize};
@@ -183,6 +183,11 @@ pub struct L2Layout {
     pub tenant_id: String,
     pub execution_id: String,
     pub policy: AttemptPolicy,
+    /// [`policy_digest`] of `policy`, fixed when the layout was compiled. `append_delta`
+    /// and `compact_turns` refuse a layout whose policy no longer matches it, so an
+    /// incremental step cannot run under a policy looser than the one that admitted the
+    /// prefix.
+    pub policy_digest: String,
     pub usable_input_budget: u32,
     pub prefix_tokens_used: u32,
     pub tail_tokens_used: u32,
@@ -674,6 +679,7 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         tenant_id: plan.tenant_id.clone(),
         execution_id: plan.execution_id.clone(),
         policy: plan.policy.clone(),
+        policy_digest: policy_digest(&plan.policy).map_err(CompileError::from)?,
         usable_input_budget: plan.budget.usable_input_budget,
         prefix_tokens_used: u32::try_from(prefix_units_cost).unwrap_or(u32::MAX),
         tail_tokens_used: u32::try_from(tail_tokens_sum).unwrap_or(u32::MAX),
@@ -690,6 +696,17 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
     })
 }
 
+/// Fails if `layout.policy` was changed after the layout was compiled.
+fn check_policy_binding(layout: &L2Layout) -> Result<(), CompileError> {
+    let actual = policy_digest(&layout.policy).map_err(CompileError::from)?;
+    if actual != layout.policy_digest {
+        return Err(CompileError::DeltaError(
+            "layout policy does not match the policy it was compiled under".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Pure incremental Zone-5 transition appending an optional new `TurnGroup` and chronological
 /// state deltas without mutating Zones 0-4, while enforcing IFC and input budget headroom.
 pub fn append_delta(
@@ -698,6 +715,7 @@ pub fn append_delta(
     state_deltas: Vec<TailDeltaInput>,
     oracle: &dyn MeasureOracle,
 ) -> Result<(L2Layout, KeptPrefixReport), CompileError> {
+    check_policy_binding(prior)?;
     let mut next = prior.clone();
     let policy = &prior.policy;
     let mut seen_call_ids = collect_existing_call_ids(&next.zone5_history_and_deltas.entries);
@@ -819,6 +837,7 @@ pub fn compact_turns(
     reconciled_facts: Vec<FactSegmentInput>,
     oracle: &dyn MeasureOracle,
 ) -> Result<L2Layout, CompileError> {
+    check_policy_binding(prior)?;
     let policy = &prior.policy;
     let total_turns = prior.zone5_history_and_deltas.turn_count();
     if compact_count == 0 || compact_count > total_turns {

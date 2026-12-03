@@ -784,6 +784,17 @@ pub fn canonical_json_l0(input: &L0ContextInput) -> Result<String, L0Error> {
     canonicalize_json_value(&value)
 }
 
+/// SHA-256 over the canonical JSON of an `AttemptPolicy`, with caveats sorted and
+/// deduplicated so equivalent policies digest the same.
+pub fn policy_digest(policy: &AttemptPolicy) -> Result<String, L0Error> {
+    let mut normalized = policy.clone();
+    normalized.disclosure_caveats.sort();
+    normalized.disclosure_caveats.dedup();
+    let value = serde_json::to_value(&normalized)
+        .map_err(|e| L0Error::SerializationFailed(e.to_string()))?;
+    Ok(sha256_hex(canonicalize_json_value(&value)?.as_bytes()))
+}
+
 /// Computes the deterministic SHA-256 hex digest of an `L0ContextInput`.
 pub fn digest_l0(input: &L0ContextInput) -> Result<String, L0Error> {
     let canonical = canonical_json_l0(input)?;
