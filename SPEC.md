@@ -55,7 +55,7 @@ Borrowed directly from multi-level compiler design: **a separate IR level is jus
 |---|---|
 | `L0 -> IFC -> L1` | Unique unit IDs & `unit.authority == unit.label.authority`, strict 1:1 ordered tool-call/result pairs with globally unique `call_id`s, finite-lattice IFC (`ToolDefinition` provenance gating, disclosure caveats, web-taint stripping across prose/JSON/media/metadata for irreversible actions), output/thinking headroom reservation, fail-closed required-unit checks, 4-way strictly monotonic integer water-filling, narrow boxes-and-glue only on digest-verified non-verifiable spans, and stripped raw payloads from `L1Plan`. |
 | `L1 -> L2` | Strictly monotonic 6-zone ordering (`ToolCatalog -> TenantPolicy -> RolePlaybook -> FrozenFacts -> MissionMemory -> HistoryAndDeltas`), Zones 0–3 restricted **strictly** to `ProvenanceOrigin::TrustedDeterministic`, Zone 4 injective escaping for all `SenderSupplied`/`ToolSupplied`/`ExternalWeb`/memory items, cross-run cache-stable Zone 1 header (no `execution_id`, hashed tenant identity), chronological `TailEntry` ordering, budget enforcement in `append_delta`, and IFC-gated `compact_turns` with `SecurityLabel::join` taint preservation. |
-| `L2 -> L3` | Provider-faithful lowering (Anthropic `max_tokens = output_headroom + thinking_budget` & <= 4 top-level `cache_control` sites, OpenAI tenant-hashed `prompt_cache_key`, Gemini `GenerateContent`, Zone 4 and deltas placed strictly in user-role messages), paired **by construction** with an invertible `EnvelopeTemplate + SegmentSpan` lens (`materialize()` / `lift_envelope()`) enforcing `slot_index` and `expected_decoded_digest`, and `validate_wire_artifact()`. |
+| `L2 -> L3` | Provider-faithful lowering (Anthropic `max_tokens = output_headroom + thinking_budget`, adaptive `thinking` on Claude 4.6+ and `budget_tokens` on older models, <= 4 top-level `cache_control` sites with a rolling breakpoint on the conversation tail, OpenAI tenant-hashed `prompt_cache_key`, Gemini `GenerateContent`, Zone 4 and deltas placed strictly in user-role messages), paired **by construction** with an invertible `EnvelopeTemplate + SegmentSpan` lens (`materialize()` / `lift_envelope()`) enforcing `slot_index` and `expected_decoded_digest`, and `validate_wire_artifact()` (which also rejects provider-invalid requests: tool-name and schema errors, role order, empty text). `compile_l2_to_l3_checked` re-measures the final request body with `MeasureOracle::measure_wire` and fails closed with `FinalBudgetExceeded`. |
 
 ---
 
@@ -84,7 +84,7 @@ Borrowed directly from multi-level compiler design: **a separate IR level is jus
 
 `L0ContextInput` captures everything known *before* policy filtering, budgeting, or target-model layout:
 
-- `TargetModelSpec` with `ProviderTarget::{Anthropic, OpenAI, Gemini}`, `context_window`, `requested_budget: Option<u32>`, `output_headroom`, `thinking_budget`, `durable_zone_quantum`.
+- `TargetModelSpec` with `ProviderTarget::{Anthropic, OpenAI, OpenAiResponses, Gemini}`, `context_window`, `requested_budget: Option<u32>`, `output_headroom`, `thinking_budget`, `durable_zone_quantum`.
 - `AttemptPolicy` with `irreversible_actions`, `risk_level: RiskTier`, `disclosure_caveats: Vec<Caveat>`, `blind_evaluation`, `hired_delegation`.
 - `SecurityLabel` with `authority: AuthorityTier`, `disclosure: DisclosureScope`, `provenance: ProvenanceOrigin`, `content_key_ids: Vec<String>`, `encryption_scope: EncryptionScope`, and associative/commutative/idempotent `SecurityLabel::join`.
 - `ContentAtom`: `Text(String)`, `TypedJson(serde_json::Value)`, `Fact(FactBlock)`, `MediaRef { ... }`, `DigestOnlyRef { ... }`.
@@ -110,6 +110,7 @@ Borrowed directly from multi-level compiler design: **a separate IR level is jus
    Checked `u64` arithmetic fails closed with `CompileError::HeadroomExceedsWindow` if `output_headroom + thinking_budget >= effective_window`.
 
 3. **4-Way Strict Monotonic Integer Water-Filling & Narrow Boxes-and-Glue:**
+   - The newest `TurnGroup` in `history` (the request being answered) is pinned as `Required` and counted here; it is never shed.
    - First, measure all admitted `Required` units using `MeasureOracle` (accounting for full serialized `ToolDefinition` JSON, `AssistantToolUse` arguments, XML escaping expansion, and `media_tokens_estimate`) using overflow-checked `u64` sums. If `required_cost > usable_input_budget`, fail closed with `CompileError::MandatoryBudgetExceeded`.
    - Second, distribute remaining budget across **4 independent slots** (`[DurableFacts, MissionMemory, SupplementalHistoryUnits, TurnHistory]`) via weighted integer water-filling (`[4, 3, 2, 3]`), redistributing capacity only from slots whose full demand is satisfied. Because `TurnHistory` has its own independent slot, admitting an optional unit at `B2 > B1` can never evict a previously admitted turn.
    - Third, **strict prefix/suffix selection**: stop at the first item or turn that cannot fit and record every dropped unit and dropped turn in `L1Plan::omissions`, guaranteeing `selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2`.
@@ -128,7 +129,7 @@ Borrowed directly from multi-level compiler design: **a separate IR level is jus
 
 Pure incremental transitions:
 - `append_delta(prior, new_turn, state_deltas, oracle)` enforces `prior.policy`, global `call_id` uniqueness, and `usable_input_budget`, returning a `KeptPrefixReport` proving `frozen_prefix_digest` is unchanged.
-- `compact_turns(prior, compact_count, summary_id, summary_text, reconciled_facts, policy, oracle)` cuts strictly at a `TurnGroup` boundary, folds `SecurityLabel::join` over all compacted turns and interleaved deltas, evaluates `summary_text` and `reconciled_facts` through `evaluate_ifc` + `project_atom`, routes non-`TrustedDeterministic` facts to Zone 4, and re-verifies `usable_input_budget`.
+- `compact_turns(prior, compact_count, summary_id, summary_text, reconciled_facts, oracle)` always runs under `prior.policy` (a policy change requires recompiling from L0), cuts strictly at a `TurnGroup` boundary, folds `SecurityLabel::join` over all compacted turns and interleaved deltas, evaluates `summary_text` and `reconciled_facts` through `evaluate_ifc` + `project_atom`, routes non-`TrustedDeterministic` facts to Zone 4, and re-verifies `usable_input_budget`.
 
 ### 4.4 `L2 -> L3`: Provider Lowering & Invertible `EnvelopeTemplate` Lens
 
@@ -161,7 +162,7 @@ Shared invertible lens primitives:
 - Exhaustively tested finite-lattice IFC rules across `1,966,080` Cartesian states.
 - Fail-closed headroom and required-unit budgeting with overflow-checked `u64` arithmetic.
 - Strictly monotonic 4-way integer water-filling (`selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2`).
-- Byte-for-byte invertible `EnvelopeTemplate` round-trips with cryptographic slot-digest enforcement across Anthropic, OpenAI, and Gemini (`GenerateContent`).
+- Byte-for-byte invertible `EnvelopeTemplate` round-trips with cryptographic slot-digest enforcement across Anthropic, OpenAI Chat Completions, OpenAI Responses, and Gemini (`GenerateContent`).
 
 ### Non-Goals
 - Network HTTP clients, retry loops, or provider SDK bindings.

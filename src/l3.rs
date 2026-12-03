@@ -6,6 +6,7 @@ use crate::l0::{
     canonicalize_json_value, sha256_hex, ProvenanceOrigin, ProviderTarget, SecurityLabel,
     TurnPartRole,
 };
+use crate::l1::MeasureOracle;
 use crate::l2::{L2Layout, LoweredTurnPart, TailEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -122,6 +123,11 @@ pub enum L3Error {
         detail: String,
     },
     ValidationFailed(String),
+    /// The lowered request, as measured by the oracle, exceeds the usable input budget.
+    FinalBudgetExceeded {
+        measured_tokens: u32,
+        usable_budget: u32,
+    },
 }
 
 impl fmt::Display for L3Error {
@@ -167,6 +173,13 @@ impl fmt::Display for L3Error {
             }
             Self::EnvelopeMismatch { detail } => write!(f, "envelope lift mismatch: {detail}"),
             Self::ValidationFailed(msg) => write!(f, "L3 wire validation failed: {msg}"),
+            Self::FinalBudgetExceeded {
+                measured_tokens,
+                usable_budget,
+            } => write!(
+                f,
+                "lowered request measures {measured_tokens} tokens, exceeding usable input budget {usable_budget}"
+            ),
         }
     }
 }
@@ -382,6 +395,24 @@ pub fn compile_l2_to_l3(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     }
 }
 
+/// Lowers `L2Layout` like [`compile_l2_to_l3`], then measures the final request body with
+/// `oracle.measure_wire` and fails closed if it exceeds `layout.usable_input_budget`.
+/// Earlier stages budget with per-unit estimates; this checks the bytes actually sent.
+pub fn compile_l2_to_l3_checked(
+    layout: &L2Layout,
+    oracle: &dyn MeasureOracle,
+) -> Result<L3WireArtifact, L3Error> {
+    let artifact = compile_l2_to_l3(layout)?;
+    let measured_tokens = oracle.measure_wire(&artifact.wire_body);
+    if measured_tokens > layout.usable_input_budget {
+        return Err(L3Error::FinalBudgetExceeded {
+            measured_tokens,
+            usable_budget: layout.usable_input_budget,
+        });
+    }
+    Ok(artifact)
+}
+
 enum UserOrTurnPart<'a> {
     Zone4Data {
         unit_id: &'a str,
@@ -481,16 +512,38 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     let last_zone2_idx = system_blocks.iter().rposition(|blk| blk.zone <= 2);
     let last_zone3_idx = system_blocks.iter().rposition(|blk| blk.zone == 3);
 
-    // Budget up to 4 breakpoints: Zone 0 tools, Zone 2 system, Zone 3 frozen facts, Zone 4 context.
-    let reserve_tool_bp = usize::from(!layout.zone0_tool_catalog.is_empty());
+    // Budget up to 4 breakpoints. Anthropic caches by prefix (tools -> system -> messages),
+    // so priority goes to the breakpoints that cover the most reusable bytes:
+    //   1. the end of the conversation (rolling), so an agent loop's growing history is
+    //      read from cache on the next turn;
+    //   2. the end of the system prompt (covers tools + system);
+    //   3. the end of Zone 4 context;
+    //   4. the end of the tool catalog, then the end of Zones 1-2 when Zone 3 is present.
+    let place_tail_bp = !layout.zone5_history_and_deltas.entries.is_empty();
+    let mut bp_remaining = MAX_ANTHROPIC_BREAKPOINTS - usize::from(place_tail_bp);
     let mut sys_bp_indices = HashSet::new();
-    for candidate in [last_zone2_idx, last_zone3_idx].into_iter().flatten() {
-        if reserve_tool_bp + sys_bp_indices.len() < MAX_ANTHROPIC_BREAKPOINTS {
-            sys_bp_indices.insert(candidate);
+    let primary_sys = last_zone3_idx.or(last_zone2_idx);
+    let secondary_sys = last_zone3_idx.and(last_zone2_idx);
+    if let Some(idx) = primary_sys {
+        if bp_remaining > 0 {
+            sys_bp_indices.insert(idx);
+            bp_remaining -= 1;
         }
     }
-    let place_z4_msg_bp =
-        has_z4_breakpoint && (reserve_tool_bp + sys_bp_indices.len() < MAX_ANTHROPIC_BREAKPOINTS);
+    let place_z4_msg_bp = has_z4_breakpoint && bp_remaining > 0;
+    if place_z4_msg_bp {
+        bp_remaining -= 1;
+    }
+    let place_tool_bp = !layout.zone0_tool_catalog.is_empty() && bp_remaining > 0;
+    if place_tool_bp {
+        bp_remaining -= 1;
+    }
+    if let Some(idx) = secondary_sys {
+        if bp_remaining > 0 && sys_bp_indices.insert(idx) {
+            bp_remaining -= 1;
+        }
+    }
+    let _ = bp_remaining;
 
     // Track last Zone4 part index inside grouped_messages[0] if any
     let z4_bp_part_idx = if place_z4_msg_bp {
@@ -498,6 +551,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     } else {
         None
     };
+    let last_msg_idx = grouped_messages.len().saturating_sub(1);
 
     b.push_literal(",\"messages\":[");
     for (msg_idx, (role, parts)) in grouped_messages.iter().enumerate() {
@@ -509,18 +563,19 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
             if p_idx > 0 {
                 b.push_literal(",");
             }
-            let emit_bp = msg_idx == 0 && z4_bp_part_idx == Some(p_idx);
+            let emit_z4_bp = msg_idx == 0 && z4_bp_part_idx == Some(p_idx);
+            let emit_tail_bp = place_tail_bp && msg_idx == last_msg_idx && p_idx + 1 == parts.len();
+            b.push_literal("{");
+            if (emit_z4_bp || emit_tail_bp) && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
+                b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
+                breakpoints_used += 1;
+            }
             match item {
                 UserOrTurnPart::Zone4Data {
                     unit_id,
                     text,
                     label,
                 } => {
-                    b.push_literal("{");
-                    if emit_bp && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
-                        b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
-                        breakpoints_used += 1;
-                    }
                     b.push_literal("\"text\":");
                     b.push_json_string_slot(
                         text,
@@ -537,7 +592,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                     text,
                     label,
                 } => {
-                    b.push_literal("{\"text\":");
+                    b.push_literal("\"text\":");
                     b.push_json_string_slot(
                         text,
                         SlotMeta {
@@ -550,7 +605,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 }
                 UserOrTurnPart::TurnPart(part) => match &part.role {
                     TurnPartRole::UserText | TurnPartRole::AssistantText => {
-                        b.push_literal("{\"text\":");
+                        b.push_literal("\"text\":");
                         b.push_json_string_slot(
                             &part.rendered_content,
                             SlotMeta {
@@ -566,7 +621,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                         tool_name,
                         arguments,
                     } => {
-                        b.push_literal("{\"id\":");
+                        b.push_literal("\"id\":");
                         b.push_json_string_slot(
                             call_id,
                             SlotMeta {
@@ -598,7 +653,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                     TurnPartRole::ToolResult {
                         call_id, is_error, ..
                     } => {
-                        b.push_literal("{\"content\":");
+                        b.push_literal("\"content\":");
                         b.push_json_string_slot(
                             &part.rendered_content,
                             SlotMeta {
@@ -671,9 +726,16 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     b.push_literal("]");
 
     if layout.target_model.thinking_budget > 0 {
-        b.push_literal(",\"thinking\":{\"budget_tokens\":");
-        b.push_literal(&layout.target_model.thinking_budget.to_string());
-        b.push_literal(",\"type\":\"enabled\"}");
+        if anthropic_model_uses_budget_thinking(&layout.target_model.model_id) {
+            b.push_literal(",\"thinking\":{\"budget_tokens\":");
+            b.push_literal(&layout.target_model.thinking_budget.to_string());
+            b.push_literal(",\"type\":\"enabled\"}");
+        } else {
+            // Claude 4.6 and later take adaptive thinking; a fixed `budget_tokens` is
+            // rejected with a 400 on current models. `thinking_budget` still reserves
+            // output room through `max_tokens`.
+            b.push_literal(",\"thinking\":{\"type\":\"adaptive\"}");
+        }
     }
 
     if !layout.zone0_tool_catalog.is_empty() {
@@ -684,7 +746,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 b.push_literal(",");
             }
             b.push_literal("{");
-            if idx == last_idx && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
+            if place_tool_bp && idx == last_idx && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
                 b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
                 breakpoints_used += 1;
             }
@@ -724,6 +786,35 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     Ok(b.finish(layout.attempt_taint.clone(), breakpoints_used))
 }
 
+/// Whether an Anthropic model ID predates adaptive thinking (Claude 4.5 and earlier), and
+/// so still takes `thinking: {type: "enabled", budget_tokens}`. Unrecognised IDs are
+/// treated as current models (adaptive thinking).
+fn anthropic_model_uses_budget_thinking(model_id: &str) -> bool {
+    let id = model_id.rsplit('/').next().unwrap_or(model_id);
+    let id = id.split('@').next().unwrap_or(id);
+    let id = id.strip_prefix("anthropic.").unwrap_or(id);
+    if id.starts_with("claude-3") {
+        return true;
+    }
+    for family in ["claude-opus-", "claude-sonnet-", "claude-haiku-"] {
+        if let Some(rest) = id.strip_prefix(family) {
+            let mut nums = rest.split('-').map_while(|p| {
+                (!p.is_empty() && p.len() <= 2 && p.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| p.parse::<u32>().ok())
+                    .flatten()
+            });
+            let major = nums.next();
+            let minor = nums.next().unwrap_or(0);
+            return match major {
+                Some(m) if m < 4 => true,
+                Some(4) => minor < 6,
+                _ => false,
+            };
+        }
+    }
+    false
+}
+
 fn strip_cache_control_from_schema(node: &serde_json::Value) -> serde_json::Value {
     match node {
         serde_json::Value::Array(items) => {
@@ -756,16 +847,11 @@ fn strip_cache_control_from_schema(node: &serde_json::Value) -> serde_json::Valu
     }
 }
 
+/// Strips Anthropic-only directives from an OpenAI tool schema. A non-object schema is
+/// passed through unchanged (not replaced with an empty one) so `validate_wire_artifact`
+/// reports the caller's error instead of silently sending a tool with no parameters.
 fn normalize_openai_tool_schema(schema: &serde_json::Value) -> serde_json::Value {
-    let sanitized = strip_cache_control_from_schema(schema);
-    if sanitized.is_object() {
-        sanitized
-    } else {
-        serde_json::json!({
-            "type": "object",
-            "properties": {}
-        })
-    }
+    strip_cache_control_from_schema(schema)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1775,6 +1861,86 @@ fn count_anthropic_breakpoint_sites(obj: &serde_json::Map<String, serde_json::Va
     count
 }
 
+#[derive(Clone, Copy)]
+enum ToolNameRule {
+    /// Anthropic and OpenAI: `^[a-zA-Z0-9_-]{1,64}$`.
+    Standard,
+    /// Gemini: starts with a letter or underscore; `[a-zA-Z0-9_.:-]`, at most 64.
+    Gemini,
+}
+
+fn validate_tool_names(names: &[&str], rule: ToolNameRule, provider: &str) -> Result<(), L3Error> {
+    let mut seen = HashSet::new();
+    for name in names {
+        let valid = match rule {
+            ToolNameRule::Standard => {
+                (1..=64).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            }
+            ToolNameRule::Gemini => {
+                (1..=64).contains(&name.len())
+                    && name
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                    && name.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || b == b'_'
+                            || b == b'.'
+                            || b == b':'
+                            || b == b'-'
+                    })
+            }
+        };
+        if !valid {
+            return Err(L3Error::ValidationFailed(format!(
+                "{provider} tool name {name:?} is not a valid tool name"
+            )));
+        }
+        if !seen.insert(*name) {
+            return Err(L3Error::ValidationFailed(format!(
+                "{provider} tool name {name:?} is declared more than once"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_object_schema(schema: Option<&serde_json::Value>, what: &str) -> Result<(), L3Error> {
+    let obj = schema
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| L3Error::ValidationFailed(format!("{what} must be a JSON object schema")))?;
+    match obj.get("type").and_then(|v| v.as_str()) {
+        Some(t) if t.eq_ignore_ascii_case("object") => Ok(()),
+        other => Err(L3Error::ValidationFailed(format!(
+            "{what} must have `type: \"object\"`, got {other:?}"
+        ))),
+    }
+}
+
+/// Checks that a message list starts with `first` and alternates `first`/`second` roles.
+fn validate_alternating_roles(
+    messages: Option<&serde_json::Value>,
+    role_key: &str,
+    first: &str,
+    second: &str,
+    provider: &str,
+) -> Result<(), L3Error> {
+    let mut expected = first;
+    for msg in messages.and_then(|v| v.as_array()).into_iter().flatten() {
+        let role = msg.get(role_key).and_then(|v| v.as_str()).unwrap_or("");
+        if role != expected {
+            return Err(L3Error::ValidationFailed(format!(
+                "{provider} messages must start with `{first}` and alternate roles; found `{role}` where `{expected}` was expected"
+            )));
+        }
+        expected = if expected == first { second } else { first };
+    }
+    Ok(())
+}
+
 fn validate_provider_json(
     provider: ProviderTarget,
     parsed: &serde_json::Value,
@@ -1803,16 +1969,73 @@ fn validate_provider_json(
                 return Err(L3Error::EmptyConversation);
             }
             if let Some(thinking) = obj.get("thinking") {
-                let budget = thinking
-                    .get("budget_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let max_tokens = obj.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                if max_tokens <= budget {
-                    return Err(L3Error::InvalidGenerationBudget(format!(
-                        "Anthropic max_tokens ({max_tokens}) must exceed thinking.budget_tokens ({budget})"
-                    )));
+                match thinking.get("type").and_then(|v| v.as_str()) {
+                    Some("adaptive") => {}
+                    Some("enabled") => {
+                        let budget = thinking
+                            .get("budget_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let max_tokens =
+                            obj.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if budget < 1024 {
+                            return Err(L3Error::InvalidGenerationBudget(format!(
+                                "Anthropic thinking.budget_tokens ({budget}) must be at least 1024"
+                            )));
+                        }
+                        if max_tokens <= budget {
+                            return Err(L3Error::InvalidGenerationBudget(format!(
+                                "Anthropic max_tokens ({max_tokens}) must exceed thinking.budget_tokens ({budget})"
+                            )));
+                        }
+                    }
+                    other => {
+                        return Err(L3Error::ValidationFailed(format!(
+                            "Anthropic thinking.type {other:?} is not `adaptive` or `enabled`"
+                        )));
+                    }
                 }
+            }
+            validate_alternating_roles(
+                obj.get("messages"),
+                "role",
+                "user",
+                "assistant",
+                "Anthropic",
+            )?;
+            for msg in obj["messages"].as_array().into_iter().flatten() {
+                let content = msg
+                    .get("content")
+                    .and_then(|v| v.as_array())
+                    .filter(|c| !c.is_empty())
+                    .ok_or_else(|| {
+                        L3Error::ValidationFailed(
+                            "Anthropic message content must be a non-empty array".into(),
+                        )
+                    })?;
+                for block in content {
+                    if block.get("type").and_then(|v| v.as_str()) == Some("text")
+                        && block
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .map_or(true, |t| t.trim().is_empty())
+                    {
+                        return Err(L3Error::ValidationFailed(
+                            "Anthropic text content blocks must contain non-whitespace text".into(),
+                        ));
+                    }
+                }
+            }
+            if let Some(tools_val) = obj.get("tools") {
+                let tools = tools_val.as_array().ok_or_else(|| {
+                    L3Error::ValidationFailed("Anthropic `tools` must be an array".into())
+                })?;
+                let mut names = Vec::with_capacity(tools.len());
+                for tool in tools {
+                    names.push(tool.get("name").and_then(|v| v.as_str()).unwrap_or(""));
+                    validate_object_schema(tool.get("input_schema"), "Anthropic input_schema")?;
+                }
+                validate_tool_names(&names, ToolNameRule::Standard, "Anthropic")?;
             }
             let bp = count_anthropic_breakpoint_sites(obj);
             if bp > 4 {
@@ -1857,6 +2080,7 @@ fn validate_provider_json(
                 let tools = tools_val.as_array().ok_or_else(|| {
                     L3Error::ValidationFailed("OpenAI `tools` must be an array".into())
                 })?;
+                let mut names = Vec::with_capacity(tools.len());
                 for tool in tools {
                     let tool_obj = tool.as_object().ok_or_else(|| {
                         L3Error::ValidationFailed("OpenAI tool entry must be a JSON object".into())
@@ -1887,15 +2111,10 @@ fn validate_provider_json(
                             "OpenAI function tool must have non-empty `name`".into(),
                         ));
                     }
-                    if !fn_obj
-                        .get("parameters")
-                        .is_some_and(serde_json::Value::is_object)
-                    {
-                        return Err(L3Error::ValidationFailed(
-                            "OpenAI function tool must have an object `parameters` schema".into(),
-                        ));
-                    }
+                    validate_object_schema(fn_obj.get("parameters"), "OpenAI function parameters")?;
+                    names.push(fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or(""));
                 }
+                validate_tool_names(&names, ToolNameRule::Standard, "OpenAI")?;
             }
         }
         ProviderTarget::Gemini => {
@@ -1913,6 +2132,39 @@ fn validate_provider_json(
                 .map_or(true, Vec::is_empty)
             {
                 return Err(L3Error::EmptyConversation);
+            }
+            if obj["contents"][0].get("role").and_then(|v| v.as_str()) != Some("user") {
+                return Err(L3Error::ValidationFailed(
+                    "Gemini contents must start with a `user` turn".into(),
+                ));
+            }
+            for content in obj["contents"].as_array().into_iter().flatten() {
+                if content
+                    .get("parts")
+                    .and_then(|v| v.as_array())
+                    .map_or(true, Vec::is_empty)
+                {
+                    return Err(L3Error::ValidationFailed(
+                        "Gemini content entries must have non-empty `parts`".into(),
+                    ));
+                }
+            }
+            if let Some(tools) = obj.get("tools").and_then(|v| v.as_array()) {
+                let mut names = Vec::new();
+                for tool in tools {
+                    for decl in tool
+                        .get("functionDeclarations")
+                        .and_then(|v| v.as_array())
+                        .into_iter()
+                        .flatten()
+                    {
+                        names.push(decl.get("name").and_then(|v| v.as_str()).unwrap_or(""));
+                        if let Some(params) = decl.get("parameters") {
+                            validate_object_schema(Some(params), "Gemini function parameters")?;
+                        }
+                    }
+                }
+                validate_tool_names(&names, ToolNameRule::Gemini, "Gemini")?;
             }
         }
     }

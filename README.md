@@ -100,7 +100,7 @@ assert!(report.byte_exact_rebuild);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Run the included end-to-end demo across all three providers:
+Run the included end-to-end demo across all four provider targets:
 
 ```bash
 cargo run --example compile_demo
@@ -112,7 +112,7 @@ cargo run --example compile_demo
 2. **Exhaustive Finite-Lattice IFC:** `evaluate_ifc` is total over the entire finite Cartesian product of `(AttemptPolicy, SecurityLabel, AtomClass, RetentionClass)` and verified across `1,966,080` states in unit tests.
 3. **Fail-Closed Headroom & Strict Budget Monotonicity:** Reserves `output_headroom + thinking_budget` up front, fails closed if required units overflow or exceed budget, and guarantees `selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2`.
 4. **Prompt-Cache Prefix Stability & Taint-Safe Compaction:** 6-zone layout prevents volatile tail changes (`append_delta`) or per-execution IDs from invalidating Zones 0–4; Zones 0–3 accept strictly `TrustedDeterministic` units; `compact_turns` enforces IFC on summaries/facts and preserves `SecurityLabel::join` and `content_key_ids`.
-5. **Byte-Exact Invertible Wire Lens:** `materialize()` and `lift_envelope()` verify `slot_index` and `expected_decoded_digest` and account for 100% of `wire_body` bytes across Anthropic, OpenAI, and Gemini (`GenerateContent`).
+5. **Byte-Exact Invertible Wire Lens:** `materialize()` and `lift_envelope()` verify `slot_index` and `expected_decoded_digest` and account for 100% of `wire_body` bytes across Anthropic, OpenAI Chat Completions, OpenAI Responses, and Gemini (`GenerateContent`).
 
 ## Non-Goals
 

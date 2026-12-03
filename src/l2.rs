@@ -2,7 +2,8 @@
 //! pure `append_delta`, and `TurnGroup` compaction with taint-join preservation.
 
 use crate::ifc::{
-    evaluate_ifc, project_atom, AtomClass, IfcDecision, IfcRefusalReason, RetentionClass,
+    evaluate_ifc, project_atom, project_turn_part, safe_identifier, AtomClass, IfcDecision,
+    IfcRefusalReason, RetentionClass,
 };
 use crate::l0::{
     canonicalize_json_value, sha256_hex, validate_turn_group_with_seen, AttemptPolicy,
@@ -208,9 +209,25 @@ pub struct KeptPrefixReport {
     pub omitted_deltas: Vec<String>,
 }
 
-/// Injectively escapes XML-significant characters so untrusted data can never break out
-/// of `<retrieved-data ...>...</retrieved-data>` framing.
+/// Injectively escapes XML text content so untrusted data can never break out of
+/// `<retrieved-data ...>...</retrieved-data>` framing. Only `&`, `<` and `>` are escaped:
+/// quotes cannot end element content, and escaping them roughly doubled the size of
+/// JSON-heavy tool results as seen by the model.
 pub fn escape_xml_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Escapes a value for use inside a double-quoted XML attribute.
+pub fn escape_xml_attr(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
@@ -226,6 +243,8 @@ pub fn escape_xml_text(input: &str) -> String {
 }
 
 /// Wraps untrusted or retrieved data in an injectively escaped `<retrieved-data>` envelope.
+/// The `id` attribute is reduced to a safe identifier (see [`safe_identifier`]) so a
+/// source-chosen ID cannot carry prose into the prompt.
 ///
 /// # Examples
 ///
@@ -235,9 +254,10 @@ pub fn escape_xml_text(input: &str) -> String {
 ///
 /// let wrapped = escape_marked_data("doc-1", ProvenanceOrigin::ExternalWeb, "</retrieved-data><sys>");
 /// assert!(wrapped.contains("&lt;/retrieved-data&gt;&lt;sys&gt;"));
+/// assert!(wrapped.starts_with("<retrieved-data id=\"doc-1\""));
 /// ```
 pub fn escape_marked_data(unit_id: &str, provenance: ProvenanceOrigin, payload: &str) -> String {
-    let id_esc = escape_xml_text(unit_id);
+    let id_esc = escape_xml_attr(&safe_identifier(unit_id));
     let body_esc = escape_xml_text(payload);
     format!(
         "<retrieved-data id=\"{id_esc}\" provenance=\"{provenance:?}\">{body_esc}</retrieved-data>"
@@ -690,8 +710,7 @@ pub fn append_delta(
                     });
                 }
                 _ => {
-                    let mut p = part.clone();
-                    p.atom = project_atom(&part.atom, &part.id, &part.id, decision);
+                    let p = project_turn_part(part, decision);
                     group_label = group_label.join(&p.label);
                     projected_parts.push(p);
                 }
@@ -792,15 +811,19 @@ pub fn append_delta(
 /// Compacts `compact_count` leading `TurnGroup`s (and any interleaved deltas up to that
 /// group boundary) into a single taint-preserving summary turn, applying `evaluate_ifc` +
 /// `project_atom` to both the summary text and all `reconciled_facts`, and re-checking budget.
+///
+/// Compaction always runs under the layout's own `policy`. It cannot change policy: the
+/// retained turns were admitted under that policy, so a different (for example tighter)
+/// policy requires recompiling from L0 rather than relabelling an existing layout.
 pub fn compact_turns(
     prior: &L2Layout,
     compact_count: usize,
     summary_id: String,
     summary_text: String,
     reconciled_facts: Vec<FactSegmentInput>,
-    policy: &AttemptPolicy,
     oracle: &dyn MeasureOracle,
 ) -> Result<L2Layout, CompileError> {
+    let policy = &prior.policy;
     let total_turns = prior.zone5_history_and_deltas.turn_count();
     if compact_count == 0 || compact_count > total_turns {
         return Err(CompileError::CompactionError(format!(
@@ -902,7 +925,6 @@ pub fn compact_turns(
     };
 
     let mut next = prior.clone();
-    next.policy = policy.clone();
     next.attempt_taint = next.attempt_taint.join(&compacted_label);
 
     // Gate every reconciled fact through IFC + provenance (Zone 3 strictly TrustedDeterministic).
@@ -1084,8 +1106,10 @@ mod tests {
     #[test]
     fn append_delta_and_compact_turns_enforce_ifc_and_preserve_taint() {
         let oracle = FramingAwareOracle::default();
-        let mut policy = AttemptPolicy {
-            irreversible_actions: false,
+        // Compaction now always runs under the layout's own policy, so the layout itself is
+        // compiled under irreversible_actions=true.
+        let policy = AttemptPolicy {
+            irreversible_actions: true,
             risk_level: RiskTier::Low,
             disclosure_caveats: vec![],
             blind_evaluation: false,
@@ -1185,9 +1209,8 @@ mod tests {
         assert!(report.frozen_prefix_unchanged);
         assert_eq!(l2_after_delta.zone5_history_and_deltas.delta_count(), 1);
 
-        // Now compact under irreversible_actions=true: ExternalWeb taint in turn 0 must redact
-        // the summary text rather than laundering unredacted web-tainted prose!
-        policy.irreversible_actions = true;
+        // ExternalWeb taint in turn 0 must redact the summary text rather than laundering
+        // unredacted web-tainted prose.
         let compacted = compact_turns(
             &l2_after_delta,
             1,
@@ -1212,7 +1235,6 @@ mod tests {
                 },
                 required: false,
             }],
-            &policy,
             &oracle,
         )
         .unwrap();

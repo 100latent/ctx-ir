@@ -2,8 +2,8 @@
 //! water-filling across 4 independent slots, and narrow boxes-and-glue for non-verifiable spans.
 
 use crate::ifc::{
-    evaluate_ifc, project_atom, AtomClass, IfcDecision, IfcRefusalReason, OmissionReason,
-    RetentionClass,
+    evaluate_ifc, project_atom, project_turn_part, AtomClass, IfcDecision, IfcRefusalReason,
+    OmissionReason, RetentionClass,
 };
 use crate::l0::{
     canonical_atom_digest, canonicalize_json_value, validate_l0_input, AlternateForm,
@@ -90,6 +90,14 @@ pub trait MeasureOracle {
     ) -> u32;
     fn measure_turn(&self, turn: &TurnGroup) -> u32;
     fn measure_fixed_overhead(&self, target: &TargetModelSpec) -> u32;
+
+    /// Measures a final lowered provider request body. Used after L3 lowering to check the
+    /// request that will actually be sent against the usable input budget, so per-unit
+    /// estimates (IDs, escaping, wrappers, JSON framing) cannot drift past it unnoticed.
+    /// The default assumes 4 bytes per token; override it with a real tokenizer count.
+    fn measure_wire(&self, wire_body: &[u8]) -> u32 {
+        u32::try_from((wire_body.len() as u64).div_ceil(4)).unwrap_or(u32::MAX)
+    }
 }
 
 /// Default deterministic framing-aware token estimator accounting for serialized tools,
@@ -221,6 +229,10 @@ impl MeasureOracle for FramingAwareOracle {
     fn measure_fixed_overhead(&self, target: &TargetModelSpec) -> u32 {
         let header_tokens = self.bytes_to_tokens(128 + target.model_id.len() as u64);
         self.base_envelope_tokens.saturating_add(header_tokens)
+    }
+
+    fn measure_wire(&self, wire_body: &[u8]) -> u32 {
+        self.bytes_to_tokens(wire_body.len() as u64)
     }
 }
 
@@ -467,9 +479,7 @@ fn evaluate_turn_group_ifc(
                     redacted_parts += 1;
                 }
                 joined_label = joined_label.join(&part.label);
-                let mut cloned = part.clone();
-                cloned.atom = project_atom(&part.atom, &part.id, &part.id, decision);
-                updated_parts.push(cloned);
+                updated_parts.push(project_turn_part(part, decision));
             }
         }
     }
@@ -500,6 +510,15 @@ struct OptionalCandidate {
     full_cost: u32,
     redacted: bool,
     elided_standing: bool,
+}
+
+/// Priority rank of an optional candidate. Only optional units become candidates, so the
+/// `Required` arm is defensive: it ranks first instead of panicking.
+fn optional_rank(retention: &Retention) -> (PriorityTier, u16) {
+    match retention {
+        Retention::Optional { tier, score_bp, .. } => (*tier, *score_bp),
+        Retention::Required(_) => (PriorityTier::P0Critical, u16::MAX),
+    }
 }
 
 fn checked_sum_u32<I: Iterator<Item = u32>>(iter: I) -> Option<u32> {
@@ -560,8 +579,23 @@ pub fn compile_l0_to_l1(
                     reason,
                 });
             }
-            (Retention::Optional { .. }, IfcDecision::RefuseRequired(_)) => {
-                unreachable!("optional units never yield RefuseRequired");
+            (
+                Retention::Optional {
+                    tier,
+                    score_bp,
+                    zone_hint,
+                },
+                IfcDecision::RefuseRequired(_),
+            ) => {
+                // `evaluate_ifc` never refuses an optional unit, but if it ever did, the
+                // safe outcome is to omit it rather than abort the library caller.
+                omissions.push(OmissionRecord {
+                    unit_id: unit.id.clone(),
+                    zone: *zone_hint,
+                    tier: *tier,
+                    score_bp: *score_bp,
+                    reason: OmissionReason::CaveatRefused,
+                });
             }
             (Retention::Required(_), d) => {
                 let effective_atom = project_atom(&unit.atom, &unit.id, &unit.display_name, d);
@@ -645,12 +679,26 @@ pub fn compile_l0_to_l1(
         }
     }
 
+    let mut candidate_turns = Vec::with_capacity(input.history.len());
+    for group in &input.history {
+        candidate_turns.push(evaluate_turn_group_ifc(group, &input.policy, oracle)?);
+    }
+    // The newest TurnGroup is the request being answered (the latest user turn or tool
+    // results). It is always required: dropping it would yield a request with no question.
+    let pinned_latest_turn = candidate_turns.pop();
+    let pinned_turn_cost = pinned_latest_turn.as_ref().map_or(0, |t| t.token_cost);
+
     // Fail-closed mandatory check using overflow-checked u64 arithmetic
-    let mandatory_units_cost = checked_sum_u32(mandatory_units.iter().map(|u| u.token_cost))
-        .ok_or(CompileError::MandatoryBudgetExceeded {
-            required_tokens: u32::MAX,
-            usable_budget: usable_input_budget,
-        })?;
+    let mandatory_units_cost = checked_sum_u32(
+        mandatory_units
+            .iter()
+            .map(|u| u.token_cost)
+            .chain(std::iter::once(pinned_turn_cost)),
+    )
+    .ok_or(CompileError::MandatoryBudgetExceeded {
+        required_tokens: u32::MAX,
+        usable_budget: usable_input_budget,
+    })?;
     let mandatory_total = fixed_overhead.checked_add(mandatory_units_cost).ok_or(
         CompileError::MandatoryBudgetExceeded {
             required_tokens: u32::MAX,
@@ -669,25 +717,14 @@ pub fn compile_l0_to_l1(
     // Sort optional units within each zone deterministically by (Reverse(tier), Reverse(score_bp), unit_id)
     for zone_items in &mut optional_by_zone {
         zone_items.sort_by(|a, b| {
-            let key_a = match a.retention {
-                Retention::Optional { tier, score_bp, .. } => {
-                    (Reverse(tier), Reverse(score_bp), a.unit_id.as_str())
-                }
-                Retention::Required(_) => unreachable!(),
-            };
-            let key_b = match b.retention {
-                Retention::Optional { tier, score_bp, .. } => {
-                    (Reverse(tier), Reverse(score_bp), b.unit_id.as_str())
-                }
-                Retention::Required(_) => unreachable!(),
-            };
-            key_a.cmp(&key_b)
+            let (tier_a, score_a) = optional_rank(&a.retention);
+            let (tier_b, score_b) = optional_rank(&b.retention);
+            (Reverse(tier_a), Reverse(score_a), a.unit_id.as_str()).cmp(&(
+                Reverse(tier_b),
+                Reverse(score_b),
+                b.unit_id.as_str(),
+            ))
         });
-    }
-
-    let mut candidate_turns = Vec::with_capacity(input.history.len());
-    for group in &input.history {
-        candidate_turns.push(evaluate_turn_group_ifc(group, &input.policy, oracle)?);
     }
 
     // 4 independent water-filling demands: [DurableFacts, MissionMemory, SupplementalHistoryUnits, TurnHistory]
@@ -715,10 +752,7 @@ pub fn compile_l0_to_l1(
         let mut stopped = false;
 
         for cand in optional_by_zone[z].drain(..) {
-            let (tier, score_bp) = match cand.retention {
-                Retention::Optional { tier, score_bp, .. } => (tier, score_bp),
-                Retention::Required(_) => unreachable!(),
-            };
+            let (tier, score_bp) = optional_rank(&cand.retention);
 
             if stopped {
                 omissions.push(OmissionRecord {
@@ -792,9 +826,14 @@ pub fn compile_l0_to_l1(
         }
     }
 
-    // Admit newest contiguous suffix of atomic TurnGroups using independent TurnHistory slot [3]
+    // Admit newest contiguous suffix of atomic TurnGroups using independent TurnHistory slot [3],
+    // always ending with the pinned latest turn (already paid for in `mandatory_total`).
     let mut hist_cap_left = zone_caps[3];
     let mut kept_rev = Vec::new();
+    if let Some(latest) = pinned_latest_turn {
+        attempt_taint = attempt_taint.join(&latest.group.aggregated_label);
+        kept_rev.push(latest);
+    }
     let mut dropped_turns = Vec::new();
     let mut stopped_history = false;
     for turn in candidate_turns.into_iter().rev() {
@@ -1138,7 +1177,8 @@ mod tests {
         let oracle = FramingAwareOracle::default();
         let mut prev_selected: Option<BudgetSnapshot> = None;
 
-        for extra in (140..=2200).step_by(23) {
+        // Starts where the mandatory set (system unit + pinned latest turn) fits.
+        for extra in (200..=2260).step_by(23) {
             let input = L0ContextInput {
                 schema_version: 1,
                 tenant_id: "t1".into(),

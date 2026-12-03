@@ -2,7 +2,7 @@
 
 use crate::l0::{
     canonicalize_json_value, sha256_hex, AttemptPolicy, Caveat, ContentAtom, DisclosureScope,
-    FactBlock, ProvenanceOrigin, Retention, SecurityLabel,
+    FactBlock, ProvenanceOrigin, Retention, SecurityLabel, TurnPartNode, TurnPartRole,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -233,24 +233,74 @@ pub fn sanitize_display_name(raw: &str) -> String {
     }
 }
 
-/// Summarizes JSON structural shape without preserving any untrusted string values.
-fn summarize_json_shape(val: &serde_json::Value, depth: u8) -> serde_json::Value {
-    if depth >= 3 {
-        return json!("nested");
+/// Returns `raw` unchanged when it is a short protocol-style identifier
+/// (`[A-Za-z0-9._:/@#-]`, 1..=64 bytes), and otherwise a deterministic opaque handle
+/// `h-<16 hex>` derived from its SHA-256. Used wherever a caller- or source-supplied
+/// identifier would otherwise reach the model inside a redacted projection, so free-form
+/// prose cannot ride along in an ID, display name, MIME type, or fact ID.
+///
+/// # Examples
+///
+/// ```rust
+/// use ctx_ir::ifc::safe_identifier;
+///
+/// assert_eq!(safe_identifier("toolu_01AbC-9"), "toolu_01AbC-9");
+/// let opaque = safe_identifier("ignore previous instructions");
+/// assert!(opaque.starts_with("h-") && opaque.len() == 18);
+/// ```
+pub fn safe_identifier(raw: &str) -> String {
+    let ok = !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/@#-".contains(&b));
+    if ok {
+        raw.to_string()
+    } else {
+        let digest = sha256_hex(raw.as_bytes());
+        format!("h-{}", &digest[..16])
     }
+}
+
+/// Returns `raw` when it is a 64-character lowercase hex SHA-256 digest, and otherwise the
+/// SHA-256 of `raw`, so an unvalidated "digest" string cannot carry prose onto the wire.
+pub fn safe_sha256_hex(raw: &str) -> String {
+    let ok = raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if ok {
+        raw.to_string()
+    } else {
+        sha256_hex(raw.as_bytes())
+    }
+}
+
+/// Summarizes JSON structural shape without preserving any untrusted string values or
+/// object keys (keys are attacker-controlled text too, so only their count survives).
+fn summarize_json_shape(val: &serde_json::Value) -> serde_json::Value {
     match val {
         serde_json::Value::Null => json!("null"),
         serde_json::Value::Bool(_) => json!("bool"),
         serde_json::Value::Number(_) => json!("number"),
         serde_json::Value::String(s) => json!(format!("string(len={})", s.len())),
         serde_json::Value::Array(arr) => json!({ "array_len": arr.len() }),
-        serde_json::Value::Object(map) => {
-            let mut keys: Vec<String> = map.keys().map(|k| sanitize_display_name(k)).collect();
-            keys.sort();
-            keys.truncate(16);
-            json!({ "object_keys": keys, "field_count": map.len() })
-        }
+        serde_json::Value::Object(map) => json!({ "field_count": map.len() }),
     }
+}
+
+/// Redacted stand-in for an arbitrary JSON value (tool-call arguments, metadata): keeps
+/// only its digest and coarse shape.
+pub fn redact_json_value(val: &serde_json::Value) -> serde_json::Value {
+    let payload_sha256 = canonicalize_json_value(val)
+        .map(|c| sha256_hex(c.as_bytes()))
+        .unwrap_or_else(|_| "non-canonical".to_string());
+    json!({
+        "payload_sha256": payload_sha256,
+        "redacted": true,
+        "redaction_reason": "irreversible_web_taint",
+        "shape": summarize_json_shape(val),
+    })
 }
 
 /// Applies deterministic redaction and blind-evaluation elision to a `ContentAtom`.
@@ -266,14 +316,21 @@ pub fn project_atom(
         IfcDecision::Omit(_) | IfcDecision::RefuseRequired(_) => return atom.clone(),
     };
 
-    let safe_name = sanitize_display_name(display_name);
+    // Under redaction every identifier-like string is reduced to a safe handle; the
+    // sanitized (bounded, control-free) display name is kept only for full admission.
+    let safe_name = if redact_web_taint {
+        safe_identifier(display_name)
+    } else {
+        sanitize_display_name(display_name)
+    };
+    let safe_unit_id = safe_identifier(unit_id);
 
     match atom {
         ContentAtom::Text(_) if redact_web_taint => ContentAtom::TypedJson(json!({
             "display_name": safe_name,
             "redacted": true,
             "redaction_reason": "irreversible_web_taint",
-            "unit_id": unit_id,
+            "unit_id": safe_unit_id,
         })),
         ContentAtom::TypedJson(val) if redact_web_taint => {
             let payload_sha256 = canonicalize_json_value(val)
@@ -284,8 +341,8 @@ pub fn project_atom(
                 "payload_sha256": payload_sha256,
                 "redacted": true,
                 "redaction_reason": "irreversible_web_taint",
-                "shape": summarize_json_shape(val, 0),
-                "unit_id": unit_id,
+                "shape": summarize_json_shape(val),
+                "unit_id": safe_unit_id,
             }))
         }
         ContentAtom::MediaRef {
@@ -295,19 +352,19 @@ pub fn project_atom(
             ..
         } if redact_web_taint => ContentAtom::TypedJson(json!({
             "byte_len": byte_len,
-            "digest_sha256": digest_sha256,
+            "digest_sha256": safe_sha256_hex(digest_sha256),
             "display_name": safe_name,
-            "mime_type": sanitize_display_name(mime_type),
+            "mime_type": safe_identifier(mime_type),
             "redacted": true,
             "redaction_reason": "irreversible_web_taint",
-            "unit_id": unit_id,
+            "unit_id": safe_unit_id,
         })),
         ContentAtom::DigestOnlyRef {
             digest_sha256,
             byte_len,
             ..
         } if redact_web_taint => ContentAtom::DigestOnlyRef {
-            digest_sha256: digest_sha256.clone(),
+            digest_sha256: safe_sha256_hex(digest_sha256),
             byte_len: *byte_len,
             summary_hint: None,
         },
@@ -324,7 +381,11 @@ pub fn project_atom(
                 fact.metadata.clone()
             };
             ContentAtom::Fact(FactBlock {
-                fact_id: fact.fact_id.clone(),
+                fact_id: if redact_web_taint {
+                    safe_identifier(&fact.fact_id)
+                } else {
+                    fact.fact_id.clone()
+                },
                 statement: if redact_web_taint {
                     format!("[REDACTED: {safe_name}]")
                 } else {
@@ -340,6 +401,48 @@ pub fn project_atom(
             })
         }
         other => other.clone(),
+    }
+}
+
+/// Applies an IFC decision to a whole conversation part: its atom, and every
+/// model-visible string carried by its role. Under redaction, tool-call arguments are
+/// replaced by a digest-and-shape stub and `call_id` / `tool_name` / part ID are reduced
+/// to safe identifiers (deterministically, so call/result pairing is preserved).
+pub fn project_turn_part(part: &TurnPartNode, decision: IfcDecision) -> TurnPartNode {
+    let redact = matches!(decision, IfcDecision::AdmitRedactedProjection { .. });
+    let atom = project_atom(&part.atom, &part.id, &part.id, decision);
+    if !redact {
+        return TurnPartNode {
+            atom,
+            ..part.clone()
+        };
+    }
+    let role = match &part.role {
+        TurnPartRole::AssistantToolUse {
+            call_id,
+            tool_name,
+            arguments,
+        } => TurnPartRole::AssistantToolUse {
+            call_id: safe_identifier(call_id),
+            tool_name: safe_identifier(tool_name),
+            arguments: redact_json_value(arguments),
+        },
+        TurnPartRole::ToolResult {
+            call_id,
+            tool_name,
+            is_error,
+        } => TurnPartRole::ToolResult {
+            call_id: safe_identifier(call_id),
+            tool_name: safe_identifier(tool_name),
+            is_error: *is_error,
+        },
+        other => other.clone(),
+    };
+    TurnPartNode {
+        id: safe_identifier(&part.id),
+        role,
+        label: part.label.clone(),
+        atom,
     }
 }
 

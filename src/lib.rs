@@ -81,7 +81,7 @@ pub mod l3;
 use l0::L0ContextInput;
 use l1::{compile_l0_to_l1, CompileError, MeasureOracle};
 use l2::{compile_l1_to_l2, L2Layout};
-use l3::{compile_l2_to_l3, L3Error, L3WireArtifact};
+use l3::{compile_l2_to_l3_checked, L3Error, L3WireArtifact};
 use std::fmt;
 
 /// Unified error type for end-to-end compilation helpers.
@@ -124,12 +124,14 @@ pub fn compile_to_l2(
     Ok(l2)
 }
 
-/// Compiles `L0ContextInput` end-to-end through `IFC -> L1 -> L2 -> L3`.
+/// Compiles `L0ContextInput` end-to-end through `IFC -> L1 -> L2 -> L3`, then checks the
+/// final request body against the usable input budget (see
+/// [`l3::compile_l2_to_l3_checked`]).
 pub fn compile_to_l3(
     input: &L0ContextInput,
     oracle: &dyn MeasureOracle,
 ) -> Result<L3WireArtifact, CompilePipelineError> {
     let l2 = compile_to_l2(input, oracle)?;
-    let l3 = compile_l2_to_l3(&l2)?;
+    let l3 = compile_l2_to_l3_checked(&l2, oracle)?;
     Ok(l3)
 }
