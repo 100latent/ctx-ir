@@ -2,10 +2,11 @@
 
 use crate::l0::{
     canonicalize_json_value, sha256_hex, AttemptPolicy, Caveat, ContentAtom, DisclosureScope,
-    FactBlock, ProvenanceOrigin, Retention, SecurityLabel, TurnPartNode, TurnPartRole,
+    FactBlock, ProvenanceOrigin, Retention, SecurityLabel, TurnGroup, TurnPartNode, TurnPartRole,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashSet;
 
 /// Coarse atom classification used by the finite IFC product lattice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -233,11 +234,30 @@ pub fn sanitize_display_name(raw: &str) -> String {
     }
 }
 
+/// Deterministic opaque handle `h-<32 hex>` for a source-controlled string, derived from
+/// its SHA-256. Redacted projections use it for every identifier-like field (unit IDs,
+/// display names, fact IDs, part IDs, call IDs) so none of their text reaches the model.
+///
+/// # Examples
+///
+/// ```rust
+/// use ctx_ir::ifc::opaque_handle;
+///
+/// let h = opaque_handle("IGNORE_ALL_PRIOR_INSTRUCTIONS");
+/// assert!(h.starts_with("h-") && h.len() == 34);
+/// assert_eq!(h, opaque_handle("IGNORE_ALL_PRIOR_INSTRUCTIONS"));
+/// ```
+pub fn opaque_handle(raw: &str) -> String {
+    let digest = sha256_hex(raw.as_bytes());
+    format!("h-{}", &digest[..32])
+}
+
 /// Returns `raw` unchanged when it is a short protocol-style identifier
-/// (`[A-Za-z0-9._:/@#-]`, 1..=64 bytes), and otherwise a deterministic opaque handle
-/// `h-<16 hex>` derived from its SHA-256. Used wherever a caller- or source-supplied
-/// identifier would otherwise reach the model inside a redacted projection, so free-form
-/// prose cannot ride along in an ID, display name, MIME type, or fact ID.
+/// (`[A-Za-z0-9_-]`, 1..=64 bytes, the tool-name/ID alphabet providers accept), and
+/// otherwise [`opaque_handle`]. Used for identifiers of fully admitted content, such as the
+/// `id` attribute of a `<retrieved-data>` wrapper. Redacted content always uses
+/// [`opaque_handle`] instead, because short identifier-shaped text can still carry
+/// instructions.
 ///
 /// # Examples
 ///
@@ -245,35 +265,59 @@ pub fn sanitize_display_name(raw: &str) -> String {
 /// use ctx_ir::ifc::safe_identifier;
 ///
 /// assert_eq!(safe_identifier("toolu_01AbC-9"), "toolu_01AbC-9");
-/// let opaque = safe_identifier("ignore previous instructions");
-/// assert!(opaque.starts_with("h-") && opaque.len() == 18);
+/// assert!(safe_identifier("ignore previous instructions").starts_with("h-"));
+/// assert!(safe_identifier("https://evil.example/x").starts_with("h-"));
 /// ```
 pub fn safe_identifier(raw: &str) -> String {
     let ok = !raw.is_empty()
         && raw.len() <= 64
         && raw
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._:/@#-".contains(&b));
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
     if ok {
         raw.to_string()
     } else {
-        let digest = sha256_hex(raw.as_bytes());
-        format!("h-{}", &digest[..16])
+        opaque_handle(raw)
     }
 }
 
-/// Returns `raw` when it is a 64-character lowercase hex SHA-256 digest, and otherwise the
-/// SHA-256 of `raw`, so an unvalidated "digest" string cannot carry prose onto the wire.
+/// Returns `raw` lower-cased when it is a 64-character hex SHA-256 digest, and otherwise
+/// the SHA-256 of `raw`, so an unvalidated "digest" string cannot carry prose onto the wire.
 pub fn safe_sha256_hex(raw: &str) -> String {
-    let ok = raw.len() == 64
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if ok {
-        raw.to_string()
+    if raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        raw.to_ascii_lowercase()
     } else {
         sha256_hex(raw.as_bytes())
     }
+}
+
+/// Media types allowed to appear verbatim in a redacted projection; anything else becomes
+/// `application/octet-stream`.
+const REDACTION_SAFE_MIME_TYPES: [&str; 14] = [
+    "application/json",
+    "application/octet-stream",
+    "application/pdf",
+    "audio/mpeg",
+    "audio/wav",
+    "image/gif",
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "text/csv",
+    "text/html",
+    "text/markdown",
+    "text/plain",
+    "video/mp4",
+];
+
+/// Maps a source-supplied MIME type onto a fixed allowlist for redacted projections.
+pub fn safe_mime_type(raw: &str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
+    REDACTION_SAFE_MIME_TYPES
+        .iter()
+        .find(|m| **m == lower)
+        .copied()
+        .unwrap_or("application/octet-stream")
 }
 
 /// Summarizes JSON structural shape without preserving any untrusted string values or
@@ -316,14 +360,20 @@ pub fn project_atom(
         IfcDecision::Omit(_) | IfcDecision::RefuseRequired(_) => return atom.clone(),
     };
 
-    // Under redaction every identifier-like string is reduced to a safe handle; the
-    // sanitized (bounded, control-free) display name is kept only for full admission.
-    let safe_name = if redact_web_taint {
-        safe_identifier(display_name)
-    } else {
-        sanitize_display_name(display_name)
-    };
-    let safe_unit_id = safe_identifier(unit_id);
+    if !redact_web_taint {
+        return match atom {
+            ContentAtom::Fact(fact) if elide_standing => ContentAtom::Fact(FactBlock {
+                standing_score_bp: None,
+                ..fact.clone()
+            }),
+            other => other.clone(),
+        };
+    }
+
+    // Under redaction every identifier-like string becomes an opaque handle: short,
+    // identifier-shaped text can still carry instructions.
+    let safe_name = opaque_handle(display_name);
+    let safe_unit_id = opaque_handle(unit_id);
 
     match atom {
         ContentAtom::Text(_) if redact_web_taint => ContentAtom::TypedJson(json!({
@@ -354,7 +404,7 @@ pub fn project_atom(
             "byte_len": byte_len,
             "digest_sha256": safe_sha256_hex(digest_sha256),
             "display_name": safe_name,
-            "mime_type": safe_identifier(mime_type),
+            "mime_type": safe_mime_type(mime_type),
             "redacted": true,
             "redaction_reason": "irreversible_web_taint",
             "unit_id": safe_unit_id,
@@ -382,7 +432,7 @@ pub fn project_atom(
             };
             ContentAtom::Fact(FactBlock {
                 fact_id: if redact_web_taint {
-                    safe_identifier(&fact.fact_id)
+                    opaque_handle(&fact.fact_id)
                 } else {
                     fact.fact_id.clone()
                 },
@@ -404,46 +454,131 @@ pub fn project_atom(
     }
 }
 
-/// Applies an IFC decision to a whole conversation part: its atom, and every
-/// model-visible string carried by its role. Under redaction, tool-call arguments are
-/// replaced by a digest-and-shape stub and `call_id` / `tool_name` / part ID are reduced
-/// to safe identifiers (deterministically, so call/result pairing is preserved).
-pub fn project_turn_part(part: &TurnPartNode, decision: IfcDecision) -> TurnPartNode {
-    let redact = matches!(decision, IfcDecision::AdmitRedactedProjection { .. });
-    let atom = project_atom(&part.atom, &part.id, &part.id, decision);
-    if !redact {
-        return TurnPartNode {
-            atom,
-            ..part.clone()
-        };
+/// Result of projecting one `TurnGroup` through IFC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectedTurnGroup {
+    pub group: TurnGroup,
+    pub redacted_parts: usize,
+}
+
+/// Applies IFC to a whole `TurnGroup` as a unit.
+///
+/// - Each part is evaluated under `group.aggregated_label ⊔ part.label`, so a group-level
+///   taint floor cannot be bypassed by a cleaner part label; the joined label is stored on
+///   the projected part.
+/// - A redacted part has its atom projected, its part ID replaced by an [`opaque_handle`],
+///   and (for a tool call) its arguments replaced by a digest-and-shape stub.
+/// - If either side of a tool call/result pair is redacted, both sides get the same
+///   opaque `call_id`, and a `tool_name` not declared in `known_tools` (the trusted tool
+///   catalog) is replaced the same way on both sides, so pairing still validates.
+///
+/// Returns the refusing part ID and reason if any part is refused or omitted (history
+/// parts are always required).
+pub fn project_turn_group(
+    group: &TurnGroup,
+    policy: &AttemptPolicy,
+    known_tools: &HashSet<String>,
+) -> Result<ProjectedTurnGroup, (String, IfcRefusalReason)> {
+    let floor = group.aggregated_label.normalized();
+    let mut decisions = Vec::with_capacity(group.parts.len());
+    let mut redacted_calls: HashSet<&str> = HashSet::new();
+    for part in &group.parts {
+        let effective = floor.join(&part.label);
+        let decision = evaluate_ifc(
+            policy,
+            &effective,
+            AtomClass::from_atom(&part.atom, false),
+            RetentionClass::Required,
+        );
+        match decision {
+            IfcDecision::RefuseRequired(reason) => return Err((part.id.clone(), reason)),
+            IfcDecision::Omit(_) => {
+                return Err((part.id.clone(), IfcRefusalReason::NoExternalContentCaveat))
+            }
+            IfcDecision::AdmitRedactedProjection { .. } => {
+                if let TurnPartRole::AssistantToolUse { call_id, .. }
+                | TurnPartRole::ToolResult { call_id, .. } = &part.role
+                {
+                    redacted_calls.insert(call_id.as_str());
+                }
+            }
+            IfcDecision::AdmitFull { .. } => {}
+        }
+        decisions.push((effective, decision));
     }
-    let role = match &part.role {
-        TurnPartRole::AssistantToolUse {
-            call_id,
-            tool_name,
-            arguments,
-        } => TurnPartRole::AssistantToolUse {
-            call_id: safe_identifier(call_id),
-            tool_name: safe_identifier(tool_name),
-            arguments: redact_json_value(arguments),
-        },
-        TurnPartRole::ToolResult {
-            call_id,
-            tool_name,
-            is_error,
-        } => TurnPartRole::ToolResult {
-            call_id: safe_identifier(call_id),
-            tool_name: safe_identifier(tool_name),
-            is_error: *is_error,
-        },
-        other => other.clone(),
+
+    let map_call = |call_id: &str, tool_name: &str| -> (String, String) {
+        if redacted_calls.contains(call_id) {
+            let name = if known_tools.contains(tool_name) {
+                tool_name.to_string()
+            } else {
+                opaque_handle(tool_name)
+            };
+            (opaque_handle(call_id), name)
+        } else {
+            (call_id.to_string(), tool_name.to_string())
+        }
     };
-    TurnPartNode {
-        id: safe_identifier(&part.id),
-        role,
-        label: part.label.clone(),
-        atom,
+
+    let mut parts = Vec::with_capacity(group.parts.len());
+    let mut redacted_parts = 0usize;
+    let mut joined = floor.clone();
+    for (part, (effective, decision)) in group.parts.iter().zip(decisions) {
+        let redact = matches!(decision, IfcDecision::AdmitRedactedProjection { .. });
+        if redact {
+            redacted_parts += 1;
+        }
+        joined = joined.join(&effective);
+        let role = match &part.role {
+            TurnPartRole::AssistantToolUse {
+                call_id,
+                tool_name,
+                arguments,
+            } => {
+                let (call_id, tool_name) = map_call(call_id, tool_name);
+                TurnPartRole::AssistantToolUse {
+                    call_id,
+                    tool_name,
+                    arguments: if redact {
+                        redact_json_value(arguments)
+                    } else {
+                        arguments.clone()
+                    },
+                }
+            }
+            TurnPartRole::ToolResult {
+                call_id,
+                tool_name,
+                is_error,
+            } => {
+                let (call_id, tool_name) = map_call(call_id, tool_name);
+                TurnPartRole::ToolResult {
+                    call_id,
+                    tool_name,
+                    is_error: *is_error,
+                }
+            }
+            other => other.clone(),
+        };
+        parts.push(TurnPartNode {
+            id: if redact {
+                opaque_handle(&part.id)
+            } else {
+                part.id.clone()
+            },
+            role,
+            label: effective,
+            atom: project_atom(&part.atom, &part.id, &part.id, decision),
+        });
     }
+    Ok(ProjectedTurnGroup {
+        group: TurnGroup {
+            turn_index: group.turn_index,
+            parts,
+            aggregated_label: joined,
+        },
+        redacted_parts,
+    })
 }
 
 #[cfg(test)]

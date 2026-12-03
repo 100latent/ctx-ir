@@ -2,7 +2,7 @@
 //! water-filling across 4 independent slots, and narrow boxes-and-glue for non-verifiable spans.
 
 use crate::ifc::{
-    evaluate_ifc, project_atom, project_turn_part, AtomClass, IfcDecision, IfcRefusalReason,
+    evaluate_ifc, project_atom, project_turn_group, AtomClass, IfcDecision, IfcRefusalReason,
     OmissionReason, RetentionClass,
 };
 use crate::l0::{
@@ -13,6 +13,7 @@ use crate::l0::{
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::fmt;
 
 /// Compilation errors across L0 -> L1 -> L2.
@@ -444,56 +445,22 @@ fn validate_unit_alternates(unit: &SourceUnit) -> Result<(), CompileError> {
     Ok(())
 }
 
-/// Evaluates `TurnGroup` history under IFC, applying `project_atom` on every admitted part.
+/// Evaluates `TurnGroup` history under IFC. Each part is judged under the group's
+/// aggregated label joined with its own, and redacted tool-call pairs keep matching
+/// opaque call IDs (see [`project_turn_group`]).
 fn evaluate_turn_group_ifc(
     group: &TurnGroup,
     policy: &AttemptPolicy,
+    known_tools: &HashSet<String>,
     oracle: &dyn MeasureOracle,
 ) -> Result<AdmittedTurn, CompileError> {
-    let mut updated_parts = Vec::with_capacity(group.parts.len());
-    let mut redacted_parts = 0usize;
-    let mut joined_label = group.aggregated_label.normalized();
-
-    for part in &group.parts {
-        let decision = evaluate_ifc(
-            policy,
-            &part.label,
-            AtomClass::from_atom(&part.atom, false),
-            RetentionClass::Required,
-        );
-        match decision {
-            IfcDecision::RefuseRequired(reason) => {
-                return Err(CompileError::RequiredRefusedByPolicy {
-                    unit_id: part.id.clone(),
-                    reason,
-                });
-            }
-            IfcDecision::Omit(_) => {
-                return Err(CompileError::RequiredRefusedByPolicy {
-                    unit_id: part.id.clone(),
-                    reason: IfcRefusalReason::NoExternalContentCaveat,
-                });
-            }
-            IfcDecision::AdmitFull { .. } | IfcDecision::AdmitRedactedProjection { .. } => {
-                if matches!(decision, IfcDecision::AdmitRedactedProjection { .. }) {
-                    redacted_parts += 1;
-                }
-                joined_label = joined_label.join(&part.label);
-                updated_parts.push(project_turn_part(part, decision));
-            }
-        }
-    }
-
-    let projected_group = TurnGroup {
-        turn_index: group.turn_index,
-        parts: updated_parts,
-        aggregated_label: joined_label,
-    };
-    let token_cost = oracle.measure_turn(&projected_group);
+    let projected = project_turn_group(group, policy, known_tools)
+        .map_err(|(unit_id, reason)| CompileError::RequiredRefusedByPolicy { unit_id, reason })?;
+    let token_cost = oracle.measure_turn(&projected.group);
     Ok(AdmittedTurn {
-        group: projected_group,
+        group: projected.group,
         token_cost,
-        redacted_parts,
+        redacted_parts: projected.redacted_parts,
     })
 }
 
@@ -679,9 +646,22 @@ pub fn compile_l0_to_l1(
         }
     }
 
+    // Tool names declared by trusted catalog entries are not attacker-controlled, so a
+    // redacted tool call may keep its name when it matches one of them.
+    let known_tools: HashSet<String> = input
+        .units
+        .iter()
+        .filter(|u| u.label.provenance == ProvenanceOrigin::TrustedDeterministic)
+        .filter_map(|u| u.tool_definition.as_ref().map(|t| t.name.clone()))
+        .collect();
     let mut candidate_turns = Vec::with_capacity(input.history.len());
     for group in &input.history {
-        candidate_turns.push(evaluate_turn_group_ifc(group, &input.policy, oracle)?);
+        candidate_turns.push(evaluate_turn_group_ifc(
+            group,
+            &input.policy,
+            &known_tools,
+            oracle,
+        )?);
     }
     // The newest TurnGroup is the request being answered (the latest user turn or tool
     // results). It is always required: dropping it would yield a request with no question.

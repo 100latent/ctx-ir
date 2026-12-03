@@ -2,7 +2,7 @@
 //! pure `append_delta`, and `TurnGroup` compaction with taint-join preservation.
 
 use crate::ifc::{
-    evaluate_ifc, project_atom, project_turn_part, safe_identifier, AtomClass, IfcDecision,
+    evaluate_ifc, project_atom, project_turn_group, safe_identifier, AtomClass, IfcDecision,
     IfcRefusalReason, RetentionClass,
 };
 use crate::l0::{
@@ -687,40 +687,14 @@ pub fn append_delta(
 
     if let Some(turn) = new_turn {
         validate_turn_group_with_seen(&turn, &mut seen_call_ids)?;
-        let mut projected_parts = Vec::with_capacity(turn.parts.len());
-        let mut group_label = turn.aggregated_label.normalized();
-        for part in &turn.parts {
-            let decision = evaluate_ifc(
-                policy,
-                &part.label,
-                AtomClass::from_atom(&part.atom, false),
-                RetentionClass::Required,
-            );
-            match decision {
-                IfcDecision::RefuseRequired(reason) => {
-                    return Err(CompileError::RequiredRefusedByPolicy {
-                        unit_id: part.id.clone(),
-                        reason,
-                    });
-                }
-                IfcDecision::Omit(_) => {
-                    return Err(CompileError::RequiredRefusedByPolicy {
-                        unit_id: part.id.clone(),
-                        reason: IfcRefusalReason::NoExternalContentCaveat,
-                    });
-                }
-                _ => {
-                    let p = project_turn_part(part, decision);
-                    group_label = group_label.join(&p.label);
-                    projected_parts.push(p);
-                }
-            }
-        }
-        let projected_turn = TurnGroup {
-            turn_index: turn.turn_index,
-            parts: projected_parts,
-            aggregated_label: group_label,
-        };
+        let known_tools: HashSet<String> = next
+            .zone0_tool_catalog
+            .iter()
+            .map(|t| t.tool.name.clone())
+            .collect();
+        let projected_turn = project_turn_group(&turn, policy, &known_tools)
+            .map_err(|(unit_id, reason)| CompileError::RequiredRefusedByPolicy { unit_id, reason })?
+            .group;
         let mut fresh_seen = collect_existing_call_ids(&next.zone5_history_and_deltas.entries);
         let lowered = lower_turn_group(&projected_turn, &mut fresh_seen)?;
         next.attempt_taint = next.attempt_taint.join(&lowered.aggregated_label);
