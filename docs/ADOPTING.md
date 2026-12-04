@@ -90,11 +90,33 @@ items and Gemini thought signatures are not replayed yet.
 
 ## Budgets and tokenizers
 
-`FramingAwareOracle` estimates tokens from bytes (4 bytes per token by default) and counts
-escaping and wrappers. For tighter budgets implement `l1::MeasureOracle` with your
-provider's tokenizer or token-count endpoint results. `measure_wire` is the one that
-matters most: it measures the final request, and `compile_to_l3` uses it to recompile
-(up to `MAX_BUDGET_RETRIES` times) when the estimate was low.
+Use `FramingAwareOracle::for_target(&input.target_model)`. It renders each unit the way
+the compiler does (XML escaping, canonical JSON, `<retrieved-data>` wrappers) and counts
+the text with a per-provider `tokens::HeuristicCounter`: words, digit groups,
+punctuation, whitespace, CJK and other scripts are charged at rates tuned for OpenAI
+`o200k`, Claude and Gemini, so an escape-heavy JSON tool result costs more per byte than
+prose. It also adds each provider's framing (`tokens::WireFraming`): per message, per
+tool, and Anthropic's ~350-token tool-use system prompt when tools are present.
+`measure_wire` decodes the final JSON body and counts only billed content (not `model`,
+`max_tokens`, `cache_control`, signatures and other settings). `FramingAwareOracle::default()`
+uses the highest rates of every provider.
+
+The heuristic is not a tokenizer. Its rates lean high, since the budget must not be
+overrun; Claude's tokenizer is not public, so the Anthropic profile follows the
+tokenizer used since Claude Opus 4.7 and overestimates for older Claude models. To tighten
+it:
+
+- plug in an exact tokenizer with `FramingAwareOracle::with_counter(Arc::new(my_counter),
+  WireFraming::for_provider(p))`, where `my_counter` implements `tokens::TokenCounter`
+  (for example over `tiktoken` for OpenAI models);
+- or calibrate from billing: `oracle.scaled(tokens::calibration_permille(estimated,
+  usage.input_tokens))`, with `estimated = oracle.measure_wire(&artifact.wire_body)` and
+  the largest ratio seen over recent requests;
+- or implement `l1::MeasureOracle` yourself, for example over a token-count endpoint.
+
+`measure_wire` is the one that matters most: it measures the final request, and
+`compile_to_l3` uses it to recompile (up to `MAX_BUDGET_RETRIES` times) when the estimate
+was low. `tokens::ByteRatioCounter` keeps the old 4-bytes-per-token estimate.
 
 `max_output_tokens` and `thinking_budget` are reserved before anything else is admitted.
 

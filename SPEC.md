@@ -166,5 +166,5 @@ Shared invertible lens primitives:
 
 ### Non-Goals
 - Network HTTP clients, retry loops, or provider SDK bindings.
-- Exact vendor-proprietary BPE/SentencePiece tokenizer tables (plug in via `MeasureOracle`).
+- Exact vendor-proprietary BPE/SentencePiece tokenizer tables (the default `tokens::HeuristicCounter` estimates per provider; exact tokenizers plug in via `tokens::TokenCounter` or `MeasureOracle`).
 - Persistent databases or secret key storage (the compiler propagates `content_key_ids` and `EncryptionScope` so external gateways/stores can enforce erasure).
