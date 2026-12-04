@@ -78,6 +78,7 @@ impl ContextBuilder {
                 units: Vec::new(),
                 history: Vec::new(),
                 request_params: RequestParams::default(),
+                context_profile: Default::default(),
             },
             current: None,
             next_turn_index: 0,
@@ -146,6 +147,13 @@ impl ContextBuilder {
     /// the web.
     pub fn irreversible_actions(mut self, on: bool) -> Self {
         self.input.policy.irreversible_actions = on;
+        self
+    }
+
+    /// How the layout zones group into cache segments (default
+    /// [`crate::profile::ContextProfile::standard`]).
+    pub fn context_profile(mut self, profile: crate::profile::ContextProfile) -> Self {
+        self.input.context_profile = profile;
         self
     }
 

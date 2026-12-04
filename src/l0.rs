@@ -460,6 +460,12 @@ pub struct L0ContextInput {
     /// Sampling settings and extra request fields passed through to the provider.
     #[serde(default)]
     pub request_params: RequestParams,
+    /// How the zones group into cache segments (default: [`ContextProfile::standard`]).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::profile::ContextProfile::is_standard"
+    )]
+    pub context_profile: crate::profile::ContextProfile,
 }
 
 impl TargetModelSpec {

@@ -125,6 +125,30 @@ nothing ahead of the new turn changed. Providers add their own rules (minimum ca
 length, breakpoints, expiry), so a preserved prefix is required for a hit, not a promise
 of one. For an `append_delta` layout, use `CacheFingerprint::of(&layout)`.
 
+## Cache profiles and target capabilities
+
+`ContextProfile` decides how the six zones are cut into cache segments. The zone order
+never changes (trusted content first, then data, then history), but the profile picks
+which segment ends get a breakpoint and in what order, and which segments identify a
+cache group. The default, `ContextProfile::standard()`, breaks at the end of the system
+prompt, the end of the instructions, the end of the data zone and the tools, in that
+priority. `ContextProfile::two_segment()` treats the whole prefix as one segment, which
+is a useful baseline when measuring cache hit rates. Set one with
+`ContextBuilder::context_profile`.
+
+`TargetCapabilities::for_target` holds the provider facts the planner needs: how many
+explicit breakpoints (Anthropic: 4, one kept for the rolling history breakpoint), the
+lookback window, the minimum cacheable prompt length per model, and whether the request
+takes a routing key. Override any field if a provider changes it.
+
+`cache::plan_cache` combines the two into a `CachePlan`, which is also in every
+receipt (`receipt.cache_plan`). It keeps two digests apart: `content_digest` changes
+with any byte of the prefix and is what audits check, while `reuse_key` depends only on
+the stable segments plus tenant and model. OpenAI requests send the reuse key as
+`prompt_cache_key`, so requests that share tools and instructions route to the same
+cache even when their facts or retrieved data differ. `below_minimum` tells you when the
+prefix is too short for the provider to cache at all.
+
 ## Request settings
 
 `temperature`, `top_p` and `stop_sequences` are mapped to each provider's field names
