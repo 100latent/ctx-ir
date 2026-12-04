@@ -117,6 +117,9 @@ pub struct CompilationReceipt {
     pub reserved_tokens: u32,
     pub cache_breakpoints_used: usize,
     pub cache: CacheFingerprint,
+    /// Where the cache breakpoints went, the reuse key, and whether the prefix is long
+    /// enough for the provider to cache.
+    pub cache_plan: crate::cache::CachePlan,
 }
 
 impl CompilationReceipt {
@@ -196,6 +199,10 @@ impl CompilationReceipt {
             reserved_tokens,
             cache_breakpoints_used: artifact.cache_breakpoints_used,
             cache: CacheFingerprint::of(layout)?,
+            cache_plan: crate::cache::plan_cache(
+                layout,
+                &crate::profile::TargetCapabilities::for_target(layout.target_model()),
+            )?,
         })
     }
 }

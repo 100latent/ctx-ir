@@ -331,6 +331,11 @@ pub struct L1Plan {
     pub(crate) omissions: Vec<OmissionRecord>,
     pub(crate) budget: BudgetAllocation,
     pub(crate) request_params: RequestParams,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::profile::ContextProfile::is_standard"
+    )]
+    pub(crate) context_profile: crate::profile::ContextProfile,
 }
 
 /// Read access. The fields are private so a plan or layout can only come from the
@@ -472,6 +477,10 @@ impl L1Plan {
 
     pub fn budget(&self) -> &BudgetAllocation {
         &self.budget
+    }
+
+    pub fn context_profile(&self) -> &crate::profile::ContextProfile {
+        &self.context_profile
     }
 
     pub fn request_params(&self) -> &RequestParams {
@@ -681,6 +690,7 @@ pub fn compile_l0_to_l1(
     oracle: &dyn MeasureOracle,
 ) -> Result<L1Plan, CompileError> {
     validate_l0_input(input)?;
+    input.context_profile.validate()?;
     let usable_input_budget = compute_usable_budget(&input.target_model)?;
     let fixed_overhead = oracle.measure_fixed_overhead(&input.target_model);
 
@@ -1064,6 +1074,7 @@ pub fn compile_l0_to_l1(
         state_revision: input.state_revision,
         policy: input.policy.clone(),
         request_params: input.request_params.clone(),
+        context_profile: input.context_profile.clone(),
         attempt_taint,
         admitted_units,
         admitted_turns: kept_rev,
@@ -1197,6 +1208,7 @@ mod tests {
     fn mandatory_over_budget_fails_closed() {
         let input = L0ContextInput {
             request_params: Default::default(),
+            context_profile: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -1233,6 +1245,7 @@ mod tests {
     fn untrusted_tool_definition_is_refused_under_ifc() {
         let input = L0ContextInput {
             request_params: Default::default(),
+            context_profile: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -1380,6 +1393,7 @@ mod tests {
         for extra in (240..=2300).step_by(23) {
             let input = L0ContextInput {
                 request_params: Default::default(),
+                context_profile: Default::default(),
                 schema_version: 1,
                 tenant_id: "t1".into(),
                 execution_id: "e1".into(),
@@ -1457,6 +1471,7 @@ mod tests {
         let short_atom = ContentAtom::Text("short".into());
         let input = L0ContextInput {
             request_params: Default::default(),
+            context_profile: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),

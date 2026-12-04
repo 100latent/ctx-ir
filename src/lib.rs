@@ -17,6 +17,7 @@
 //!
 //! let input = L0ContextInput {
 //!     request_params: Default::default(),
+//!     context_profile: Default::default(),
 //!     schema_version: 1,
 //!     tenant_id: "tenant-acme".into(),
 //!     execution_id: "exec-1".into(),
@@ -74,12 +75,14 @@
 //! ```
 
 pub mod builder;
+pub mod cache;
 pub mod ifc;
 pub mod import;
 pub mod l0;
 pub mod l1;
 pub mod l2;
 pub mod l3;
+pub mod profile;
 pub mod receipt;
 
 use l0::L0ContextInput;

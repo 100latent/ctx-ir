@@ -465,7 +465,6 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         layout.target_model.model_id.clone(),
     );
     let mut breakpoints_used = 0usize;
-    const MAX_ANTHROPIC_BREAKPOINTS: usize = 4;
 
     b.push_literal("{\"max_tokens\":");
     b.push_literal(&max_tokens.to_string());
@@ -519,48 +518,51 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         }
     }
 
-    let has_z4_breakpoint = !layout.zone4_mission_memory.is_empty()
-        && layout.cache_breakpoints.iter().any(|a| a.zone_index == 4);
     let system_blocks = collect_trusted_system_blocks(layout)?;
-    let last_zone2_idx = system_blocks.iter().rposition(|blk| blk.zone <= 2);
-    let last_zone3_idx = system_blocks.iter().rposition(|blk| blk.zone == 3);
 
-    // Budget up to 4 breakpoints. Anthropic caches by prefix (tools -> system -> messages).
-    // At most 3 go on the static prefix, chosen without looking at Zone 5, so the prefix
-    // breakpoints do not move when history first appears:
-    //   1. the end of the system prompt (Zone 3 when present, else Zones 1-2);
-    //   2. the end of Zones 1-2 when Zone 3 is present (survives a facts change);
-    //   3. the end of Zone 4 context;
-    //   4. the end of the tool catalog, if a static slot is still free.
-    // The fourth slot is the rolling breakpoint on the last block of the conversation, so
-    // an agent loop's growing history is read from cache on the next turn. A cache lookup
-    // only walks back 20 blocks, so when the newest entry adds more than that and a slot
-    // is spare, the end of the previous entry gets a breakpoint too.
-    const MAX_STATIC_BREAKPOINTS: usize = 3;
-    const CACHE_LOOKBACK_BLOCKS: usize = 20;
-    let mut static_remaining = MAX_STATIC_BREAKPOINTS;
+    // Breakpoints come from the cache plan: the profile ranks its segments, and the
+    // target's capabilities say how many static breakpoints there are (Anthropic: 4,
+    // one held for the rolling history breakpoint). The plan never looks at Zone 5, so
+    // the prefix breakpoints do not move when history first appears. The held slot is
+    // the rolling breakpoint on the last block of the conversation, so an agent loop's
+    // growing history is read from cache on the next turn. A cache lookup only walks
+    // back `cache_lookback_blocks` blocks, so when the newest entry adds more than that
+    // and a slot is spare, the end of the previous entry gets a breakpoint too.
+    let caps = crate::profile::TargetCapabilities::for_target(&layout.target_model);
+    let plan = crate::cache::plan_cache(layout, &caps)
+        .map_err(|e| L3Error::ValidationFailed(format!("cache plan: {e}")))?;
+    let max_anthropic_breakpoints = usize::from(caps.max_cache_breakpoints);
+    let cache_lookback_blocks = usize::from(caps.cache_lookback_blocks);
     let mut sys_bp_indices = HashSet::new();
-    let primary_sys = last_zone3_idx.or(last_zone2_idx);
-    let secondary_sys = last_zone3_idx.and(last_zone2_idx);
-    for idx in [primary_sys, secondary_sys].into_iter().flatten() {
-        if static_remaining > 0 && sys_bp_indices.insert(idx) {
-            static_remaining -= 1;
+    let mut place_z4_msg_bp = false;
+    let mut place_tool_bp = false;
+    for bp in &plan.static_breakpoints {
+        match bp.zone {
+            0 => place_tool_bp = true,
+            1 => {
+                if let Some(i) = system_blocks.iter().rposition(|blk| blk.zone <= 1) {
+                    sys_bp_indices.insert(i);
+                }
+            }
+            2 => {
+                if let Some(i) = system_blocks.iter().rposition(|blk| blk.zone <= 2) {
+                    sys_bp_indices.insert(i);
+                }
+            }
+            3 => {
+                if let Some(i) = system_blocks.iter().rposition(|blk| blk.zone == 3) {
+                    sys_bp_indices.insert(i);
+                }
+            }
+            _ => place_z4_msg_bp = true,
         }
     }
-    let place_z4_msg_bp = has_z4_breakpoint && static_remaining > 0;
-    if place_z4_msg_bp {
-        static_remaining -= 1;
-    }
-    let place_tool_bp = !layout.zone0_tool_catalog.is_empty() && static_remaining > 0;
-    if place_tool_bp {
-        static_remaining -= 1;
-    }
-    let static_used = MAX_STATIC_BREAKPOINTS - static_remaining;
+    let static_used = plan.static_breakpoints.len();
     let tail_bp = zone5_entry_ends.last().map(|&(m, p, _)| (m, p));
     let lookback_bp = match zone5_entry_ends.as_slice() {
         [.., (pm, pp, _), (_, _, last_blocks)]
-            if *last_blocks > CACHE_LOOKBACK_BLOCKS
-                && static_used + 2 <= MAX_ANTHROPIC_BREAKPOINTS =>
+            if *last_blocks > cache_lookback_blocks
+                && static_used + 2 <= max_anthropic_breakpoints =>
         {
             Some((*pm, *pp))
         }
@@ -595,7 +597,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
             );
             if (emit_z4_bp || emit_tail_bp)
                 && !is_reasoning
-                && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS
+                && breakpoints_used < max_anthropic_breakpoints
             {
                 b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
                 breakpoints_used += 1;
@@ -776,7 +778,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
             b.push_literal(",");
         }
         b.push_literal("{");
-        if sys_bp_indices.contains(&idx) && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
+        if sys_bp_indices.contains(&idx) && breakpoints_used < max_anthropic_breakpoints {
             b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
             breakpoints_used += 1;
         }
@@ -820,7 +822,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 b.push_literal(",");
             }
             b.push_literal("{");
-            if place_tool_bp && idx == last_idx && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
+            if place_tool_bp && idx == last_idx && breakpoints_used < max_anthropic_breakpoints {
                 b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
                 breakpoints_used += 1;
             }
@@ -1336,13 +1338,13 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
         },
     )?;
 
-    let short_tenant = &layout.zone1_tenant_header.tenant_hash
-        [..16.min(layout.zone1_tenant_header.tenant_hash.len())];
-    let short_digest = &layout.frozen_prefix_digest[..16.min(layout.frozen_prefix_digest.len())];
-    let cache_key = format!(
-        "th:{}:model:{}:prefix:{}",
-        short_tenant, layout.target_model.model_id, short_digest
-    );
+    // The cache plan's reuse key: tenant, model and the stable segments (tools and
+    // instructions by default), not the full prefix digest, so related requests keep
+    // routing to the same cache when their facts or data differ.
+    let caps = crate::profile::TargetCapabilities::for_target(&layout.target_model);
+    let plan = crate::cache::plan_cache(layout, &caps)
+        .map_err(|e| L3Error::ValidationFailed(format!("cache plan: {e}")))?;
+    let cache_key = plan.reuse_key.unwrap_or_default();
     b.push_literal(",\"prompt_cache_key\":");
     b.push_json_string_slot(
         &cache_key,
@@ -2470,6 +2472,7 @@ mod tests {
     fn sample_input(provider: ProviderTarget) -> L0ContextInput {
         L0ContextInput {
             request_params: Default::default(),
+            context_profile: Default::default(),
             schema_version: 1,
             tenant_id: "org-acme".into(),
             execution_id: "run-42".into(),

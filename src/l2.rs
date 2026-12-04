@@ -190,6 +190,11 @@ pub struct L2Layout {
     /// prefix.
     pub(crate) policy_digest: String,
     pub(crate) request_params: RequestParams,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::profile::ContextProfile::is_standard"
+    )]
+    pub(crate) context_profile: crate::profile::ContextProfile,
     pub(crate) usable_input_budget: u32,
     pub(crate) prefix_tokens_used: u32,
     pub(crate) tail_tokens_used: u32,
@@ -221,6 +226,7 @@ impl L2Layout {
                 "layout policy does not match the policy it was compiled under".into(),
             ));
         }
+        self.context_profile.validate()?;
         let trusted = |l: &SecurityLabel| l.provenance == ProvenanceOrigin::TrustedDeterministic;
         if !self.zone0_tool_catalog.iter().all(|t| trusted(&t.label))
             || !self.zone1_tenant_policy.iter().all(|p| trusted(&p.label))
@@ -285,6 +291,10 @@ impl L2Layout {
 
     pub fn policy_digest(&self) -> &str {
         &self.policy_digest
+    }
+
+    pub fn context_profile(&self) -> &crate::profile::ContextProfile {
+        &self.context_profile
     }
 
     pub fn request_params(&self) -> &RequestParams {
@@ -827,6 +837,7 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         policy: plan.policy.clone(),
         policy_digest: policy_digest(&plan.policy).map_err(CompileError::from)?,
         request_params: plan.request_params.clone(),
+        context_profile: plan.context_profile.clone(),
         usable_input_budget: plan.budget.usable_input_budget,
         prefix_tokens_used: u32::try_from(prefix_units_cost).unwrap_or(u32::MAX),
         tail_tokens_used: u32::try_from(tail_tokens_sum).unwrap_or(u32::MAX),
@@ -1216,6 +1227,7 @@ mod tests {
         let oracle = FramingAwareOracle::default();
         let make_input = |exec_id: &str| L0ContextInput {
             request_params: Default::default(),
+            context_profile: Default::default(),
             schema_version: 1,
             tenant_id: "tenant-alpha".into(),
             execution_id: exec_id.into(),
@@ -1273,6 +1285,7 @@ mod tests {
         };
         let input = L0ContextInput {
             request_params: Default::default(),
+            context_profile: Default::default(),
             schema_version: 1,
             tenant_id: "tenant-alpha".into(),
             execution_id: "exec-1".into(),

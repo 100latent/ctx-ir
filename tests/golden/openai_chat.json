@@ -57,7 +57,7 @@
     }
   ],
   "model": "gpt-6.2-sol",
-  "prompt_cache_key": "th:822b33ad87c148a0:model:gpt-6.2-sol:prefix:e7d91051b2f36001",
+  "prompt_cache_key": "th:822b33ad87c148a0:model:gpt-6.2-sol:stable:0cbec59843ce7146",
   "temperature": 0.2,
   "tools": [
     {
