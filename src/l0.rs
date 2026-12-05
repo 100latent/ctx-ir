@@ -319,6 +319,10 @@ pub enum ContentAtom {
         byte_len: u64,
         image_dims: Option<(u32, u32)>,
         media_tokens_estimate: u32,
+        /// The pixels, when the image should reach the model. `None` keeps the old
+        /// behaviour: the model sees only this descriptor. See [`crate::media`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<crate::media::MediaSource>,
     },
     DigestOnlyRef {
         digest_sha256: String,
@@ -569,6 +573,12 @@ pub enum L0Error {
     EmptyTurnGroup {
         turn_index: u32,
     },
+    /// An image attached to a unit, part or alternate failed its checks (see
+    /// [`crate::media::validate_media_atom`]). `id` names the unit or part.
+    InvalidMedia {
+        id: String,
+        detail: String,
+    },
 }
 
 impl fmt::Display for L0Error {
@@ -598,6 +608,7 @@ impl fmt::Display for L0Error {
             Self::EmptyTurnGroup { turn_index } => {
                 write!(f, "turn {turn_index} has no parts")
             }
+            Self::InvalidMedia { id, detail } => write!(f, "image in '{id}': {detail}"),
         }
     }
 }
@@ -642,6 +653,10 @@ pub fn validate_l0_input(input: &L0ContextInput) -> Result<(), L0Error> {
                 label_authority: unit.label.authority,
             });
         }
+        validate_media(&unit.id, &unit.atom)?;
+        for alt in &unit.alternates {
+            validate_media(&unit.id, &alt.atom)?;
+        }
     }
 
     let mut global_call_ids = HashSet::new();
@@ -649,6 +664,14 @@ pub fn validate_l0_input(input: &L0ContextInput) -> Result<(), L0Error> {
         validate_turn_group_with_seen(group, &mut global_call_ids)?;
     }
     Ok(())
+}
+
+/// Runs [`crate::media::validate_media_atom`] on `atom`, naming `id` in the error.
+pub fn validate_media(id: &str, atom: &ContentAtom) -> Result<(), L0Error> {
+    crate::media::validate_media_atom(atom).map_err(|e| L0Error::InvalidMedia {
+        id: id.to_string(),
+        detail: e.to_string(),
+    })
 }
 
 /// Validates a standalone `TurnGroup` (strict ordered 1:1 tool-call/result exchanges).
@@ -671,6 +694,7 @@ pub fn validate_turn_group_with_seen(
     let mut receiving_results = false;
 
     for part in &group.parts {
+        validate_media(&part.id, &part.atom)?;
         match &part.role {
             TurnPartRole::AssistantToolUse {
                 call_id, tool_name, ..

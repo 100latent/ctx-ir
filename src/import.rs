@@ -31,13 +31,16 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Images become [`ContentAtom::MediaRef`] descriptors (digest, size, MIME type); ctx-ir
-//! does not yet re-emit image bytes on the wire. Other block types it does not model
+//! Images become [`ContentAtom::MediaRef`] atoms that keep their pixels: base64 data
+//! (including `data:` URLs) is decoded and checked, and an `https://` URL is kept for the
+//! provider to fetch, so the image reaches the target model as its native image block (see
+//! [`crate::media`]). An OpenAI `detail` setting is not kept; ctx-ir always asks for
+//! `"high"`. Other block types it does not model
 //! (documents, audio, server tool results) are refused with
 //! [`ImportError::UnsupportedContent`] rather than silently dropped.
 
 use crate::l0::{
-    sha256_hex, validate_turn_group_with_seen, AuthorityTier, ContentAtom, L0Error, ProviderTarget,
+    validate_turn_group_with_seen, AuthorityTier, ContentAtom, L0Error, ProviderTarget,
     SecurityLabel, TurnGroup, TurnPartNode, TurnPartRole,
 };
 use serde_json::Value;
@@ -233,15 +236,39 @@ impl<'a> Grouper<'a> {
     }
 }
 
-fn media_atom(mime_type: &str, data: &str) -> ContentAtom {
-    ContentAtom::MediaRef {
-        mime_type: mime_type.to_string(),
-        digest_sha256: sha256_hex(data.as_bytes()),
-        byte_len: data.len() as u64,
-        image_dims: None,
-        // Providers bill a typical image at roughly 1-2k tokens; without dimensions use a
-        // conservative estimate.
-        media_tokens_estimate: 1_600,
+/// An image block as an atom that carries its pixels: base64 data is decoded and checked
+/// (format, digest, dimensions); a URL is kept for the provider to fetch.
+fn image_from_base64(path: &str, mime_type: &str, data: &str) -> Result<ContentAtom, ImportError> {
+    ContentAtom::image_base64(mime_type, data).map_err(|e| image_error(path, e))
+}
+
+fn image_from_url(path: &str, url: &str) -> Result<ContentAtom, ImportError> {
+    if let Some((mime, data)) = crate::media::parse_data_url(url) {
+        return image_from_base64(path, mime, data);
+    }
+    ContentAtom::image_url(url, mime_from_extension(url), None).map_err(|e| image_error(path, e))
+}
+
+fn image_error(path: &str, e: crate::media::MediaError) -> ImportError {
+    match e {
+        crate::media::MediaError::UnsupportedMimeType(kind) => ImportError::UnsupportedContent {
+            path: path.to_string(),
+            kind,
+        },
+        other => malformed(path, other.to_string()),
+    }
+}
+
+/// The image type a URL's file extension names, if any (query and fragment ignored).
+fn mime_from_extension(url: &str) -> Option<&'static str> {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
     }
 }
 
@@ -310,24 +337,18 @@ pub fn import_anthropic_messages(
                         }
                         "image" => {
                             let src = &block["source"];
-                            let (mime, data) = match src["type"].as_str() {
-                                Some("base64") => (
-                                    src["media_type"]
-                                        .as_str()
-                                        .unwrap_or("application/octet-stream"),
+                            let atom = match src["type"].as_str() {
+                                Some("base64") => image_from_base64(
+                                    &bpath,
+                                    src["media_type"].as_str().unwrap_or(""),
                                     src["data"].as_str().unwrap_or(""),
-                                ),
-                                Some("url") => (
-                                    "application/octet-stream",
-                                    src["url"].as_str().unwrap_or(""),
-                                ),
+                                )?,
+                                Some("url") => {
+                                    image_from_url(&bpath, src["url"].as_str().unwrap_or(""))?
+                                }
                                 _ => return Err(malformed(&bpath, "unknown image source")),
                             };
-                            g.push(
-                                TurnPartRole::UserText,
-                                labels.user.clone(),
-                                media_atom(mime, data),
-                            );
+                            g.push(TurnPartRole::UserText, labels.user.clone(), atom);
                         }
                         "tool_result" => {
                             let call_id =
@@ -472,15 +493,8 @@ pub fn import_openai_chat(
                                 }
                                 "image_url" => {
                                     let url = part["image_url"]["url"].as_str().unwrap_or("");
-                                    let mime = url
-                                        .strip_prefix("data:")
-                                        .and_then(|r| r.split(';').next())
-                                        .unwrap_or("application/octet-stream");
-                                    g.push(
-                                        TurnPartRole::UserText,
-                                        labels.user.clone(),
-                                        media_atom(mime, url),
-                                    );
+                                    let atom = image_from_url(&ppath, url)?;
+                                    g.push(TurnPartRole::UserText, labels.user.clone(), atom);
                                 }
                                 other => {
                                     return Err(ImportError::UnsupportedContent {

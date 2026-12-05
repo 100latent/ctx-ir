@@ -2,6 +2,9 @@
 //! representative input (policy, system, fact, tool, memory, retrieved web content, a
 //! tool exchange and a follow-up question).
 //!
+//! A second set (`*_images.json`) covers images: a user's own image (base64), an image
+//! URL retrieved from the web (Zone 4) and an image returned by a tool.
+//!
 //! A diff here means the bytes sent to a provider changed, which can break prompt caching
 //! for every deployed caller. If the change is intended, regenerate with
 //! `CTX_IR_UPDATE_GOLDEN=1 cargo test --test golden` and review the diff.
@@ -9,7 +12,7 @@
 use ctx_ir::{
     builder::ContextBuilder,
     compile_to_l3,
-    l0::{FactStatus, PriorityTier, ProvenanceOrigin, ProviderTarget},
+    l0::{ContentAtom, FactStatus, PriorityTier, ProvenanceOrigin, ProviderTarget},
     l1::FramingAwareOracle,
 };
 use serde_json::{json, Value};
@@ -58,8 +61,56 @@ fn input(provider: ProviderTarget, model: &str) -> ctx_ir::l0::L0ContextInput {
         .unwrap()
 }
 
+/// A 1x1 PNG.
+const PNG_1X1: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+fn image_input(provider: ProviderTarget, model: &str) -> ctx_ir::l0::L0ContextInput {
+    let png = ContentAtom::image_base64("image/png", PNG_1X1).unwrap();
+    let chart = ContentAtom::image_url(
+        "https://images.example.com/charts/q3.png",
+        Some("image/png"),
+        Some((800, 600)),
+    )
+    .unwrap();
+    ContextBuilder::new(provider, model)
+        .tenant("acme")
+        .execution("golden-images-1")
+        .context_window(128_000)
+        .max_output_tokens(2_048)
+        .system("sys", "You describe images in one sentence.")
+        .tool(
+            "screenshot",
+            "Capture the screen.",
+            json!({"type": "object", "properties": {}}),
+        )
+        .retrieved(
+            "chart-q3",
+            chart,
+            ProvenanceOrigin::ExternalWeb,
+            PriorityTier::P1High,
+        )
+        .user("What is in this picture?")
+        .user_image(png.clone())
+        .tool_call("call_1", "screenshot", json!({}))
+        .tool_result("call_1", "screenshot", png, false)
+        .assistant("A single pixel, twice.")
+        .user("And the chart?")
+        .build()
+        .unwrap()
+}
+
 fn check(name: &str, provider: ProviderTarget, model: &str) {
-    let artifact = compile_to_l3(&input(provider, model), &FramingAwareOracle::default()).unwrap();
+    check_input(name, &input(provider, model));
+}
+
+fn check_images(name: &str, provider: ProviderTarget, model: &str) {
+    check_input(name, &image_input(provider, model));
+}
+
+fn check_input(name: &str, input: &ctx_ir::l0::L0ContextInput) {
+    let artifact = compile_to_l3(input, &FramingAwareOracle::default()).unwrap();
+    ctx_ir::l3::validate_wire_artifact(&artifact).unwrap();
     let body: Value = serde_json::from_slice(&artifact.wire_body).unwrap();
     let actual = serde_json::to_string_pretty(&body).unwrap() + "\n";
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -103,4 +154,32 @@ fn openai_responses() {
 #[test]
 fn gemini_generate_content() {
     check("gemini", ProviderTarget::Gemini, "gemini-4-neon");
+}
+
+#[test]
+fn anthropic_messages_images() {
+    check_images(
+        "anthropic_images",
+        ProviderTarget::Anthropic,
+        "claude-sonnet-5-5",
+    );
+}
+
+#[test]
+fn openai_chat_completions_images() {
+    check_images("openai_chat_images", ProviderTarget::OpenAI, "gpt-6.2-sol");
+}
+
+#[test]
+fn openai_responses_images() {
+    check_images(
+        "openai_responses_images",
+        ProviderTarget::OpenAiResponses,
+        "gpt-6.2-sol",
+    );
+}
+
+#[test]
+fn gemini_generate_content_images() {
+    check_images("gemini_images", ProviderTarget::Gemini, "gemini-4-neon");
 }

@@ -3,11 +3,12 @@
 //! `lift_envelope()`) and translation validation.
 
 use crate::l0::{
-    canonicalize_json_value, sha256_hex, ProvenanceOrigin, ProviderTarget, RequestParams,
-    SecurityLabel, TurnPartRole,
+    canonicalize_json_value, sha256_hex, ContentAtom, ProvenanceOrigin, ProviderTarget,
+    RequestParams, SecurityLabel, TurnPartRole,
 };
 use crate::l1::MeasureOracle;
 use crate::l2::{L2Layout, LoweredTurnPart, TailEntry};
+use crate::media::MediaSource;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
@@ -57,6 +58,16 @@ pub struct SegmentSpan {
     pub wire_end: usize,
 }
 
+/// A slot that carries image pixels (base64 data, a data URL or an image URL) rather than
+/// text. The provider bills an image per image, not per byte, so [`measure_artifact`]
+/// measures the request with these slots emptied and adds `billed_tokens` for each.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSlot {
+    pub slot_index: usize,
+    /// [`crate::media::billed_media_tokens`] of the image.
+    pub billed_tokens: u32,
+}
+
 /// Complete L3 output handed to a model gateway and audit verifier.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L3WireArtifact {
@@ -68,6 +79,9 @@ pub struct L3WireArtifact {
     pub segment_map: Vec<SegmentSpan>,
     pub attempt_taint: SecurityLabel,
     pub cache_breakpoints_used: usize,
+    /// Slots that carry image pixels, in slot order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_slots: Vec<MediaSlot>,
 }
 
 /// Result of lifting an existing `wire_body` back through an `EnvelopeTemplate`.
@@ -186,6 +200,7 @@ impl fmt::Display for L3Error {
 
 impl std::error::Error for L3Error {}
 
+#[derive(Clone)]
 struct SlotMeta {
     origin: ProvenanceOrigin,
     producer_ref: String,
@@ -201,6 +216,7 @@ struct WireJsonBuilder {
     slots: Vec<EnvelopeSlot>,
     decoded_segments: Vec<Vec<u8>>,
     segment_map: Vec<SegmentSpan>,
+    media_slots: Vec<MediaSlot>,
 }
 
 impl WireJsonBuilder {
@@ -214,7 +230,33 @@ impl WireJsonBuilder {
             slots: Vec::new(),
             decoded_segments: Vec::new(),
             segment_map: Vec::new(),
+            media_slots: Vec::new(),
         }
+    }
+
+    /// A JSON string slot holding image pixels (see [`MediaSlot`]).
+    fn push_media_slot(
+        &mut self,
+        value: &str,
+        meta: SlotMeta,
+        billed_tokens: u32,
+    ) -> Result<(), L3Error> {
+        let slot_index = self.slots.len();
+        self.push_json_string_slot(value, meta)?;
+        self.media_slots.push(MediaSlot {
+            slot_index,
+            billed_tokens,
+        });
+        Ok(())
+    }
+
+    /// A JSON string literal that is not a slot: only for values ctx-ir fixes itself,
+    /// such as an allowlisted MIME type.
+    fn push_json_literal(&mut self, value: &str) -> Result<(), L3Error> {
+        let encoded =
+            serde_json::to_string(value).map_err(|e| L3Error::SerializationError(e.to_string()))?;
+        self.push_literal(&encoded);
+        Ok(())
     }
 
     fn push_literal(&mut self, s: &str) {
@@ -302,8 +344,216 @@ impl WireJsonBuilder {
             segment_map: self.segment_map,
             attempt_taint,
             cache_breakpoints_used,
+            media_slots: self.media_slots,
         }
     }
+}
+
+/// An image that goes on the wire as pixels.
+struct WireImage<'a> {
+    mime_type: &'a str,
+    source: &'a MediaSource,
+    billed_tokens: u32,
+}
+
+impl WireImage<'_> {
+    /// The value OpenAI takes as an image URL: a `data:` URL for base64 data.
+    fn openai_url(&self) -> String {
+        match self.source {
+            MediaSource::Base64 { data } => format!("data:{};base64,{data}", self.mime_type),
+            MediaSource::Url { url } => url.clone(),
+        }
+    }
+}
+
+/// The image `atom` carries to the wire, if any. Re-runs
+/// [`crate::media::validate_media_atom`], so bytes that do not match their descriptor
+/// never reach a request, even from a layout loaded from storage.
+fn wire_image<'a>(atom: &'a ContentAtom, id: &str) -> Result<Option<WireImage<'a>>, L3Error> {
+    match atom {
+        ContentAtom::MediaRef {
+            mime_type,
+            source: Some(source),
+            ..
+        } => {
+            crate::media::validate_media_atom(atom)
+                .map_err(|e| L3Error::ValidationFailed(format!("image in '{id}': {e}")))?;
+            Ok(Some(WireImage {
+                mime_type,
+                source,
+                billed_tokens: crate::media::billed_media_tokens(atom),
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Whether a lowered turn part is wrapped in `<retrieved-data>` (see
+/// `l2::lower_turn_group`). An image in a wrapped part keeps the wrapper as a text block
+/// in front of the pixels, so the model sees where the image came from.
+fn part_is_wrapped(part: &LoweredTurnPart) -> bool {
+    matches!(part.role, TurnPartRole::ToolResult { .. })
+        || (!matches!(part.role, TurnPartRole::AssistantReasoning { .. })
+            && matches!(
+                part.label.provenance,
+                ProvenanceOrigin::ExternalWeb | ProvenanceOrigin::ToolSupplied
+            ))
+}
+
+/// The image a user-side item (Zone 4 data, a delta, or a user part) sends, with the text
+/// to put in front of it (`None` for a user's own image, which goes alone). Tool results
+/// and assistant parts are handled by each lowering.
+fn user_item_image<'a>(
+    item: &UserOrTurnPart<'a>,
+) -> Result<Option<(WireImage<'a>, Option<&'a str>)>, L3Error> {
+    match item {
+        UserOrTurnPart::Zone4Data {
+            unit_id,
+            text,
+            atom,
+            ..
+        } => Ok(wire_image(atom, unit_id)?.map(|img| (img, Some(*text)))),
+        UserOrTurnPart::Delta {
+            delta_id,
+            text,
+            atom,
+            ..
+        } => Ok(wire_image(atom, delta_id)?.map(|img| (img, Some(*text)))),
+        UserOrTurnPart::TurnPart(part) if part.role == TurnPartRole::UserText => {
+            let caption = part_is_wrapped(part).then_some(part.rendered_content.as_str());
+            Ok(wire_image(&part.atom, &part.part_id)?.map(|img| (img, caption)))
+        }
+        UserOrTurnPart::TurnPart(_) => Ok(None),
+    }
+}
+
+fn item_meta(item: &UserOrTurnPart<'_>) -> SlotMeta {
+    match item {
+        UserOrTurnPart::Zone4Data { unit_id, label, .. } => SlotMeta {
+            origin: label.provenance,
+            producer_ref: (*unit_id).to_string(),
+            security_label: (*label).clone(),
+        },
+        UserOrTurnPart::Delta {
+            delta_id, label, ..
+        } => SlotMeta {
+            origin: label.provenance,
+            producer_ref: (*delta_id).to_string(),
+            security_label: (*label).clone(),
+        },
+        UserOrTurnPart::TurnPart(part) => SlotMeta {
+            origin: part.label.provenance,
+            producer_ref: part.part_id.clone(),
+            security_label: part.label.clone(),
+        },
+    }
+}
+
+fn image_meta(meta: &SlotMeta) -> SlotMeta {
+    SlotMeta {
+        origin: meta.origin,
+        producer_ref: format!("{}:image", meta.producer_ref),
+        security_label: meta.security_label.clone(),
+    }
+}
+
+/// Anthropic `image` block body, after `{` (and any `cache_control`), through `}`.
+fn emit_anthropic_image(
+    b: &mut WireJsonBuilder,
+    img: &WireImage<'_>,
+    meta: SlotMeta,
+) -> Result<(), L3Error> {
+    match img.source {
+        MediaSource::Base64 { data } => {
+            b.push_literal("\"source\":{\"data\":");
+            b.push_media_slot(data, meta, img.billed_tokens)?;
+            b.push_literal(",\"media_type\":");
+            b.push_json_literal(img.mime_type)?;
+            b.push_literal(",\"type\":\"base64\"}");
+        }
+        MediaSource::Url { url } => {
+            b.push_literal("\"source\":{\"type\":\"url\",\"url\":");
+            b.push_media_slot(url, meta, img.billed_tokens)?;
+            b.push_literal("}");
+        }
+    }
+    b.push_literal(",\"type\":\"image\"}");
+    Ok(())
+}
+
+/// Gemini image part: `inlineData` for base64, `fileData` for a URL. Gemini takes PNG,
+/// JPEG and WebP (and HEIC/HEIF, which ctx-ir does not send); it refuses GIF, and a
+/// `fileData` part needs a known MIME type.
+fn emit_gemini_image(
+    b: &mut WireJsonBuilder,
+    img: &WireImage<'_>,
+    meta: SlotMeta,
+) -> Result<(), L3Error> {
+    if !matches!(img.mime_type, "image/png" | "image/jpeg" | "image/webp") {
+        return Err(L3Error::ValidationFailed(format!(
+            "Gemini does not accept {} images ('{}'); send PNG, JPEG or WebP",
+            img.mime_type, meta.producer_ref
+        )));
+    }
+    match img.source {
+        MediaSource::Base64 { data } => {
+            b.push_literal("{\"inlineData\":{\"data\":");
+            b.push_media_slot(data, image_meta(&meta), img.billed_tokens)?;
+        }
+        MediaSource::Url { url } => {
+            b.push_literal("{\"fileData\":{\"fileUri\":");
+            b.push_media_slot(url, image_meta(&meta), img.billed_tokens)?;
+        }
+    }
+    b.push_literal(",\"mimeType\":");
+    b.push_json_literal(img.mime_type)?;
+    b.push_literal("}}");
+    Ok(())
+}
+
+/// OpenAI user `content` array for an image with optional leading text:
+/// Chat Completions `text` / `image_url` parts, Responses `input_text` / `input_image`.
+/// `detail` is always `"high"`, which bounds the cost (see
+/// [`crate::media::image_token_floor`]); `auto` lets some models bill the original size.
+fn emit_openai_image_content(
+    b: &mut WireJsonBuilder,
+    mode: OpenAiWireMode,
+    caption: Option<&str>,
+    img: &WireImage<'_>,
+    meta: SlotMeta,
+) -> Result<(), L3Error> {
+    let text_type = match mode {
+        OpenAiWireMode::ChatCompletions => "text",
+        OpenAiWireMode::Responses => "input_text",
+    };
+    b.push_literal("[");
+    if let Some(text) = caption {
+        b.push_literal("{\"text\":");
+        b.push_json_string_slot(
+            text,
+            SlotMeta {
+                origin: meta.origin,
+                producer_ref: meta.producer_ref.clone(),
+                security_label: meta.security_label.clone(),
+            },
+        )?;
+        b.push_literal(&format!(",\"type\":\"{text_type}\"}},"));
+    }
+    let url = img.openai_url();
+    match mode {
+        OpenAiWireMode::ChatCompletions => {
+            b.push_literal("{\"image_url\":{\"detail\":\"high\",\"url\":");
+            b.push_media_slot(&url, image_meta(&meta), img.billed_tokens)?;
+            b.push_literal("},\"type\":\"image_url\"}");
+        }
+        OpenAiWireMode::Responses => {
+            b.push_literal("{\"detail\":\"high\",\"image_url\":");
+            b.push_media_slot(&url, image_meta(&meta), img.billed_tokens)?;
+            b.push_literal(",\"type\":\"input_image\"}");
+        }
+    }
+    b.push_literal("]");
+    Ok(())
 }
 
 /// Trusted system/instruction/fact blocks (Zones 1-3 strictly `TrustedDeterministic`).
@@ -408,7 +658,7 @@ pub fn compile_l2_to_l3_checked(
 ) -> Result<L3WireArtifact, L3Error> {
     let artifact = compile_l2_to_l3(layout)?;
     validate_wire_artifact(&artifact)?;
-    let measured_tokens = oracle.measure_wire(&artifact.wire_body);
+    let measured_tokens = measure_artifact(&artifact, oracle);
     if measured_tokens > layout.usable_input_budget {
         return Err(L3Error::FinalBudgetExceeded {
             measured_tokens,
@@ -418,17 +668,47 @@ pub fn compile_l2_to_l3_checked(
     Ok(artifact)
 }
 
+/// Measures a lowered request: `oracle.measure_wire` on the body with every
+/// [`MediaSlot`] emptied, plus each image's `billed_tokens`. Providers bill an image by
+/// its size in pixels, not by the length of its base64 text, so counting that text would
+/// put any real image over budget.
+pub fn measure_artifact(artifact: &L3WireArtifact, oracle: &dyn MeasureOracle) -> u32 {
+    if artifact.media_slots.is_empty() {
+        return oracle.measure_wire(&artifact.wire_body);
+    }
+    let mut body = Vec::with_capacity(artifact.wire_body.len());
+    let mut pos = 0usize;
+    let mut images = 0u64;
+    for m in &artifact.media_slots {
+        let Some(span) = artifact.segment_map.get(m.slot_index) else {
+            return u32::MAX;
+        };
+        if span.wire_start < pos || span.wire_end > artifact.wire_body.len() {
+            return u32::MAX;
+        }
+        body.extend_from_slice(&artifact.wire_body[pos..span.wire_start]);
+        body.extend_from_slice(b"\"\"");
+        pos = span.wire_end;
+        images = images.saturating_add(u64::from(m.billed_tokens));
+    }
+    body.extend_from_slice(&artifact.wire_body[pos..]);
+    let total = u64::from(oracle.measure_wire(&body)).saturating_add(images);
+    u32::try_from(total).unwrap_or(u32::MAX)
+}
+
 enum UserOrTurnPart<'a> {
     Zone4Data {
         unit_id: &'a str,
         text: &'a str,
         label: &'a SecurityLabel,
+        atom: &'a ContentAtom,
     },
     TurnPart(&'a LoweredTurnPart),
     Delta {
         delta_id: &'a str,
         text: &'a str,
         label: &'a SecurityLabel,
+        atom: &'a ContentAtom,
     },
 }
 
@@ -480,6 +760,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 unit_id: &d.unit_id,
                 text: &d.escaped_xml,
                 label: &d.label,
+                atom: &d.atom,
             },
         );
     }
@@ -505,13 +786,35 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                         delta_id: &delta.delta_id,
                         text: &delta.rendered_content,
                         label: &delta.label,
+                        atom: &delta.atom,
                     },
                 );
             }
         }
+        // Content blocks this entry adds: one per part, plus the wrapper text in front of
+        // a wrapped user image or a delta image.
+        let has_pixels = |atom: &ContentAtom| {
+            matches!(
+                atom,
+                ContentAtom::MediaRef {
+                    source: Some(_),
+                    ..
+                }
+            )
+        };
         let blocks = match entry {
-            TailEntry::Turn(turn) => turn.parts.len(),
-            TailEntry::Delta(_) => 1,
+            TailEntry::Turn(turn) => turn
+                .parts
+                .iter()
+                .map(|p| {
+                    1 + usize::from(
+                        p.role == TurnPartRole::UserText
+                            && has_pixels(&p.atom)
+                            && part_is_wrapped(p),
+                    )
+                })
+                .sum(),
+            TailEntry::Delta(d) => 1 + usize::from(has_pixels(&d.atom)),
         };
         if let Some((_, parts)) = grouped_messages.last() {
             zone5_entry_ends.push((grouped_messages.len() - 1, parts.len() - 1, blocks));
@@ -589,6 +892,23 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
             let emit_z4_bp = msg_idx == 0 && z4_bp_part_idx == Some(p_idx);
             let emit_tail_bp =
                 tail_bp == Some((msg_idx, p_idx)) || lookback_bp == Some((msg_idx, p_idx));
+            // An image goes as an `image` block, after its `<retrieved-data>` wrapper text
+            // when it has one. A breakpoint goes on the image, the item's last block.
+            if let Some((img, caption)) = user_item_image(item)? {
+                let meta = item_meta(item);
+                if let Some(text) = caption {
+                    b.push_literal("{\"text\":");
+                    b.push_json_string_slot(text, meta.clone())?;
+                    b.push_literal(",\"type\":\"text\"},");
+                }
+                b.push_literal("{");
+                if (emit_z4_bp || emit_tail_bp) && breakpoints_used < max_anthropic_breakpoints {
+                    b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
+                    breakpoints_used += 1;
+                }
+                emit_anthropic_image(&mut b, &img, image_meta(&meta))?;
+                continue;
+            }
             b.push_literal("{");
             // Thinking blocks cannot carry `cache_control`.
             let is_reasoning = matches!(
@@ -607,6 +927,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                     unit_id,
                     text,
                     label,
+                    ..
                 } => {
                     b.push_literal("\"text\":");
                     b.push_json_string_slot(
@@ -623,6 +944,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                     delta_id,
                     text,
                     label,
+                    ..
                 } => {
                     b.push_literal("\"text\":");
                     b.push_json_string_slot(
@@ -723,15 +1045,23 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                     TurnPartRole::ToolResult {
                         call_id, is_error, ..
                     } => {
+                        let meta = SlotMeta {
+                            origin: part.label.provenance,
+                            producer_ref: part.part_id.clone(),
+                            security_label: part.label.clone(),
+                        };
                         b.push_literal("\"content\":");
-                        b.push_json_string_slot(
-                            &part.rendered_content,
-                            SlotMeta {
-                                origin: part.label.provenance,
-                                producer_ref: part.part_id.clone(),
-                                security_label: part.label.clone(),
-                            },
-                        )?;
+                        // A tool result's image goes inside its content, after the
+                        // wrapper text.
+                        if let Some(img) = wire_image(&part.atom, &part.part_id)? {
+                            b.push_literal("[{\"text\":");
+                            b.push_json_string_slot(&part.rendered_content, meta.clone())?;
+                            b.push_literal(",\"type\":\"text\"},{");
+                            emit_anthropic_image(&mut b, &img, image_meta(&meta))?;
+                            b.push_literal("]");
+                        } else {
+                            b.push_json_string_slot(&part.rendered_content, meta)?;
+                        }
                         if *is_error {
                             b.push_literal(",\"is_error\":true");
                         }
@@ -1100,15 +1430,17 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
             b.push_literal(",");
         }
         msg_emitted = true;
+        let meta = SlotMeta {
+            origin: d.label.provenance,
+            producer_ref: d.unit_id.clone(),
+            security_label: d.label.clone(),
+        };
         b.push_literal("{\"content\":");
-        b.push_json_string_slot(
-            &d.escaped_xml,
-            SlotMeta {
-                origin: d.label.provenance,
-                producer_ref: d.unit_id.clone(),
-                security_label: d.label.clone(),
-            },
-        )?;
+        if let Some(img) = wire_image(&d.atom, &d.unit_id)? {
+            emit_openai_image_content(&mut b, mode, Some(&d.escaped_xml), &img, meta)?;
+        } else {
+            b.push_json_string_slot(&d.escaped_xml, meta)?;
+        }
         b.push_literal(",\"role\":\"user\"}");
     }
 
@@ -1136,15 +1468,19 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
                             ));
                         }
                         TurnPartRole::UserText => {
+                            let meta = SlotMeta {
+                                origin: part.label.provenance,
+                                producer_ref: part.part_id.clone(),
+                                security_label: part.label.clone(),
+                            };
                             b.push_literal("{\"content\":");
-                            b.push_json_string_slot(
-                                &part.rendered_content,
-                                SlotMeta {
-                                    origin: part.label.provenance,
-                                    producer_ref: part.part_id.clone(),
-                                    security_label: part.label.clone(),
-                                },
-                            )?;
+                            if let Some(img) = wire_image(&part.atom, &part.part_id)? {
+                                let caption =
+                                    part_is_wrapped(part).then_some(part.rendered_content.as_str());
+                                emit_openai_image_content(&mut b, mode, caption, &img, meta)?;
+                            } else {
+                                b.push_json_string_slot(&part.rendered_content, meta)?;
+                            }
                             b.push_literal(",\"role\":\"user\"}");
                             idx += 1;
                         }
@@ -1293,14 +1629,25 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
                                         },
                                     )?;
                                     b.push_literal(",\"output\":");
-                                    b.push_json_string_slot(
-                                        &part.rendered_content,
-                                        SlotMeta {
-                                            origin: part.label.provenance,
-                                            producer_ref: part.part_id.clone(),
-                                            security_label: part.label.clone(),
-                                        },
-                                    )?;
+                                    let meta = SlotMeta {
+                                        origin: part.label.provenance,
+                                        producer_ref: part.part_id.clone(),
+                                        security_label: part.label.clone(),
+                                    };
+                                    // Responses takes images in a function call's output;
+                                    // Chat Completions tool messages take only text, so
+                                    // there the model gets the descriptor.
+                                    if let Some(img) = wire_image(&part.atom, &part.part_id)? {
+                                        emit_openai_image_content(
+                                            &mut b,
+                                            mode,
+                                            Some(&part.rendered_content),
+                                            &img,
+                                            meta,
+                                        )?;
+                                    } else {
+                                        b.push_json_string_slot(&part.rendered_content, meta)?;
+                                    }
                                     b.push_literal(",\"type\":\"function_call_output\"}");
                                 }
                             }
@@ -1314,15 +1661,23 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
                     b.push_literal(",");
                 }
                 msg_emitted = true;
+                let meta = SlotMeta {
+                    origin: delta.label.provenance,
+                    producer_ref: delta.delta_id.clone(),
+                    security_label: delta.label.clone(),
+                };
                 b.push_literal("{\"content\":");
-                b.push_json_string_slot(
-                    &delta.rendered_content,
-                    SlotMeta {
-                        origin: delta.label.provenance,
-                        producer_ref: delta.delta_id.clone(),
-                        security_label: delta.label.clone(),
-                    },
-                )?;
+                if let Some(img) = wire_image(&delta.atom, &delta.delta_id)? {
+                    emit_openai_image_content(
+                        &mut b,
+                        mode,
+                        Some(&delta.rendered_content),
+                        &img,
+                        meta,
+                    )?;
+                } else {
+                    b.push_json_string_slot(&delta.rendered_content, meta)?;
+                }
                 b.push_literal(",\"role\":\"user\"}");
             }
         }
@@ -1438,6 +1793,7 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 unit_id: &d.unit_id,
                 text: &d.escaped_xml,
                 label: &d.label,
+                atom: &d.atom,
             },
         );
     }
@@ -1466,6 +1822,7 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                         delta_id: &delta.delta_id,
                         text: &delta.rendered_content,
                         label: &delta.label,
+                        atom: &delta.atom,
                     },
                 );
             }
@@ -1482,11 +1839,22 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
             if p_idx > 0 {
                 b.push_literal(",");
             }
+            if let Some((img, caption)) = user_item_image(item)? {
+                let meta = item_meta(item);
+                if let Some(text) = caption {
+                    b.push_literal("{\"text\":");
+                    b.push_json_string_slot(text, meta.clone())?;
+                    b.push_literal("},");
+                }
+                emit_gemini_image(&mut b, &img, meta)?;
+                continue;
+            }
             match item {
                 UserOrTurnPart::Zone4Data {
                     unit_id,
                     text,
                     label,
+                    ..
                 } => {
                     b.push_literal("{\"text\":");
                     b.push_json_string_slot(
@@ -1503,6 +1871,7 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                     delta_id,
                     text,
                     label,
+                    ..
                 } => {
                     b.push_literal("{\"text\":");
                     b.push_json_string_slot(
@@ -1986,6 +2355,33 @@ pub fn validate_wire_artifact(artifact: &L3WireArtifact) -> Result<ValidationRep
         ));
     }
 
+    let mut prev_media: Option<usize> = None;
+    for m in &artifact.media_slots {
+        let ok = prev_media.map_or(true, |p| m.slot_index > p)
+            && artifact
+                .envelope
+                .slots
+                .get(m.slot_index)
+                .is_some_and(|s| s.encoding == SlotEncoding::JsonString);
+        if !ok {
+            return Err(L3Error::ValidationFailed(format!(
+                "media slot {} is not an increasing JSON string slot",
+                m.slot_index
+            )));
+        }
+        prev_media = Some(m.slot_index);
+    }
+    // Gemini caps the whole request at 20 MB when images go inline.
+    if artifact.provider == ProviderTarget::Gemini
+        && !artifact.media_slots.is_empty()
+        && artifact.wire_body.len() > GEMINI_MAX_INLINE_REQUEST_BYTES
+    {
+        return Err(L3Error::ValidationFailed(format!(
+            "Gemini request with inline images is {} bytes; the limit is {GEMINI_MAX_INLINE_REQUEST_BYTES}",
+            artifact.wire_body.len()
+        )));
+    }
+
     let mut accounted_segment_bytes = 0usize;
     for span in &lifted.spans {
         if span.wire_end < span.wire_start || span.wire_end > artifact.wire_body.len() {
@@ -2029,6 +2425,70 @@ pub fn validate_wire_artifact(artifact: &L3WireArtifact) -> Result<ValidationRep
         slot_count: artifact.envelope.slots.len(),
         cache_breakpoints_used: artifact.cache_breakpoints_used,
     })
+}
+
+/// Gemini's limit on a request that carries inline data.
+const GEMINI_MAX_INLINE_REQUEST_BYTES: usize = 20_000_000;
+
+/// Most image blocks one Anthropic request may carry (100 on models with a 200k-token
+/// window; the API rejects more).
+const ANTHROPIC_MAX_IMAGES: usize = 600;
+
+/// Checks an image block against each provider's shape. `allowed_mime` lists the MIME
+/// types the provider takes.
+fn check_image_mime(mime: Option<&str>, allowed: &[&str], what: &str) -> Result<(), L3Error> {
+    match mime {
+        Some(m) if allowed.contains(&m) => Ok(()),
+        other => Err(L3Error::ValidationFailed(format!(
+            "{what} has unsupported media type {other:?}"
+        ))),
+    }
+}
+
+fn check_image_url(url: Option<&str>, data_url_ok: bool, what: &str) -> Result<(), L3Error> {
+    let ok = match url {
+        Some(u) if u.starts_with("https://") => true,
+        Some(u) if data_url_ok => crate::media::parse_data_url(u).is_some_and(|(m, d)| {
+            crate::media::WIRE_IMAGE_MIME_TYPES.contains(&m) && !d.is_empty()
+        }),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(L3Error::ValidationFailed(format!(
+            "{what} must be an https:// URL{}",
+            if data_url_ok {
+                " or a base64 image data: URL"
+            } else {
+                ""
+            }
+        )))
+    }
+}
+
+/// Anthropic `image` block: base64 with an allowed `media_type` and data, or an https URL.
+fn validate_anthropic_image(block: &serde_json::Value) -> Result<(), L3Error> {
+    let src = &block["source"];
+    match src["type"].as_str() {
+        Some("base64") => {
+            check_image_mime(
+                src["media_type"].as_str(),
+                &crate::media::WIRE_IMAGE_MIME_TYPES,
+                "Anthropic image",
+            )?;
+            if src["data"].as_str().map_or(true, str::is_empty) {
+                return Err(L3Error::ValidationFailed(
+                    "Anthropic base64 image has no data".into(),
+                ));
+            }
+            Ok(())
+        }
+        Some("url") => check_image_url(src["url"].as_str(), false, "Anthropic image url"),
+        other => Err(L3Error::ValidationFailed(format!(
+            "Anthropic image source type {other:?} is not `base64` or `url`"
+        ))),
+    }
 }
 
 /// Counts Anthropic `cache_control` blocks ONLY at valid top-level provider breakpoint sites:
@@ -2176,6 +2636,72 @@ fn validate_alternating_roles(
     Ok(())
 }
 
+/// OpenAI message content: a string, or an array of text and image parts (Chat
+/// Completions `text` / `image_url`, Responses `input_text` / `input_image`), images only
+/// in user messages and (Responses) `function_call_output` items.
+fn validate_openai_content<'a>(
+    provider: ProviderTarget,
+    items: impl Iterator<Item = &'a serde_json::Value>,
+) -> Result<(), L3Error> {
+    let (text_type, image_type) = if provider == ProviderTarget::OpenAI {
+        ("text", "image_url")
+    } else {
+        ("input_text", "input_image")
+    };
+    for item in items {
+        let is_output = item["type"] == "function_call_output";
+        let field = if is_output { "output" } else { "content" };
+        let Some(parts) = item.get(field).and_then(|c| c.as_array()) else {
+            continue;
+        };
+        if is_output && provider == ProviderTarget::OpenAI {
+            return Err(L3Error::ValidationFailed(
+                "Chat Completions has no function_call_output items".into(),
+            ));
+        }
+        if parts.is_empty() {
+            return Err(L3Error::ValidationFailed(
+                "OpenAI content arrays must not be empty".into(),
+            ));
+        }
+        for part in parts {
+            let ty = part["type"].as_str().unwrap_or("");
+            if ty == text_type {
+                if part["text"].as_str().is_none() {
+                    return Err(L3Error::ValidationFailed(
+                        "OpenAI text part has no `text`".into(),
+                    ));
+                }
+            } else if ty == image_type {
+                if item["role"] != "user" && !is_output {
+                    return Err(L3Error::ValidationFailed(
+                        "OpenAI image parts may only appear in user messages and function call outputs".into(),
+                    ));
+                }
+                let (url, detail) = if provider == ProviderTarget::OpenAI {
+                    (&part["image_url"]["url"], &part["image_url"]["detail"])
+                } else {
+                    (&part["image_url"], &part["detail"])
+                };
+                check_image_url(url.as_str(), true, "OpenAI image url")?;
+                if !matches!(
+                    detail.as_str(),
+                    None | Some("low" | "high" | "auto" | "original")
+                ) {
+                    return Err(L3Error::ValidationFailed(format!(
+                        "OpenAI image detail {detail} is not low, high, auto or original"
+                    )));
+                }
+            } else {
+                return Err(L3Error::ValidationFailed(format!(
+                    "OpenAI content part type {ty:?} is not `{text_type}` or `{image_type}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_provider_json(
     provider: ProviderTarget,
     parsed: &serde_json::Value,
@@ -2253,6 +2779,7 @@ fn validate_provider_json(
                 "assistant",
                 "Anthropic",
             )?;
+            let mut image_count = 0usize;
             for msg in obj["messages"].as_array().into_iter().flatten() {
                 let content = msg
                     .get("content")
@@ -2263,7 +2790,40 @@ fn validate_provider_json(
                             "Anthropic message content must be a non-empty array".into(),
                         )
                     })?;
+                let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
                 for block in content {
+                    let nested = block
+                        .get("content")
+                        .and_then(|v| v.as_array())
+                        .filter(|_| block["type"] == "tool_result");
+                    let images = std::iter::once(block)
+                        .chain(nested.into_iter().flatten())
+                        .filter(|b| b["type"] == "image");
+                    for image in images {
+                        if role != "user" {
+                            return Err(L3Error::ValidationFailed(
+                                "Anthropic image blocks may only appear in user messages".into(),
+                            ));
+                        }
+                        validate_anthropic_image(image)?;
+                        image_count += 1;
+                    }
+                    if let Some(nested) = nested {
+                        for inner in nested {
+                            match inner["type"].as_str() {
+                                Some("image") => {}
+                                Some("text")
+                                    if inner["text"]
+                                        .as_str()
+                                        .is_some_and(|t| !t.trim().is_empty()) => {}
+                                _ => {
+                                    return Err(L3Error::ValidationFailed(
+                                        "Anthropic tool_result content holds only non-empty text and image blocks".into(),
+                                    ))
+                                }
+                            }
+                        }
+                    }
                     if block.get("type").and_then(|v| v.as_str()) == Some("tool_use")
                         && !block.get("input").is_some_and(|v| v.is_object())
                     {
@@ -2282,6 +2842,11 @@ fn validate_provider_json(
                         ));
                     }
                 }
+            }
+            if image_count > ANTHROPIC_MAX_IMAGES {
+                return Err(L3Error::ValidationFailed(format!(
+                    "Anthropic request carries {image_count} images; the limit is {ANTHROPIC_MAX_IMAGES}"
+                )));
             }
             let system_ok = match obj.get("system") {
                 Some(serde_json::Value::String(t)) => !t.trim().is_empty(),
@@ -2351,6 +2916,7 @@ fn validate_provider_json(
             {
                 return Err(L3Error::EmptyConversation);
             }
+            validate_openai_content(provider, obj[items_key].as_array().into_iter().flatten())?;
             if let Some(tools_val) = obj.get("tools") {
                 let tools = tools_val.as_array().ok_or_else(|| {
                     L3Error::ValidationFailed("OpenAI `tools` must be an array".into())
@@ -2414,14 +2980,44 @@ fn validate_provider_json(
             }
             validate_alternating_roles(obj.get("contents"), "role", "user", "model", "Gemini")?;
             for content in obj["contents"].as_array().into_iter().flatten() {
-                if content
+                let parts = content
                     .get("parts")
                     .and_then(|v| v.as_array())
-                    .map_or(true, Vec::is_empty)
-                {
-                    return Err(L3Error::ValidationFailed(
-                        "Gemini content entries must have non-empty `parts`".into(),
-                    ));
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| {
+                        L3Error::ValidationFailed(
+                            "Gemini content entries must have non-empty `parts`".into(),
+                        )
+                    })?;
+                for part in parts {
+                    let image = part.get("inlineData").or_else(|| part.get("fileData"));
+                    let Some(image) = image else { continue };
+                    if content["role"] != "user" {
+                        return Err(L3Error::ValidationFailed(
+                            "Gemini image parts may only appear in user contents".into(),
+                        ));
+                    }
+                    check_image_mime(
+                        image["mimeType"].as_str(),
+                        &[
+                            "image/png",
+                            "image/jpeg",
+                            "image/webp",
+                            "image/heic",
+                            "image/heif",
+                        ],
+                        "Gemini image part",
+                    )?;
+                    let payload = if part.get("inlineData").is_some() {
+                        image["data"].as_str()
+                    } else {
+                        image["fileUri"].as_str()
+                    };
+                    if payload.map_or(true, str::is_empty) {
+                        return Err(L3Error::ValidationFailed(
+                            "Gemini image part has no data or fileUri".into(),
+                        ));
+                    }
                 }
             }
             if let Some(tools_val) = obj.get("tools") {

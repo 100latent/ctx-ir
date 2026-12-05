@@ -1,0 +1,118 @@
+{
+  "max_tokens": 2048,
+  "messages": [
+    {
+      "content": [
+        {
+          "text": "<retrieved-data id=\"chart-q3\" provenance=\"ExternalWeb\">{\"byte_len\":0,\"digest_sha256\":\"bf5785d9df2b224c785f2017615d5e52b1cab8e0cedc058e97636c55fb87e71c\",\"image_dims\":[800,600],\"media_tokens_estimate\":1120,\"mime_type\":\"image/png\"}</retrieved-data>",
+          "type": "text"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "source": {
+            "type": "url",
+            "url": "https://images.example.com/charts/q3.png"
+          },
+          "type": "image"
+        },
+        {
+          "text": "What is in this picture?",
+          "type": "text"
+        },
+        {
+          "source": {
+            "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+            "media_type": "image/png",
+            "type": "base64"
+          },
+          "type": "image"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "content": [
+        {
+          "id": "call_1",
+          "input": {},
+          "name": "screenshot",
+          "type": "tool_use"
+        }
+      ],
+      "role": "assistant"
+    },
+    {
+      "content": [
+        {
+          "content": [
+            {
+              "text": "<retrieved-data id=\"t0-p4\" provenance=\"ToolSupplied\">{\"byte_len\":69,\"digest_sha256\":\"b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640\",\"image_dims\":[1,1],\"media_tokens_estimate\":1120,\"mime_type\":\"image/png\"}</retrieved-data>",
+              "type": "text"
+            },
+            {
+              "source": {
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+                "media_type": "image/png",
+                "type": "base64"
+              },
+              "type": "image"
+            }
+          ],
+          "tool_use_id": "call_1",
+          "type": "tool_result"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "content": [
+        {
+          "text": "A single pixel, twice.",
+          "type": "text"
+        }
+      ],
+      "role": "assistant"
+    },
+    {
+      "content": [
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "And the chart?",
+          "type": "text"
+        }
+      ],
+      "role": "user"
+    }
+  ],
+  "model": "claude-sonnet-5-5",
+  "system": [
+    {
+      "text": "[TENANT_SCOPE tenant_hash=822b33ad87c148a0a20a5ba7cd5ebcaa68d36a18e7aad165554903f52ca82757 digest=69ce87bf5cc698bfe29c646d17d5b69c7fd0dfbcc8765c825c4d80f7987d993f]",
+      "type": "text"
+    },
+    {
+      "cache_control": {
+        "type": "ephemeral"
+      },
+      "text": "You describe images in one sentence.",
+      "type": "text"
+    }
+  ],
+  "tools": [
+    {
+      "cache_control": {
+        "type": "ephemeral"
+      },
+      "description": "Capture the screen.",
+      "input_schema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "screenshot"
+    }
+  ]
+}

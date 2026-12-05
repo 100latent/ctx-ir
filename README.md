@@ -25,6 +25,7 @@ flowchart LR
 | `src/ifc.rs` | Finite product information-flow control lattice (`evaluate_ifc`, `project_atom`), `ToolDefinition` provenance gating, caveat enforcement, irreversible-action web taint stripping, blind-evaluation elision, and exhaustive Cartesian tests. |
 | `src/l1.rs` | Headroom deduction (`min(requested, context_window) - output_headroom - thinking_budget`), `MeasureOracle` / `FramingAwareOracle`, fail-closed required-unit checks, 4-way strictly monotonic integer water-filling, and narrow digest-verified boxes-and-glue. |
 | `src/l2.rs` | Explicit 6-zone prefix layout (`ToolCatalog -> TenantPolicy -> RolePlaybook -> FrozenFacts -> MissionMemory -> HistoryAndDeltas`), strict `TrustedDeterministic` gating on Zones 0–3, injective data escaping, chronological `TailEntry` `append_delta`, and IFC-enforced `compact_turns`. |
+| `src/media.rs` | Image payloads for `MediaRef` (`MediaSource::{Base64, Url}`), descriptor checks (digest, size, format, dimensions), and per-image token budgeting. |
 | `src/l3.rs` | Pure provider wire lowering (`Anthropic`, `OpenAI`, `OpenAiResponses`, `Gemini`) keeping untrusted Zone 4 / deltas out of `system`/`developer`/`systemInstruction`, invertible `EnvelopeTemplate` lens (`materialize()`, `lift_envelope()`), and `validate_wire_artifact()`. |
 
 ## Quickstart

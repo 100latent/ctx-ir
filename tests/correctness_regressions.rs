@@ -410,6 +410,7 @@ fn redaction_strips_attacker_text_from_every_model_visible_field() {
                 byte_len: 10,
                 image_dims: None,
                 media_tokens_estimate: 10,
+                source: None,
             },
         ),
     ];
