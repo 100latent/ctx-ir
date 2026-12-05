@@ -84,6 +84,7 @@ pub mod l2;
 pub mod l3;
 pub mod profile;
 pub mod receipt;
+pub mod tokens;
 
 use l0::L0ContextInput;
 use l1::{compile_l0_to_l1, CompileError, MeasureOracle};
@@ -227,6 +228,9 @@ impl MeasureOracle for ReservingOracle<'_> {
         self.inner
             .measure_fixed_overhead(target)
             .saturating_add(self.reserved)
+    }
+    fn measure_tool_catalog(&self, target: &l0::TargetModelSpec, tool_count: usize) -> u32 {
+        self.inner.measure_tool_catalog(target, tool_count)
     }
     fn measure_wire(&self, wire_body: &[u8]) -> u32 {
         self.inner.measure_wire(wire_body)

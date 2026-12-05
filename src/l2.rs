@@ -430,7 +430,7 @@ pub fn escape_marked_data(unit_id: &str, provenance: ProvenanceOrigin, payload: 
     )
 }
 
-fn render_atom_payload(atom: &ContentAtom) -> Result<(String, bool), CompileError> {
+pub(crate) fn render_atom_payload(atom: &ContentAtom) -> Result<(String, bool), CompileError> {
     match atom {
         ContentAtom::Text(s) => Ok((s.clone(), false)),
         ContentAtom::TypedJson(v) => Ok((canonicalize_json_value(v)?, true)),
@@ -602,7 +602,8 @@ fn measure_prefix_tokens(
     z4: &[DataSegment],
     oracle: &dyn MeasureOracle,
 ) -> Result<u32, CompileError> {
-    let mut total = u64::from(oracle.measure_fixed_overhead(target));
+    let mut total = u64::from(oracle.measure_fixed_overhead(target))
+        + u64::from(oracle.measure_tool_catalog(target, z0.len()));
     for t in z0 {
         let atom = ContentAtom::Text(t.tool.description.clone());
         total = total
