@@ -16,6 +16,12 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::Arc;
+
+use crate::l2::{escape_marked_data, escape_xml_text, render_atom_payload};
+use crate::tokens::{
+    count_wire_body, HeuristicCounter, ScaledCounter, TokenCounter, TokenizerProfile, WireFraming,
+};
 
 /// Compilation errors across L0 -> L1 -> L2.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,93 +103,145 @@ pub trait MeasureOracle {
     fn measure_turn(&self, turn: &TurnGroup) -> u32;
     fn measure_fixed_overhead(&self, target: &TargetModelSpec) -> u32;
 
+    /// Tokens a provider adds once when the request defines `tool_count` tools (beyond
+    /// each tool's own `measure_unit` cost), such as Anthropic's tool-use system prompt.
+    /// The default is 0.
+    fn measure_tool_catalog(&self, _target: &TargetModelSpec, _tool_count: usize) -> u32 {
+        0
+    }
+
     /// Measures a final lowered provider request body. Used after L3 lowering to check the
     /// request that will actually be sent against the usable input budget, so per-unit
     /// estimates (IDs, escaping, wrappers, JSON framing) cannot drift past it unnoticed.
-    /// The default assumes 4 bytes per token; override it with a real tokenizer count.
+    /// The default assumes 4 bytes per token; `FramingAwareOracle` counts decoded
+    /// content with its `TokenCounter` instead.
     fn measure_wire(&self, wire_body: &[u8]) -> u32 {
         u32::try_from((wire_body.len() as u64).div_ceil(4)).unwrap_or(u32::MAX)
     }
 }
 
-/// Default deterministic framing-aware token estimator accounting for serialized tools,
-/// tool-call arguments, escaping expansion, and tenant isolation header overhead.
-#[derive(Clone, Debug)]
+/// Default deterministic framing-aware token estimator. It renders each unit the way L2
+/// does (XML escaping, canonical JSON, the `<retrieved-data>` wrapper), counts the text
+/// with a [`TokenCounter`], and adds provider framing from [`WireFraming`].
+///
+/// Pick the provider with [`FramingAwareOracle::for_target`] or
+/// [`FramingAwareOracle::for_provider`]; `Default` uses the conservative profile (the
+/// highest rates of every provider). Plug in an exact tokenizer with
+/// [`FramingAwareOracle::with_counter`].
+#[derive(Clone)]
 pub struct FramingAwareOracle {
-    pub bytes_per_token: u32,
+    pub counter: Arc<dyn TokenCounter>,
+    pub framing: WireFraming,
     pub per_unit_framing_tokens: u32,
     pub per_turn_framing_tokens: u32,
     pub base_envelope_tokens: u32,
 }
 
+impl fmt::Debug for FramingAwareOracle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FramingAwareOracle")
+            .field("counter", &self.counter.name())
+            .field("framing", &self.framing)
+            .field("per_unit_framing_tokens", &self.per_unit_framing_tokens)
+            .field("per_turn_framing_tokens", &self.per_turn_framing_tokens)
+            .field("base_envelope_tokens", &self.base_envelope_tokens)
+            .finish()
+    }
+}
+
 impl Default for FramingAwareOracle {
     fn default() -> Self {
+        Self::with_counter(
+            Arc::new(HeuristicCounter::new(TokenizerProfile::Conservative)),
+            WireFraming::conservative(),
+        )
+    }
+}
+
+/// Stand-in for the unit ID in a `<retrieved-data id=...>` wrapper (the real ID is not
+/// passed to `measure_unit`): the length of an opaque handle. A longer ID is caught by
+/// `measure_wire` on the final request.
+const WRAPPER_ID_PLACEHOLDER: &str = "h-0123456789abcdef0123456789abcdef";
+
+impl FramingAwareOracle {
+    /// An oracle tuned for `target`'s provider.
+    pub fn for_target(target: &TargetModelSpec) -> Self {
+        Self::for_provider(target.provider)
+    }
+
+    /// An oracle tuned for `provider`, using the built-in [`HeuristicCounter`].
+    pub fn for_provider(provider: ProviderTarget) -> Self {
+        Self::with_counter(
+            Arc::new(HeuristicCounter::new(TokenizerProfile::for_provider(
+                provider,
+            ))),
+            WireFraming::for_provider(provider),
+        )
+    }
+
+    /// An oracle with a caller-supplied counter, such as an exact tokenizer.
+    pub fn with_counter(counter: Arc<dyn TokenCounter>, framing: WireFraming) -> Self {
         Self {
-            bytes_per_token: 4,
+            counter,
+            framing,
             per_unit_framing_tokens: 12,
             per_turn_framing_tokens: 8,
             base_envelope_tokens: 64,
         }
     }
-}
 
-impl FramingAwareOracle {
-    fn bytes_to_tokens(&self, bytes: u64) -> u32 {
-        let div = u64::from(self.bytes_per_token.max(1));
-        u32::try_from(bytes.div_ceil(div)).unwrap_or(u32::MAX)
-    }
-
-    /// Bytes `text` takes on the wire after XML text escaping (for `<retrieved-data>`
-    /// bodies) and then JSON string escaping. An upper bound for text that is not wrapped.
-    fn escaped_bytes(text: &str) -> u64 {
-        text.chars()
-            .map(|ch| match ch {
-                '&' => 5,
-                '<' | '>' => 4,
-                '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0C}' => 2,
-                c if (c as u32) < 0x20 => 6,
-                c => c.len_utf8() as u64,
-            })
-            .sum()
-    }
-
-    fn atom_bytes(atom: &ContentAtom) -> u64 {
-        match atom {
-            ContentAtom::Text(s) => Self::escaped_bytes(s),
-            ContentAtom::TypedJson(v) => canonicalize_json_value(v)
-                .map(|c| Self::escaped_bytes(&c))
-                .unwrap_or(u64::MAX / 4),
-            ContentAtom::Fact(fb) => {
-                let meta_len = canonicalize_json_value(&fb.metadata)
-                    .map(|c| c.len() as u64)
-                    .unwrap_or(128);
-                // Facts are rendered as escaped JSON, so every key and quote costs bytes.
-                (Self::escaped_bytes(&fb.fact_id))
-                    .saturating_add(Self::escaped_bytes(&fb.statement))
-                    .saturating_add(meta_len.saturating_mul(2))
-                    .saturating_add(96)
-            }
-            // A media reference renders as a JSON descriptor (MIME type, digest, size,
-            // dimensions) inside a wrapper.
-            ContentAtom::MediaRef { .. } => 192,
-            ContentAtom::DigestOnlyRef {
-                digest_sha256,
-                summary_hint,
-                ..
-            } => (digest_sha256.len() as u64)
-                .saturating_add(summary_hint.as_ref().map_or(0, String::len) as u64)
-                .saturating_add(32),
+    /// This oracle with every count scaled by `permille` (1000 = unchanged), rounding
+    /// up: text counts through a [`ScaledCounter`], and every framing constant. Use it to
+    /// correct the estimate from the input tokens a provider reports, with
+    /// [`calibration_permille`](crate::tokens::calibration_permille)`(measure_wire(body),
+    /// usage.input_tokens)`. Keep the largest ratio seen so the budget stays an upper bound.
+    pub fn scaled(&self, permille: u32) -> Self {
+        let k = |n: u32| {
+            u32::try_from((u64::from(n) * u64::from(permille)).div_ceil(1_000)).unwrap_or(u32::MAX)
+        };
+        Self {
+            counter: Arc::new(ScaledCounter::new(self.counter.clone(), permille)),
+            framing: WireFraming {
+                per_request: k(self.framing.per_request),
+                per_message: k(self.framing.per_message),
+                tools_present: k(self.framing.tools_present),
+                per_tool: k(self.framing.per_tool),
+                per_key: k(self.framing.per_key),
+            },
+            per_unit_framing_tokens: k(self.per_unit_framing_tokens),
+            per_turn_framing_tokens: k(self.per_turn_framing_tokens),
+            base_envelope_tokens: k(self.base_envelope_tokens),
         }
     }
 
-    fn tool_bytes(tool: &ToolDefinition) -> u64 {
-        let schema_len = canonicalize_json_value(&tool.input_schema)
-            .map(|c| c.len() as u64)
-            .unwrap_or(u64::MAX / 4);
-        (tool.name.len() as u64)
-            .saturating_add(tool.description.len() as u64)
-            .saturating_add(schema_len)
-            .saturating_add(32)
+    fn count(&self, text: &str) -> u64 {
+        self.counter.count_text(text)
+    }
+
+    /// Tokens for an atom as L2 renders it, XML-escaped as if it lands in a
+    /// `<retrieved-data>` body (escaping only adds, so this is an upper bound for units
+    /// that are not wrapped).
+    fn atom_tokens(&self, atom: &ContentAtom) -> u64 {
+        match render_atom_payload(atom) {
+            Ok((payload, _)) => self.count(&escape_xml_text(&payload)),
+            Err(_) => u64::from(u32::MAX),
+        }
+    }
+
+    fn tool_tokens(&self, tool: &ToolDefinition) -> u64 {
+        let schema = canonicalize_json_value(&tool.input_schema)
+            .map(|c| self.count(&c))
+            .unwrap_or(u64::from(u32::MAX));
+        self.count(&tool.name)
+            .saturating_add(self.count(&tool.description))
+            .saturating_add(schema)
+            .saturating_add(u64::from(self.framing.per_tool))
+    }
+
+    fn wrapper_tokens(&self) -> u64 {
+        self.count(&format!(
+            "<retrieved-data id=\"{WRAPPER_ID_PLACEHOLDER}\" provenance=\"ExternalWeb\"></retrieved-data>"
+        ))
     }
 }
 
@@ -193,26 +251,22 @@ impl MeasureOracle for FramingAwareOracle {
         atom: &ContentAtom,
         display_name: &str,
         tool: Option<&ToolDefinition>,
-        provenance: ProvenanceOrigin,
+        _provenance: ProvenanceOrigin,
     ) -> u32 {
         // Images are billed per image, not by their bytes (see `crate::media`).
         let media_extra = u64::from(crate::media::billed_media_tokens(atom));
-        let mut raw_bytes = Self::atom_bytes(atom).saturating_add(display_name.len() as u64);
-        if let Some(t) = tool {
-            raw_bytes = raw_bytes.saturating_add(Self::tool_bytes(t));
+        let mut tokens = self
+            .atom_tokens(atom)
+            .saturating_add(self.count(display_name));
+        match tool {
+            Some(t) => tokens = tokens.saturating_add(self.tool_tokens(t)),
+            // Any non-tool unit can land in Zone 4 inside a `<retrieved-data>` wrapper
+            // (trusted units with a data authority go there too), so always pay for the
+            // wrapper and its opaque ID.
+            None => tokens = tokens.saturating_add(self.wrapper_tokens()),
         }
-        // Any non-tool unit can land in Zone 4 inside a `<retrieved-data>` wrapper (trusted
-        // units with a data authority go there too), so always pay for the wrapper and its
-        // opaque ID; escaping is already counted in `atom_bytes`.
-        if tool.is_none() {
-            raw_bytes = raw_bytes.saturating_add(80);
-            if provenance != ProvenanceOrigin::TrustedDeterministic {
-                raw_bytes = raw_bytes.saturating_add(raw_bytes / 20);
-            }
-        }
-        let payload_tokens = u64::from(self.bytes_to_tokens(raw_bytes));
         let total = u64::from(self.per_unit_framing_tokens)
-            .saturating_add(payload_tokens)
+            .saturating_add(tokens)
             .saturating_add(media_extra);
         u32::try_from(total).unwrap_or(u32::MAX)
     }
@@ -220,45 +274,84 @@ impl MeasureOracle for FramingAwareOracle {
     fn measure_turn(&self, turn: &TurnGroup) -> u32 {
         let mut total = u64::from(self.per_turn_framing_tokens);
         for part in &turn.parts {
-            let role_bytes: u64 = match &part.role {
-                TurnPartRole::UserText | TurnPartRole::AssistantText => 16,
-                TurnPartRole::AssistantReasoning { signature, .. } => {
-                    32 + signature.as_ref().map_or(0, |s| s.len() as u64)
-                }
+            let role_tokens: u64 = match &part.role {
+                TurnPartRole::UserText | TurnPartRole::AssistantText => 0,
+                // Signatures are opaque: not billed by Anthropic or Gemini, but OpenAI
+                // encrypted reasoning items may be, so count them by bytes.
+                TurnPartRole::AssistantReasoning { signature, .. } => signature
+                    .as_ref()
+                    .map_or(0, |s| (s.len() as u64).div_ceil(4)),
                 TurnPartRole::AssistantToolUse {
                     call_id,
                     tool_name,
                     arguments,
                 } => {
-                    let arg_len = canonicalize_json_value(arguments)
-                        .map(|c| c.len() as u64)
-                        .unwrap_or(u64::MAX / 4);
-                    (call_id.len() as u64)
-                        .saturating_add(tool_name.len() as u64)
-                        .saturating_add(arg_len)
-                        .saturating_add(32)
+                    let args = canonicalize_json_value(arguments)
+                        .map(|c| self.count(&c))
+                        .unwrap_or(u64::from(u32::MAX));
+                    self.count(call_id)
+                        .saturating_add(self.count(tool_name))
+                        .saturating_add(args)
+                        .saturating_add(8)
                 }
                 TurnPartRole::ToolResult {
                     call_id, tool_name, ..
-                } => (call_id.len() as u64)
-                    .saturating_add(tool_name.len() as u64)
-                    .saturating_add(48),
+                } => self
+                    .count(call_id)
+                    .saturating_add(self.count(tool_name))
+                    .saturating_add(8),
             };
-            let part_cost =
-                u64::from(self.measure_unit(&part.atom, &part.id, None, part.label.provenance))
-                    .saturating_add(u64::from(self.bytes_to_tokens(role_bytes)));
+            // Render the part the way L2 lowers it: tool results and web/tool-supplied
+            // text are escaped into a `<retrieved-data>` wrapper, the rest goes as is.
+            let content_tokens = match render_atom_payload(&part.atom) {
+                Ok((payload, _)) => {
+                    let wrapped = matches!(part.role, TurnPartRole::ToolResult { .. })
+                        || (!matches!(part.role, TurnPartRole::AssistantReasoning { .. })
+                            && matches!(
+                                part.label.provenance,
+                                ProvenanceOrigin::ExternalWeb | ProvenanceOrigin::ToolSupplied
+                            ));
+                    if wrapped {
+                        self.count(&escape_marked_data(
+                            &part.id,
+                            part.label.provenance,
+                            &payload,
+                        ))
+                    } else {
+                        self.count(&payload)
+                    }
+                }
+                Err(_) => u64::from(u32::MAX),
+            };
+            let media_extra = u64::from(crate::media::billed_media_tokens(&part.atom));
+            let part_cost = u64::from(self.per_unit_framing_tokens)
+                .saturating_add(u64::from(self.framing.per_message))
+                .saturating_add(content_tokens)
+                .saturating_add(media_extra)
+                .saturating_add(role_tokens);
             total = total.saturating_add(part_cost);
         }
         u32::try_from(total).unwrap_or(u32::MAX)
     }
 
     fn measure_fixed_overhead(&self, target: &TargetModelSpec) -> u32 {
-        let header_tokens = self.bytes_to_tokens(128 + target.model_id.len() as u64);
-        self.base_envelope_tokens.saturating_add(header_tokens)
+        let total = u64::from(self.base_envelope_tokens)
+            .saturating_add(u64::from(self.framing.per_request))
+            .saturating_add(self.count(&target.model_id));
+        u32::try_from(total).unwrap_or(u32::MAX)
+    }
+
+    fn measure_tool_catalog(&self, _target: &TargetModelSpec, tool_count: usize) -> u32 {
+        if tool_count == 0 {
+            0
+        } else {
+            self.framing.tools_present
+        }
     }
 
     fn measure_wire(&self, wire_body: &[u8]) -> u32 {
-        self.bytes_to_tokens(wire_body.len() as u64)
+        let n = count_wire_body(self.counter.as_ref(), &self.framing, wire_body);
+        u32::try_from(n).unwrap_or(u32::MAX)
     }
 }
 
@@ -687,7 +780,14 @@ pub fn compile_l0_to_l1(
     validate_l0_input(input)?;
     input.context_profile.validate()?;
     let usable_input_budget = compute_usable_budget(&input.target_model)?;
-    let fixed_overhead = oracle.measure_fixed_overhead(&input.target_model);
+    let tool_count = input
+        .units
+        .iter()
+        .filter(|u| u.tool_definition.is_some())
+        .count();
+    let fixed_overhead = oracle
+        .measure_fixed_overhead(&input.target_model)
+        .saturating_add(oracle.measure_tool_catalog(&input.target_model, tool_count));
 
     let mut attempt_taint = SecurityLabel::bottom();
     let mut mandatory_units = Vec::new();

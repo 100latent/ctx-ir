@@ -1,0 +1,183 @@
+{
+ "sources": {
+  "openai": "tiktoken o200k_base",
+  "gemini": "gemma3_cleaned_262144_v2.spiece.model (sentencepiece, no BOS)",
+  "anthropic": "/v1/messages/count_tokens, model claude-opus-4-7, minus the framing of a one-token message"
+ },
+ "samples": [
+  {
+   "name": "english_prose",
+   "text": "The committee met on Tuesday to review the quarterly results. Revenue grew faster than expected, driven mostly by the new subscription tier, while costs stayed flat because the migration to the shared cluster finished early. Two members asked whether the growth would hold through the holiday season; the finance lead said the forecast already assumed a modest slowdown in December and a recovery in January. The meeting closed with a decision to revisit pricing in the spring, after the customer survey comes back.",
+   "openai": 91,
+   "gemini": 91
+  },
+  {
+   "name": "english_technical",
+   "text": "To rotate the signing key without downtime, publish the new public key to the JWKS endpoint first and wait at least one cache lifetime (the default is 15 minutes) before switching the signer. Verifiers fetch the key set lazily, so a token signed with an unknown `kid` triggers a refresh; rate-limit that refresh to avoid a thundering herd. Keep the old key published until every token it signed has expired, then remove it in a second deploy.",
+   "openai": 95,
+   "gemini": 96
+  },
+  {
+   "name": "agent_system_prompt",
+   "text": "You are a careful research agent. Cite every source with its URL. Prefer primary sources over summaries. When a tool returns an error, read the message, fix the arguments, and retry at most twice before asking the user. Never invent numbers: if a figure is missing, say so. Answer in Markdown with short headings, and put any table you produce in GitHub-flavoured Markdown.",
+   "openai": 79,
+   "gemini": 78
+  },
+  {
+   "name": "markdown_doc",
+   "text": "# Release checklist\n\n## Before tagging\n\n- [ ] `cargo fmt --all -- --check` passes\n- [ ] `cargo clippy --all-targets -- -D warnings` is clean\n- [ ] CHANGELOG has an entry under **[Unreleased]**\n\n## Tagging\n\n1. Bump `version` in `Cargo.toml` (see [SemVer](https://semver.org/)).\n2. Run `git tag -s v0.2.0 -m \"v0.2.0\"`.\n3. Push the tag: `git push origin v0.2.0`.\n\n> **Note:** crates.io publishes are permanent; yanking does not delete.\n\n| Step | Owner | ETA |\n|---|---|---|\n| Tag | release bot | 5 min |\n| Publish | maintainer | 10 min |\n",
+   "openai": 178,
+   "gemini": 187
+  },
+  {
+   "name": "rust_code",
+   "text": "use std::collections::HashMap;\n\n/// Groups items by key, keeping insertion order within each group.\npub fn group_by<K, V, F>(items: Vec<V>, mut key: F) -> HashMap<K, Vec<V>>\nwhere\n    K: std::hash::Hash + Eq,\n    F: FnMut(&V) -> K,\n{\n    let mut out: HashMap<K, Vec<V>> = HashMap::with_capacity(items.len());\n    for item in items {\n        out.entry(key(&item)).or_default().push(item);\n    }\n    out\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn groups_even_and_odd() {\n        let g = group_by(vec![1, 2, 3, 4, 5], |n| n % 2 == 0);\n        assert_eq!(g[&true], vec![2, 4]);\n        assert_eq!(g[&false], vec![1, 3, 5]);\n    }\n}\n",
+   "openai": 214,
+   "gemini": 251
+  },
+  {
+   "name": "python_code",
+   "text": "import asyncio\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass RateLimiter:\n    rate: float\n    burst: int = 10\n    _tokens: float = field(init=False)\n    _last: float = field(init=False, default=0.0)\n\n    def __post_init__(self) -> None:\n        self._tokens = float(self.burst)\n\n    async def acquire(self) -> None:\n        loop = asyncio.get_running_loop()\n        while True:\n            now = loop.time()\n            self._tokens = min(self.burst, self._tokens + (now - self._last) * self.rate)\n            self._last = now\n            if self._tokens >= 1:\n                self._tokens -= 1\n                return\n            await asyncio.sleep((1 - self._tokens) / self.rate)\n",
+   "openai": 173,
+   "gemini": 203
+  },
+  {
+   "name": "typescript_code",
+   "text": "export interface Page<T> {\n  items: T[];\n  nextCursor?: string;\n}\n\nexport async function* paginate<T>(\n  fetchPage: (cursor?: string) => Promise<Page<T>>,\n): AsyncGenerator<T, void, undefined> {\n  let cursor: string | undefined;\n  do {\n    const page = await fetchPage(cursor);\n    for (const item of page.items) yield item;\n    cursor = page.nextCursor;\n  } while (cursor !== undefined);\n}\n\nconst users = await Array.fromAsync(paginate((c) => api.listUsers({ cursor: c, limit: 100 })));\nconsole.log(`fetched ${users.length} users`);\n",
+   "openai": 136,
+   "gemini": 164
+  },
+  {
+   "name": "yaml_config",
+   "text": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ingest-worker\n  labels:\n    app: ingest\n    tier: backend\nspec:\n  replicas: 3\n  selector:\n    matchLabels:\n      app: ingest\n  template:\n    metadata:\n      labels:\n        app: ingest\n    spec:\n      containers:\n        - name: worker\n          image: registry.example.com/ingest:1.14.2\n          resources:\n            limits:\n              cpu: \"2\"\n              memory: 4Gi\n          env:\n            - name: BATCH_SIZE\n              value: \"64\"\n            - name: RETRY_ON_CONFLICT\n              value: \"true\"\n",
+   "openai": 146,
+   "gemini": 170
+  },
+  {
+   "name": "json_tool_result_entities",
+   "text": "{\"rows\": [{\"id\": \"row-0\", \"html\": \"<td class=\\\"c0\\\">a &amp; b &lt; 0</td>\", \"score\": 0, \"active\": true}, {\"id\": \"row-1\", \"html\": \"<td class=\\\"c1\\\">a &amp; b &lt; 1</td>\", \"score\": 7, \"active\": false}, {\"id\": \"row-2\", \"html\": \"<td class=\\\"c2\\\">a &amp; b &lt; 2</td>\", \"score\": 14, \"active\": false}, {\"id\": \"row-3\", \"html\": \"<td class=\\\"c3\\\">a &amp; b &lt; 3</td>\", \"score\": 21, \"active\": true}, {\"id\": \"row-4\", \"html\": \"<td class=\\\"c4\\\">a &amp; b &lt; 4</td>\", \"score\": 28, \"active\": false}, {\"id\": \"row-5\", \"html\": \"<td class=\\\"c5\\\">a &amp; b &lt; 5</td>\", \"score\": 35, \"active\": false}, {\"id\": \"row-6\", \"html\": \"<td class=\\\"c6\\\">a &amp; b &lt; 6</td>\", \"score\": 42, \"active\": true}, {\"id\": \"row-7\", \"html\": \"<td class=\\\"c7\\\">a &amp; b &lt; 7</td>\", \"score\": 49, \"active\": false}, {\"id\": \"row-8\", \"html\": \"<td class=\\\"c8\\\">a &amp; b &lt; 8</td>\", \"score\": 56, \"active\": false}, {\"id\": \"row-9\", \"html\": \"<td class=\\\"c9\\\">a &amp; b &lt; 9</td>\", \"score\": 63, \"active\": true}, {\"id\": \"row-10\", \"html\": \"<td class=\\\"c10\\\">a &amp; b &lt; 10</td>\", \"score\": 70, \"active\": false}, {\"id\": \"row-11\", \"html\": \"<td class=\\\"c11\\\">a &amp; b &lt; 11</td>\", \"score\": 77, \"active\": false}, {\"id\": \"row-12\", \"html\": \"<td class=\\\"c12\\\">a &amp; b &lt; 12</td>\", \"score\": 84, \"active\": true}, {\"id\": \"row-13\", \"html\": \"<td class=\\\"c13\\\">a &amp; b &lt; 13</td>\", \"score\": 91, \"active\": false}, {\"id\": \"row-14\", \"html\": \"<td class=\\\"c14\\\">a &amp; b &lt; 14</td>\", \"score\": 98, \"active\": false}, {\"id\": \"row-15\", \"html\": \"<td class=\\\"c15\\\">a &amp; b &lt; 15</td>\", \"score\": 105, \"active\": true}, {\"id\": \"row-16\", \"html\": \"<td class=\\\"c16\\\">a &amp; b &lt; 16</td>\", \"score\": 112, \"active\": false}, {\"id\": \"row-17\", \"html\": \"<td class=\\\"c17\\\">a &amp; b &lt; 17</td>\", \"score\": 119, \"active\": false}, {\"id\": \"row-18\", \"html\": \"<td class=\\\"c18\\\">a &amp; b &lt; 18</td>\", \"score\": 126, \"active\": true}, {\"id\": \"row-19\", \"html\": \"<td class=\\\"c19\\\">a &amp; b &lt; 19</td>\", \"score\": 133, \"active\": false}, {\"id\": \"row-20\", \"html\": \"<td class=\\\"c20\\\">a &amp; b &lt; 20</td>\", \"score\": 140, \"active\": false}, {\"id\": \"row-21\", \"html\": \"<td class=\\\"c21\\\">a &amp; b &lt; 21</td>\", \"score\": 147, \"active\": true}, {\"id\": \"row-22\", \"html\": \"<td class=\\\"c22\\\">a &amp; b &lt; 22</td>\", \"score\": 154, \"active\": false}, {\"id\": \"row-23\", \"html\": \"<td class=\\\"c23\\\">a &amp; b &lt; 23</td>\", \"score\": 161, \"active\": false}, {\"id\": \"row-24\", \"html\": \"<td class=\\\"c24\\\">a &amp; b &lt; 24</td>\", \"score\": 168, \"active\": true}, {\"id\": \"row-25\", \"html\": \"<td class=\\\"c25\\\">a &amp; b &lt; 25</td>\", \"score\": 175, \"active\": false}, {\"id\": \"row-26\", \"html\": \"<td class=\\\"c26\\\">a &amp; b &lt; 26</td>\", \"score\": 182, \"active\": false}, {\"id\": \"row-27\", \"html\": \"<td class=\\\"c27\\\">a &amp; b &lt; 27</td>\", \"score\": 189, \"active\": true}, {\"id\": \"row-28\", \"html\": \"<td class=\\\"c28\\\">a &amp; b &lt; 28</td>\", \"score\": 196, \"active\": false}, {\"id\": \"row-29\", \"html\": \"<td class=\\\"c29\\\">a &amp; b &lt; 29</td>\", \"score\": 203, \"active\": false}]}",
+   "openai": 1264,
+   "gemini": 1336
+  },
+  {
+   "name": "json_search_results_pretty",
+   "text": "{\n  \"results\": [\n    {\n      \"url\": \"https://docs.example.com/guides/section-0/page-0.html\",\n      \"title\": \"Configuring the ingestion pipeline, part 0\",\n      \"snippet\": \"Set <code>batch_size</code> to at least 64 &amp; enable &quot;retry_on_conflict&quot; for writes over 1&nbsp;MB.\",\n      \"published\": \"2026-01-10T08:00:00Z\"\n    },\n    {\n      \"url\": \"https://docs.example.com/guides/section-1/page-13.html\",\n      \"title\": \"Configuring the ingestion pipeline, part 1\",\n      \"snippet\": \"Set <code>batch_size</code> to at least 64 &amp; enable &quot;retry_on_conflict&quot; for writes over 1&nbsp;MB.\",\n      \"published\": \"2026-02-11T08:04:00Z\"\n    },\n    {\n      \"url\": \"https://docs.example.com/guides/section-2/page-26.html\",\n      \"title\": \"Configuring the ingestion pipeline, part 2\",\n      \"snippet\": \"Set <code>batch_size</code> to at least 64 &amp; enable &quot;retry_on_conflict&quot; for writes over 1&nbsp;MB.\",\n      \"published\": \"2026-03-12T08:08:00Z\"\n    },\n    {\n      \"url\": \"https://docs.example.com/guides/section-3/page-39.html\",\n      \"title\": \"Configuring the ingestion pipeline, part 3\",\n      \"snippet\": \"Set <code>batch_size</code> to at least 64 &amp; enable &quot;retry_on_conflict&quot; for writes over 1&nbsp;MB.\",\n      \"published\": \"2026-04-13T08:12:00Z\"\n    },\n    {\n      \"url\": \"https://docs.example.com/guides/section-4/page-52.html\",\n      \"title\": \"Configuring the ingestion pipeline, part 4\",\n      \"snippet\": \"Set <code>batch_size</code> to at least 64 &amp; enable &quot;retry_on_conflict&quot; for writes over 1&nbsp;MB.\",\n      \"published\": \"2026-05-14T08:16:00Z\"\n    },\n    {\n      \"url\": \"https://docs.example.com/guides/section-5/page-65.html\",\n      \"title\": \"Configuring the ingestion pipeline, part 5\",\n      \"snippet\": \"Set <code>batch_size</code> to at least 64 &amp; enable &quot;retry_on_conflict&quot; for writes over 1&nbsp;MB.\",\n      \"published\": \"2026-06-15T08:20:00Z\"\n    },\n    {\n      \"url\": \"https://docs.example.com/guides/section-6/page-78.html\",\n      \"title\": \"Configuring the ingestion pipeline, part 6\",\n      \"snippet\": \"Set <code>batch_size</code> to at least 64 &amp; enable &quot;retry_on_conflict&quot; for writes over 1&nbsp;MB.\",\n      \"published\": \"2026-07-16T08:24:00Z\"\n    },\n    {\n      \"url\": \"https://docs.example.com/guides/section-7/page-91.html\",\n      \"title\": \"Configuring the ingestion pipeline, part 7\",\n      \"snippet\": \"Set <code>batch_size</code> to at least 64 &amp; enable &quot;retry_on_conflict&quot; for writes over 1&nbsp;MB.\",\n      \"published\": \"2026-08-17T08:28:00Z\"\n    },\n    {\n      \"url\": \"https://docs.example.com/guides/section-8/page-104.html\",\n      \"title\": \"Configuring the ingestion pipeline, part 8\",\n      \"snippet\": \"Set <code>batch_size</code> to at least 64 &amp; enable &quot;retry_on_conflict&quot; for writes over 1&nbsp;MB.\",\n      \"published\": \"2026-09-18T08:32:00Z\"\n    },\n    {\n      \"url\": \"https://docs.example.com/guides/section-9/page-117.html\",\n      \"title\": \"Configuring the ingestion pipeline, part 9\",\n      \"snippet\": \"Set <code>batch_size</code> to at least 64 &amp; enable &quot;retry_on_conflict&quot; for writes over 1&nbsp;MB.\",\n      \"published\": \"2026-01-19T08:36:00Z\"\n    },\n    {\n      \"url\": \"https://docs.example.com/guides/section-10/page-130.html\",\n      \"title\": \"Configuring the ingestion pipeline, part 10\",\n      \"snippet\": \"Set <code>batch_size</code> to at least 64 &amp; enable &quot;retry_on_conflict&quot; for writes over 1&nbsp;MB.\",\n      \"published\": \"2026-02-20T08:40:00Z\"\n    },\n    {\n      \"url\": \"https://docs.example.com/guides/section-11/page-143.html\",\n      \"title\": \"Configuring the ingestion pipeline, part 11\",\n      \"snippet\": \"Set <code>batch_size</code> to at least 64 &amp; enable &quot;retry_on_conflict&quot; for writes over 1&nbsp;MB.\",\n      \"published\": \"2026-03-21T08:44:00Z\"\n    }\n  ],\n  \"total\": 1284,\n  \"took_ms\": 37\n}",
+   "openai": 1238,
+   "gemini": 1480
+  },
+  {
+   "name": "csv_numbers",
+   "text": "date,region,sku,units,unit_price,revenue\n2026-11-01,us-east,SKU-10000,3,4.99,14.97\n2026-11-02,eu-west,SKU-10097,40,7.49,299.60\n2026-11-03,ap-south,SKU-10194,77,9.99,769.23\n2026-11-04,us-east,SKU-10291,114,12.49,1423.86\n2026-11-05,eu-west,SKU-10388,151,14.99,2263.49\n2026-11-06,ap-south,SKU-10485,188,17.49,3288.12\n2026-11-07,us-east,SKU-10582,14,19.99,279.86\n2026-11-08,eu-west,SKU-10679,51,4.99,254.49\n2026-11-09,ap-south,SKU-10776,88,7.49,659.12\n2026-11-10,us-east,SKU-10873,125,9.99,1248.75\n2026-11-11,eu-west,SKU-10970,162,12.49,2023.38\n2026-11-12,ap-south,SKU-11067,199,14.99,2983.01\n2026-11-13,us-east,SKU-11164,25,17.49,437.25\n2026-11-14,eu-west,SKU-11261,62,19.99,1239.38\n2026-11-15,ap-south,SKU-11358,99,4.99,494.01\n2026-11-16,us-east,SKU-11455,136,7.49,1018.64\n2026-11-17,eu-west,SKU-11552,173,9.99,1728.27\n2026-11-18,ap-south,SKU-11649,210,12.49,2622.90\n2026-11-19,us-east,SKU-11746,36,14.99,539.64\n2026-11-20,eu-west,SKU-11843,73,17.49,1276.77\n2026-11-21,ap-south,SKU-11940,110,19.99,2198.90\n2026-11-22,us-east,SKU-12037,147,4.99,733.53\n2026-11-23,eu-west,SKU-12134,184,7.49,1378.16\n2026-11-24,ap-south,SKU-12231,10,9.99,99.90\n2026-11-25,us-east,SKU-12328,47,12.49,587.03\n2026-11-26,eu-west,SKU-12425,84,14.99,1259.16\n2026-11-27,ap-south,SKU-12522,121,17.49,2116.29\n2026-11-28,us-east,SKU-12619,158,19.99,3158.42\n2026-11-01,eu-west,SKU-12716,195,4.99,973.05\n2026-11-02,ap-south,SKU-12813,21,7.49,157.29\n2026-11-03,us-east,SKU-12910,58,9.99,579.42\n2026-11-04,eu-west,SKU-13007,95,12.49,1186.55\n2026-11-05,ap-south,SKU-13104,132,14.99,1978.68\n2026-11-06,us-east,SKU-13201,169,17.49,2955.81\n2026-11-07,eu-west,SKU-13298,206,19.99,4117.94\n2026-11-08,ap-south,SKU-13395,32,4.99,159.68\n2026-11-09,us-east,SKU-13492,69,7.49,516.81\n2026-11-10,eu-west,SKU-13589,106,9.99,1058.94\n2026-11-11,ap-south,SKU-13686,143,12.49,1786.07\n2026-11-12,us-east,SKU-13783,180,14.99,2698.20",
+   "openai": 1048,
+   "gemini": 1636
+  },
+  {
+   "name": "server_log",
+   "text": "2026-12-04T13:00:00.000Z INFO worker-0 req_id=7f3a0000c1 latency_ms=0 path=/v1/items/0 status=200\n2026-12-04T13:01:07.137Z WARN worker-1 req_id=7f3a0001c1 latency_ms=53 path=/v1/items/1013 status=200\n2026-12-04T13:02:14.274Z ERROR worker-2 req_id=7f3a0002c1 latency_ms=106 path=/v1/items/2026 status=429\n2026-12-04T13:03:21.411Z DEBUG worker-3 req_id=7f3a0003c1 latency_ms=159 path=/v1/items/3039 status=500\n2026-12-04T13:04:28.548Z INFO worker-4 req_id=7f3a0004c1 latency_ms=212 path=/v1/items/4052 status=200\n2026-12-04T13:05:35.685Z WARN worker-0 req_id=7f3a0005c1 latency_ms=265 path=/v1/items/5065 status=200\n2026-12-04T13:06:42.822Z ERROR worker-1 req_id=7f3a0006c1 latency_ms=318 path=/v1/items/6078 status=429\n2026-12-04T13:07:49.959Z DEBUG worker-2 req_id=7f3a0007c1 latency_ms=371 path=/v1/items/7091 status=500\n2026-12-04T13:08:56.096Z INFO worker-3 req_id=7f3a0008c1 latency_ms=424 path=/v1/items/8104 status=200\n2026-12-04T13:09:03.233Z WARN worker-4 req_id=7f3a0009c1 latency_ms=477 path=/v1/items/9117 status=200\n2026-12-04T13:10:10.370Z ERROR worker-0 req_id=7f3a000ac1 latency_ms=530 path=/v1/items/10130 status=429\n2026-12-04T13:11:17.507Z DEBUG worker-1 req_id=7f3a000bc1 latency_ms=583 path=/v1/items/11143 status=500\n2026-12-04T13:12:24.644Z INFO worker-2 req_id=7f3a000cc1 latency_ms=636 path=/v1/items/12156 status=200\n2026-12-04T13:13:31.781Z WARN worker-3 req_id=7f3a000dc1 latency_ms=689 path=/v1/items/13169 status=200\n2026-12-04T13:14:38.918Z ERROR worker-4 req_id=7f3a000ec1 latency_ms=742 path=/v1/items/14182 status=429\n2026-12-04T13:15:45.055Z DEBUG worker-0 req_id=7f3a000fc1 latency_ms=795 path=/v1/items/15195 status=500\n2026-12-04T13:16:52.192Z INFO worker-1 req_id=7f3a0010c1 latency_ms=848 path=/v1/items/16208 status=200\n2026-12-04T13:17:59.329Z WARN worker-2 req_id=7f3a0011c1 latency_ms=1 path=/v1/items/17221 status=200\n2026-12-04T13:18:06.466Z ERROR worker-3 req_id=7f3a0012c1 latency_ms=54 path=/v1/items/18234 status=429\n2026-12-04T13:19:13.603Z DEBUG worker-4 req_id=7f3a0013c1 latency_ms=107 path=/v1/items/19247 status=500\n2026-12-04T13:20:20.740Z INFO worker-0 req_id=7f3a0014c1 latency_ms=160 path=/v1/items/20260 status=200\n2026-12-04T13:21:27.877Z WARN worker-1 req_id=7f3a0015c1 latency_ms=213 path=/v1/items/21273 status=200\n2026-12-04T13:22:34.014Z ERROR worker-2 req_id=7f3a0016c1 latency_ms=266 path=/v1/items/22286 status=429\n2026-12-04T13:23:41.151Z DEBUG worker-3 req_id=7f3a0017c1 latency_ms=319 path=/v1/items/23299 status=500\n2026-12-04T13:24:48.288Z INFO worker-4 req_id=7f3a0018c1 latency_ms=372 path=/v1/items/24312 status=200",
+   "openai": 1142,
+   "gemini": 1655
+  },
+  {
+   "name": "sha256_listing",
+   "text": "b49b7b4fe5f5fa8fc9542e41c7628ee60433bb8cdf69b224695a5cd8d973b4ad  src/module_0.rs\n201e33b22aa4f55a98fc6b5b14c6ab2b99bccc1b1ca0a18af0454a047f6b0672  src/module_1.rs\n90113fcf1fc0ef0a7211e08de474d6df04048d61f0a1dfc2c6d3869ffd9297f1  src/module_2.rs\nb3468faee2f8770e096ed3345ecb5e59eaf2bba6cde77da85055f645f515f073  src/module_3.rs\n5d22454d901f157a75ceb9ffe218f47c35a42b23fa89ed488280ad0b29c64049  src/module_4.rs\n39d26a4fb3724f113825c302cebf5130007d0c188401afb369f81ea458d1207f  src/module_5.rs\n8e786b89070e5672d6e82fc83293f6d9ea915e7035d734f8be00cdaf36c6e52b  src/module_6.rs\nc811b32b7911c59e04c0544f3197ad46a4d6c9dd33c94db7b8b57845467f4c59  src/module_7.rs\n5038987646d0a7e6e4af216b94c6fd3bcb0e81c219e756984e5ba05199b6606f  src/module_8.rs\n2dba20179192bdf4eb1d9578f6a5f517aef590edc33df03a273e0cb91be0cf4f  src/module_9.rs\n806c02e1f6606922ceb808ddf33880ec84084f3840cf1ce588a32f0f48e7e5da  src/module_10.rs\ne67b3d550fe742e7192ff6849c09ffb69b4c55df605cf708848c55988c29da78  src/module_11.rs\n906fb11b1dc22b9789d05a41dd1f2e1c1cc20277bb831883390c49a68bc3a0d1  src/module_12.rs\n464d70e19d529338895a4a0408c85a44151e89b7cb1ba971dc395852c99090db  src/module_13.rs\n0b5b2b43e6aa83ee843ca629374712629c2af8e0cfdf5c05bdbe7bf6a1e2906a  src/module_14.rs\n06a44c547053743bff17bc41fde0574864252bb835be3358aef71cb621352ea6  src/module_15.rs\n3e992f59c22f27bd8a09b0cc8ccad734f9584c932f98991e6fb6fb6d9dc6cd88  src/module_16.rs\nfbaff84d4d0a24e9c42b5c921a312d510d188883f7cd231008733ef9dbb7114a  src/module_17.rs\n2692b17d2500e22917dfd5bfa54acdcf478fe4224fca9add64267ec48ca987f9  src/module_18.rs\ned57c777a28e90a181ce084a11f9c3dfb45239cfff023896eb761123b518b458  src/module_19.rs",
+   "openai": 881,
+   "gemini": 1332
+  },
+  {
+   "name": "base64_blob",
+   "text": "0j/q+d5T6xphTjYJDGWOWGcWkgMLlw/CX9p6vmaH8hjiEqs4S+j3Dvk0nP9+tEgFCtUfkijHsLjhjI3dj5En9NI7XYSWRon7noSBURVVBnhJbZrhgNEFMYGcD7khbyCpc4xZXSTx83/zLwL1Yv5pST8lLzHZ8RuOhJ3+d/7q/BYuOEQv+wR2jl07WmTWxs0aK5ILYPc1aSenoET68A07MwDcDnXai+uGKKwG7mPlZTvqluASm24RrmAd+cozlKtL8rkDkidkVA1XOdCmUlprz5ZEVI3saEmFpC7HkcwyxWrD2DzUcdWRuPUSBH5aSESe4P/gW18sprlg886042GDJXgUR2LO2Vjax+gc3K/U14LmTv1BaDxRbRsF0htGei+aS9Soi1mYroxx8+WDLZK0Ncj2vQaCId+vILlDNjhs9qG1ETzG1kUt5eNQwQN/wvvCVVxIVv55e78qGxInZFJ0Tsrwa46VLtR0/fk3dDHw/VkQ0FmzD9MR2qKlYP4mFYfivLDrEBTN7cCD9mbtK+JsOW8zDQ/gRbO+YijMK4NHoDGPeRsduq+7s6Dopaw9TNf7ZCcJibJKcxIG3VAOLROvWNGuQbAIoAAs+03HSQO4kmJ3I4RsXtMmkXeXfdrbGq0XYTMOy6xV+skGe0NQHjBa+3Z7wSqeLO/KXnxJ8ptdmNNDMpZlT6wWBqs7imjA33RbyiNQie45G8AFovEN++Tu09r48OL/lfg8y757HM9+jcIKlIB3kbte2FW031U/udSGzHUMGZ1IqFRbS6RdcKgKkA9DwlgKhMthlMh8POrG54fwfD3yMFRIvDKe5bAr64ZmVRa+G47soW8iQVGAnRDGfJq0+rvhvaYlgTVP2kLjFyHPCF6sk/n3dQSvoPJZwjrMlYoNj2YVBYy95l22KDl/1y6RkfZae2s6v/0k79zLdnNUgo6yeRho2lHvPr64Ewpq247uBkPlwtNKZKWa9ykB3o7VLdBgyTxv0Qij07FK8hEQFCsnJeZmSzzdKsuWYZ4T",
+   "openai": 698,
+   "gemini": 726
+  },
+  {
+   "name": "uuid_list",
+   "text": "[\"be96447d-7385-558c-b0be-83a6632a5ab2\", \"0adedf02-e466-573b-a3fe-6a7f799d7d3d\", \"a4cbbdd4-b7e0-589f-965c-38ae16a97c4c\", \"0c52fb12-8637-54b7-842b-74201c133d31\", \"1f818fea-3e5e-502c-b365-accb81140815\", \"4bbc5667-23af-5633-9dee-54ea31502c76\", \"afd51521-c431-5ec3-9696-5c1497d7da4a\", \"a6c225f3-d106-5670-ba8e-ab4ca609b702\", \"4af3b470-4b63-5b8d-9574-8fe57abf28f4\", \"664f6450-f1a6-5312-ba8b-b080bb5f0d90\", \"9c323380-30c8-508c-a93e-1a0bf2a57b4a\", \"93d8c2c8-1d76-5e68-a784-3d458e9b65fc\", \"235c4734-320a-5ec7-9d64-974a1dcebca5\", \"e3e6ba61-c1de-56a9-9ee3-bbaa06766ca8\", \"89c997d9-4a91-5a3f-9cc8-819249a120da\", \"1b89d3fb-0d0e-5658-acae-6d7224ee9284\", \"0a06b3aa-0ba0-50f1-9c8b-d3b93ced90d4\", \"a434e22e-85f8-5690-8dcb-d995eaafb5e3\", \"0d93a263-d9a4-56b4-9619-7cfdf9ea6d9e\", \"d0c99e65-4c1f-5446-bd82-525e2cc92e2e\", \"3f5edae0-5feb-521a-8def-de3a933555dd\", \"2885e9bf-498f-540f-9ba7-751017c085ea\", \"3fffc1d4-a659-5e09-a7df-b7e509815c7d\", \"65827e40-8640-5a43-ab2e-24cb3e2ac9c6\", \"bc6e6f41-00f9-517f-847d-ef190747f022\", \"7488b75d-d657-574d-9b35-ee77616a710b\", \"0d7d9fbe-8d25-5de1-b55a-94b3f3a7a34f\", \"ae1faadc-e193-5070-9703-5a0e9261c4c1\", \"769871c0-1fd5-53ef-9450-d8dc27c76c95\", \"df02ca50-3657-599f-aa01-0deb7b6d0a94\"]",
+   "openai": 757,
+   "gemini": 1044
+  },
+  {
+   "name": "long_numbers",
+   "text": "991148575128551 132741228718344 274333882308137 415926535897930 557519189487723 699111843077516 840704496667309 982297150257102 123889803846895 265482457436688 407075111026481 548667764616274 690260418206067 831853071795860 973445725385653 115038378975446 256631032565239 398223686155032 539816339744825 681408993334618 823001646924411 964594300514204 106186954103997 247779607693790 389372261283583 530964914873376 672557568463169 814150222052962 955742875642755 97335529232548 238928182822341 380520836412134 522113490001927 663706143591720 805298797181513 946891450771306 88484104361099 230076757950892 371669411540685 513262065130478",
+   "openai": 239,
+   "gemini": 637
+  },
+  {
+   "name": "html_escaped",
+   "text": "&lt;div class=&quot;card&quot;&gt;&lt;h2&gt;Tom &amp; Jerry&lt;/h2&gt;&lt;p&gt;Price: &euro;12&nbsp;&ndash;&nbsp;&euro;18 &lt;a href=&quot;/buy?id=42&amp;ref=home&quot;&gt;Buy&lt;/a&gt;&lt;/p&gt;&lt;/div&gt;\n&lt;div class=&quot;card&quot;&gt;&lt;h2&gt;Tom &amp; Jerry&lt;/h2&gt;&lt;p&gt;Price: &euro;12&nbsp;&ndash;&nbsp;&euro;18 &lt;a href=&quot;/buy?id=42&amp;ref=home&quot;&gt;Buy&lt;/a&gt;&lt;/p&gt;&lt;/div&gt;\n&lt;div class=&quot;card&quot;&gt;&lt;h2&gt;Tom &amp; Jerry&lt;/h2&gt;&lt;p&gt;Price: &euro;12&nbsp;&ndash;&nbsp;&euro;18 &lt;a href=&quot;/buy?id=42&amp;ref=home&quot;&gt;Buy&lt;/a&gt;&lt;/p&gt;&lt;/div&gt;\n&lt;div class=&quot;card&quot;&gt;&lt;h2&gt;Tom &amp; Jerry&lt;/h2&gt;&lt;p&gt;Price: &euro;12&nbsp;&ndash;&nbsp;&euro;18 &lt;a href=&quot;/buy?id=42&amp;ref=home&quot;&gt;Buy&lt;/a&gt;&lt;/p&gt;&lt;/div&gt;\n&lt;div class=&quot;card&quot;&gt;&lt;h2&gt;Tom &amp; Jerry&lt;/h2&gt;&lt;p&gt;Price: &euro;12&nbsp;&ndash;&nbsp;&euro;18 &lt;a href=&quot;/buy?id=42&amp;ref=home&quot;&gt;Buy&lt;/a&gt;&lt;/p&gt;&lt;/div&gt;\n&lt;div class=&quot;card&quot;&gt;&lt;h2&gt;Tom &amp; Jerry&lt;/h2&gt;&lt;p&gt;Price: &euro;12&nbsp;&ndash;&nbsp;&euro;18 &lt;a href=&quot;/buy?id=42&amp;ref=home&quot;&gt;Buy&lt;/a&gt;&lt;/p&gt;&lt;/div&gt;\n",
+   "openai": 516,
+   "gemini": 624
+  },
+  {
+   "name": "spanish",
+   "text": "La reunión del comité se celebró el martes para revisar los resultados del trimestre. Los ingresos crecieron más rápido de lo previsto, impulsados sobre todo por la nueva suscripción, mientras que los costes se mantuvieron estables porque la migración al clúster compartido terminó antes de tiempo. Dos miembros preguntaron si el crecimiento se mantendría durante la temporada navideña.",
+   "openai": 78,
+   "gemini": 75
+  },
+  {
+   "name": "german",
+   "text": "Die Ausschusssitzung fand am Dienstag statt, um die Quartalsergebnisse zu überprüfen. Der Umsatz wuchs schneller als erwartet, vor allem dank der neuen Abonnementstufe, während die Kosten stabil blieben, weil die Migration auf den gemeinsam genutzten Cluster früher abgeschlossen wurde. Zwei Mitglieder fragten, ob das Wachstum über die Feiertage anhalten würde.",
+   "openai": 75,
+   "gemini": 75
+  },
+  {
+   "name": "french",
+   "text": "Le comité s'est réuni mardi pour examiner les résultats trimestriels. Le chiffre d'affaires a progressé plus vite que prévu, porté surtout par la nouvelle offre d'abonnement, tandis que les coûts sont restés stables grâce à la migration vers le cluster partagé, achevée en avance. Deux membres ont demandé si la croissance se maintiendrait pendant les fêtes de fin d'année.",
+   "openai": 80,
+   "gemini": 85
+  },
+  {
+   "name": "russian",
+   "text": "Комитет собрался во вторник, чтобы рассмотреть квартальные результаты. Выручка росла быстрее, чем ожидалось, в основном благодаря новому тарифу подписки, а расходы остались на прежнем уровне, потому что переход на общий кластер завершился досрочно. Два участника спросили, сохранится ли рост в праздничный сезон.",
+   "openai": 75,
+   "gemini": 74
+  },
+  {
+   "name": "arabic",
+   "text": "اجتمعت اللجنة يوم الثلاثاء لمراجعة نتائج الربع. نمت الإيرادات بوتيرة أسرع من المتوقع، مدفوعة في الغالب بفئة الاشتراك الجديدة، بينما ظلت التكاليف ثابتة لأن الانتقال إلى المجموعة المشتركة انتهى مبكرًا. وسأل عضوان عما إذا كان النمو سيستمر خلال موسم العطلات.",
+   "openai": 75,
+   "gemini": 79
+  },
+  {
+   "name": "hindi",
+   "text": "समिति ने तिमाही परिणामों की समीक्षा के लिए मंगलवार को बैठक की। राजस्व उम्मीद से तेज़ी से बढ़ा, मुख्य रूप से नए सदस्यता स्तर के कारण, जबकि लागत स्थिर रही क्योंकि साझा क्लस्टर में स्थानांतरण जल्दी पूरा हो गया। दो सदस्यों ने पूछा कि क्या यह वृद्धि छुट्टियों के मौसम में भी जारी रहेगी।",
+   "openai": 78,
+   "gemini": 63
+  },
+  {
+   "name": "chinese",
+   "text": "委员会于周二召开会议，审查季度业绩。收入增长快于预期，主要得益于新的订阅层级，而由于向共享集群的迁移提前完成，成本保持稳定。两名成员询问这种增长能否在假日季节持续下去；财务负责人表示，预测已经假设十二月会略有放缓，一月会有所回升。",
+   "openai": 86,
+   "gemini": 75
+  },
+  {
+   "name": "japanese",
+   "text": "委員会は火曜日に会合を開き、四半期の業績を確認しました。売上は予想を上回るペースで伸び、その大部分は新しいサブスクリプションプランによるものでした。共有クラスターへの移行が予定より早く完了したため、コストは横ばいでした。",
+   "openai": 82,
+   "gemini": 63
+  },
+  {
+   "name": "korean",
+   "text": "위원회는 화요일에 분기 실적을 검토하기 위해 회의를 열었습니다. 매출은 주로 새로운 구독 등급 덕분에 예상보다 빠르게 성장했으며, 공유 클러스터로의 마이그레이션이 일찍 끝나 비용은 그대로 유지되었습니다.",
+   "openai": 64,
+   "gemini": 56
+  },
+  {
+   "name": "emoji_chat",
+   "text": "🚀 Shipped it! 🎉🎉 Thanks team 🙏 — next up: perf 🔥📈. Bugs found: 🐛🐛🐛 (all fixed ✅). Coffee count ☕☕☕☕. Mood: 😅➡️😎. Weekend plans: 🏔️🚴‍♀️🍕 👍👍👍",
+   "openai": 76,
+   "gemini": 57
+  },
+  {
+   "name": "whitespace_indented",
+   "text": "level_0: value_0\n    level_1: value_1\n        level_2: value_2\n            level_3: value_3\n                level_4: value_4\n                    level_5: value_5\nlevel_0: value_6\n    level_1: value_7\n        level_2: value_8\n            level_3: value_9\n                level_4: value_10\n                    level_5: value_11\nlevel_0: value_12\n    level_1: value_13\n        level_2: value_14\n            level_3: value_15\n                level_4: value_16\n                    level_5: value_17\nlevel_0: value_18\n    level_1: value_19\n        level_2: value_20\n            level_3: value_21\n                level_4: value_22\n                    level_5: value_23\nlevel_0: value_24\n    level_1: value_25\n        level_2: value_26\n            level_3: value_27\n                level_4: value_28\n                    level_5: value_29\nlevel_0: value_30\n    level_1: value_31\n        level_2: value_32\n            level_3: value_33\n                level_4: value_34\n                    level_5: value_35\nlevel_0: value_36\n    level_1: value_37\n        level_2: value_38\n            level_3: value_39",
+   "openai": 352,
+   "gemini": 382
+  },
+  {
+   "name": "mixed_cjk_code",
+   "text": "// 计算用户的总积分\nfunction totalPoints(user) {\n  // ユーザーのポイントを合計する\n  return user.events.reduce((sum, e) => sum + e.points, 0); // 합계\n}\n",
+   "openai": 51,
+   "gemini": 52
+  }
+ ]
+}

@@ -8,7 +8,7 @@ use ctx_ir::{
         ContentAtom, FactStatus, PriorityTier, ProvenanceOrigin, ProviderTarget, SecurityLabel,
         TurnGroup, TurnPartNode, TurnPartRole,
     },
-    l1::FramingAwareOracle,
+    l1::{FramingAwareOracle, MeasureOracle},
     l2::append_delta,
     l3::compile_l2_to_l3_checked,
     receipt::{explain_cache, CacheBreak, CacheFingerprint, LayoutZone},
@@ -62,7 +62,7 @@ fn compile_matches_compile_to_l3_and_records_what_was_kept() {
     assert_eq!(r.budget_retries, 0);
     assert_eq!(
         r.measured_wire_tokens,
-        result.artifact.wire_body.len().div_ceil(4) as u32
+        oracle.measure_wire(&result.artifact.wire_body)
     );
     let zone = |id: &str| r.kept_units.iter().find(|u| u.unit_id == id).unwrap().zone;
     assert_eq!(zone("sys"), LayoutZone::RolePlaybook);
