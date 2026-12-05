@@ -3,8 +3,8 @@
 //! `lift_envelope()`) and translation validation.
 
 use crate::l0::{
-    canonicalize_json_value, sha256_hex, ProvenanceOrigin, ProviderTarget, RequestParams,
-    SecurityLabel, TurnPartRole,
+    canonicalize_json_value, sha256_hex, InstructionRole, ProvenanceOrigin, ProviderTarget,
+    RequestParams, SecurityLabel, TurnPartRole,
 };
 use crate::l1::MeasureOracle;
 use crate::l2::{L2Layout, LoweredTurnPart, TailEntry};
@@ -380,13 +380,30 @@ fn collect_trusted_system_blocks(layout: &L2Layout) -> Result<Vec<TrustedSystemB
     Ok(blocks)
 }
 
+/// Producer reference of the opening-turn slot.
+const OPENING_TURN_REF: &str = "opening_turn";
+
+/// True when the layout holds no Zone 4 data and no Zone 5 entries: only tools,
+/// instructions and facts.
+fn conversation_is_empty(layout: &L2Layout) -> bool {
+    layout.zone4_mission_memory.is_empty() && layout.zone5_history_and_deltas.entries.is_empty()
+}
+
+/// The opening turn to send, when the conversation is empty and the caller set one.
+fn opening_turn_to_send(layout: &L2Layout) -> Option<&str> {
+    if conversation_is_empty(layout) {
+        layout.opening_turn.as_deref()
+    } else {
+        None
+    }
+}
+
 /// Lowers `L2Layout` into a provider-specific `L3WireArtifact` with invertible `EnvelopeTemplate`.
 pub fn compile_l2_to_l3(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     layout
         .verify()
         .map_err(|e| L3Error::ValidationFailed(e.to_string()))?;
-    if layout.zone4_mission_memory.is_empty() && layout.zone5_history_and_deltas.entries.is_empty()
-    {
+    if conversation_is_empty(layout) && layout.opening_turn.is_none() {
         return Err(L3Error::EmptyConversation);
     }
 
@@ -465,6 +482,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         layout.target_model.model_id.clone(),
     );
     let mut breakpoints_used = 0usize;
+    let opening_label = SecurityLabel::bottom();
 
     b.push_literal("{\"max_tokens\":");
     b.push_literal(&max_tokens.to_string());
@@ -480,6 +498,17 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 unit_id: &d.unit_id,
                 text: &d.escaped_xml,
                 label: &d.label,
+            },
+        );
+    }
+    if let Some(text) = opening_turn_to_send(layout) {
+        push_grouped_part(
+            &mut grouped_messages,
+            "user",
+            UserOrTurnPart::Zone4Data {
+                unit_id: OPENING_TURN_REF,
+                text,
+                label: &opening_label,
             },
         );
     }
@@ -1051,6 +1080,41 @@ fn openai_responses_reasoning_effort(thinking_budget: u32) -> Option<&'static st
     }
 }
 
+/// Separator between trusted blocks joined into one `system` message.
+const INSTRUCTION_BLOCK_SEPARATOR: &str = "\n\n";
+
+struct JoinedInstructionSlot {
+    text: String,
+    meta: SlotMeta,
+}
+
+/// Joins the trusted blocks into one slot: the texts separated by a blank line, the
+/// producers listed in order (`a+b+c`), the labels joined. Every block is
+/// `TrustedDeterministic`, so the joined slot is too. `None` when there are no blocks.
+fn joined_instruction_slot(blocks: Vec<TrustedSystemBlock>) -> Option<JoinedInstructionSlot> {
+    let mut iter = blocks.into_iter();
+    let first = iter.next()?;
+    let mut text = first.text;
+    let mut producers = vec![first.producer_ref];
+    let mut label = first.label;
+    let origin = first.origin;
+    for blk in iter {
+        debug_assert_eq!(blk.origin, origin);
+        text.push_str(INSTRUCTION_BLOCK_SEPARATOR);
+        text.push_str(&blk.text);
+        producers.push(blk.producer_ref);
+        label = label.join(&blk.label);
+    }
+    Some(JoinedInstructionSlot {
+        text,
+        meta: SlotMeta {
+            origin,
+            producer_ref: producers.join("+"),
+            security_label: label,
+        },
+    })
+}
+
 fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArtifact, L3Error> {
     if layout.target_model.output_headroom == 0 {
         return Err(L3Error::InvalidGenerationBudget(
@@ -1075,26 +1139,63 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
     b.push_literal(&format!(",\"{items_field}\":["));
 
     let mut msg_emitted = false;
-    // Zones 1-3 strictly TrustedDeterministic -> "developer" role
+    // Zones 1-3, strictly TrustedDeterministic, are the only content in the instruction
+    // role.
     let system_blocks = collect_trusted_system_blocks(layout)?;
-    for blk in system_blocks {
+    match layout.target_model.instruction_role {
+        InstructionRole::Developer => {
+            // One "developer" message per block, each its own slot.
+            for blk in system_blocks {
+                if msg_emitted {
+                    b.push_literal(",");
+                }
+                msg_emitted = true;
+                b.push_literal("{\"content\":");
+                b.push_json_string_slot(
+                    &blk.text,
+                    SlotMeta {
+                        origin: blk.origin,
+                        producer_ref: blk.producer_ref,
+                        security_label: blk.label,
+                    },
+                )?;
+                b.push_literal(",\"role\":\"developer\"}");
+            }
+        }
+        InstructionRole::System => {
+            // One leading "system" message: chat templates that take `system` only as
+            // the first message, or only once, accept it, and string content is the one
+            // shape every template reads. The blocks share one slot, attributed to all
+            // of their producers with the join of their labels.
+            if let Some(slot) = joined_instruction_slot(system_blocks) {
+                msg_emitted = true;
+                b.push_literal("{\"content\":");
+                b.push_json_string_slot(&slot.text, slot.meta)?;
+                b.push_literal(",\"role\":\"system\"}");
+            }
+        }
+    }
+
+    // A trusted opening user message when there is no conversation to send.
+    if let Some(text) = opening_turn_to_send(layout) {
         if msg_emitted {
             b.push_literal(",");
         }
         msg_emitted = true;
         b.push_literal("{\"content\":");
         b.push_json_string_slot(
-            &blk.text,
+            text,
             SlotMeta {
-                origin: blk.origin,
-                producer_ref: blk.producer_ref,
-                security_label: blk.label,
+                origin: ProvenanceOrigin::TrustedDeterministic,
+                producer_ref: OPENING_TURN_REF.into(),
+                security_label: SecurityLabel::bottom(),
             },
         )?;
-        b.push_literal(",\"role\":\"developer\"}");
+        b.push_literal(",\"role\":\"user\"}");
     }
 
-    // Zone 4 (untrusted / retrieved / mission / memory) -> "user" role (NEVER "developer")
+    // Zone 4 (untrusted / retrieved / mission / memory) -> "user" role (never the
+    // instruction role)
     for d in &layout.zone4_mission_memory {
         if msg_emitted {
             b.push_literal(",");
@@ -1427,6 +1528,7 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     }
 
     let mut b = WireJsonBuilder::new(ProviderTarget::Gemini, layout.target_model.model_id.clone());
+    let opening_label = SecurityLabel::bottom();
 
     let mut grouped_contents: Vec<(&'static str, Vec<UserOrTurnPart<'_>>)> = Vec::new();
 
@@ -1438,6 +1540,17 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 unit_id: &d.unit_id,
                 text: &d.escaped_xml,
                 label: &d.label,
+            },
+        );
+    }
+    if let Some(text) = opening_turn_to_send(layout) {
+        push_grouped_part(
+            &mut grouped_contents,
+            "user",
+            UserOrTurnPart::Zone4Data {
+                unit_id: OPENING_TURN_REF,
+                text,
+                label: &opening_label,
             },
         );
     }
@@ -2473,6 +2586,7 @@ mod tests {
         L0ContextInput {
             request_params: Default::default(),
             context_profile: Default::default(),
+            opening_turn: None,
             schema_version: 1,
             tenant_id: "org-acme".into(),
             execution_id: "run-42".into(),
@@ -2490,6 +2604,7 @@ mod tests {
                 output_headroom: 4_096,
                 thinking_budget: 1_024,
                 durable_zone_quantum: 4_096,
+                instruction_role: Default::default(),
             },
             consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {

@@ -52,6 +52,23 @@ jobs:
           cargo package --list --allow-dirty
           cargo package --no-verify --allow-dirty
 
+  chat-templates:
+    name: Chat templates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Render requests through open-model chat templates
+        run: |
+          python -m pip install jinja2==3.1.6
+          python scripts/chat_template_check.py
+
   msrv:
     name: MSRV (Rust 1.75)
     runs-on: ubuntu-latest

@@ -140,7 +140,8 @@ Pure incremental transitions:
 4. `whole_request_digest: String` (SHA-256 of `wire_body`).
 
 Trust boundary on wire:
-- Only Zones 1–3 (`TrustedDeterministic`) enter Anthropic `system`, OpenAI `developer`, or Gemini `systemInstruction`.
+- Only Zones 1–3 (`TrustedDeterministic`) enter Anthropic `system`, the OpenAI instruction role, or Gemini `systemInstruction`. The OpenAI instruction role is `TargetModelSpec::instruction_role`: `Developer` (default) sends one `developer` message per block, each its own slot; `System` sends one leading `system` message holding every block, separated by a blank line, as one slot whose `producer_ref` joins the block producers with `+` and whose label is the join of theirs.
+- When Zones 4 and 5 are both empty, lowering fails with `L3Error::EmptyConversation` unless `L0ContextInput::opening_turn` is set; then that text is sent as a single trusted user message (`producer_ref` `opening_turn`, `TrustedDeterministic`). Its token cost is part of the fixed overhead whether or not it is sent.
 - Zone 4 (`SenderSupplied` / `ToolSupplied` / `ExternalWeb` / memory) and Zone 5 `TailEntry::Delta` entries lower strictly inside user-role messages.
 
 Shared invertible lens primitives:

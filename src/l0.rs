@@ -14,6 +14,35 @@ pub enum ProviderTarget {
     Gemini,
 }
 
+/// The message role that carries trusted instructions (Zones 1-3) on the OpenAI wire
+/// formats (Chat Completions and Responses). Anthropic and Gemini have one dedicated
+/// instruction field each, so this setting does not apply to them.
+///
+/// OpenAI's own API takes either role. Servers that speak the OpenAI format for other
+/// models (vLLM, SGLang, llama.cpp, gateways in front of them) render the messages
+/// through the model's chat template, and most templates know only `system`: Qwen and
+/// GLM templates skip a `developer` message without an error, and Gemma, Mistral and
+/// Qwen 3.5+ templates accept `system` only as the first message. Choose
+/// [`InstructionRole::System`] for those servers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum InstructionRole {
+    /// One `developer` message per trusted block, each its own envelope slot. OpenAI's
+    /// recommended role for its own models; the default.
+    #[default]
+    Developer,
+    /// A single leading `system` message holding every trusted block, separated by a
+    /// blank line, as one envelope slot. Works with chat templates that require the
+    /// system message to come first and to appear at most once.
+    System,
+}
+
+impl InstructionRole {
+    /// True for the default, [`InstructionRole::Developer`].
+    pub fn is_default(&self) -> bool {
+        *self == Self::Developer
+    }
+}
+
 /// Target model capacity and token-headroom configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetModelSpec {
@@ -24,6 +53,10 @@ pub struct TargetModelSpec {
     pub output_headroom: u32,
     pub thinking_budget: u32,
     pub durable_zone_quantum: u32,
+    /// Role of the trusted instruction messages on the OpenAI wire formats
+    /// (default [`InstructionRole::Developer`]). Ignored for Anthropic and Gemini.
+    #[serde(default, skip_serializing_if = "InstructionRole::is_default")]
+    pub instruction_role: InstructionRole,
 }
 
 /// Trust/authority tier of a source unit.
@@ -466,6 +499,15 @@ pub struct L0ContextInput {
         skip_serializing_if = "crate::profile::ContextProfile::is_standard"
     )]
     pub context_profile: crate::profile::ContextProfile,
+    /// A trusted user message to send when the request would otherwise hold no
+    /// conversation: no Zone 4 data and no Zone 5 history, only instructions, facts and
+    /// tools. Every provider needs a user turn to answer (Anthropic and Gemini reject a
+    /// request without one; many open-model chat templates raise an error or drop the
+    /// system prompt), so without this such a request fails with
+    /// `L3Error::EmptyConversation`. Not sent when the request holds any conversation.
+    /// Counted in the fixed overhead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_turn: Option<String>,
 }
 
 impl TargetModelSpec {
@@ -481,6 +523,7 @@ impl TargetModelSpec {
             output_headroom: 4_096,
             thinking_budget: 0,
             durable_zone_quantum: 4_096,
+            instruction_role: InstructionRole::Developer,
         }
     }
 }
@@ -569,6 +612,9 @@ pub enum L0Error {
     EmptyTurnGroup {
         turn_index: u32,
     },
+    /// `opening_turn` is set but empty or whitespace, which providers reject as a user
+    /// message.
+    BlankOpeningTurn,
 }
 
 impl fmt::Display for L0Error {
@@ -598,6 +644,7 @@ impl fmt::Display for L0Error {
             Self::EmptyTurnGroup { turn_index } => {
                 write!(f, "turn {turn_index} has no parts")
             }
+            Self::BlankOpeningTurn => write!(f, "opening_turn is empty or whitespace"),
         }
     }
 }
@@ -628,8 +675,16 @@ pub fn canonical_atom_digest(atom: &ContentAtom) -> Result<String, L0Error> {
 /// Validates structural L0 invariants:
 /// - unique unit IDs
 /// - consistent `unit.authority == unit.label.authority`
-/// - strict ordered 1:1 tool exchanges with globally unique `call_id`s across `history`.
+/// - strict ordered 1:1 tool exchanges with globally unique `call_id`s across `history`
+/// - a non-blank `opening_turn` when one is set.
 pub fn validate_l0_input(input: &L0ContextInput) -> Result<(), L0Error> {
+    if input
+        .opening_turn
+        .as_deref()
+        .is_some_and(|t| t.trim().is_empty())
+    {
+        return Err(L0Error::BlankOpeningTurn);
+    }
     let mut seen_units = HashSet::new();
     for unit in &input.units {
         if !seen_units.insert(unit.id.as_str()) {
