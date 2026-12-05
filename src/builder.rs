@@ -46,9 +46,9 @@
 
 use crate::l0::{
     validate_l0_input, AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, FactBlock,
-    FactStatus, L0ContextInput, L0Error, OptionalZone, PriorityTier, ProvenanceOrigin,
-    ProviderTarget, RequestParams, RequiredReason, Retention, SecurityLabel, SourceUnit,
-    TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
+    FactStatus, InstructionRole, L0ContextInput, L0Error, OptionalZone, PriorityTier,
+    ProvenanceOrigin, ProviderTarget, RequestParams, RequiredReason, Retention, SecurityLabel,
+    SourceUnit, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
 };
 
 /// Builds an [`L0ContextInput`]. See the [module docs](self).
@@ -79,6 +79,7 @@ impl ContextBuilder {
                 history: Vec::new(),
                 request_params: RequestParams::default(),
                 context_profile: Default::default(),
+                opening_turn: None,
             },
             current: None,
             next_turn_index: 0,
@@ -154,6 +155,22 @@ impl ContextBuilder {
     /// [`crate::profile::ContextProfile::standard`]).
     pub fn context_profile(mut self, profile: crate::profile::ContextProfile) -> Self {
         self.input.context_profile = profile;
+        self
+    }
+
+    /// Role of the trusted instruction messages on the OpenAI wire formats (default
+    /// [`InstructionRole::Developer`]). Use [`InstructionRole::System`] for servers that
+    /// render requests through an open model's chat template, such as vLLM.
+    pub fn instruction_role(mut self, role: InstructionRole) -> Self {
+        self.input.target_model.instruction_role = role;
+        self
+    }
+
+    /// A trusted user message sent only when the request would otherwise hold no
+    /// conversation (only instructions, facts and tools), so such a request does not
+    /// fail with `L3Error::EmptyConversation`. See [`L0ContextInput::opening_turn`].
+    pub fn opening_turn(mut self, text: impl Into<String>) -> Self {
+        self.input.opening_turn = Some(text.into());
         self
     }
 

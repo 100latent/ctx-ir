@@ -32,6 +32,7 @@ fn model(provider: ProviderTarget, model_id: &str, budget: u32, thinking: u32) -
         output_headroom: 2_000,
         thinking_budget: thinking,
         durable_zone_quantum: 4_096,
+        instruction_role: Default::default(),
     }
 }
 
@@ -123,6 +124,7 @@ fn input(
     L0ContextInput {
         request_params: Default::default(),
         context_profile: Default::default(),
+        opening_turn: None,
         schema_version: 1,
         tenant_id: "tenant-x".into(),
         execution_id: "exec-x".into(),
