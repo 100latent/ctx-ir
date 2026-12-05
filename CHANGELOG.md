@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Privacy lattice
+- **`l0`/`ifc`** (breaking): `DisclosureScope::Secret`, above `Confidential`. No policy admits it, in any form: it is excluded before redaction (so not even a digest or shape stub reaches the wire), and alternates, compaction summaries, reconciled facts and deltas cannot carry it. Optional `Secret` content is omitted (`OmissionReason::SecretExcluded`); required content, history parts and summaries refuse (`IfcRefusalReason::SecretContent`).
+- **`l0`/`ifc`** (breaking): `ProvenanceOrigin::OutsideSupplied`, between `ToolSupplied` and `ExternalWeb`, for content from a vendor, partner, contractor or hired agent. `NoExternalContent` now excludes it as well as `ExternalWeb` (`ProvenanceOrigin::is_outside`). It is wrapped as `<retrieved-data>` like tool and web content. `SecurityLabel::outside_supplied()`.
+- **`ifc`** (breaking): `DisclosableOnly` now admits `Public` only. It previously admitted `Internal`, which is private to the organization.
+- **`l0`/`ifc`**: `Caveat::MaxProvenance(origin)`, the provenance counterpart of `MaxDisclosure`. `AttemptPolicy::disclosure_ceiling` and `provenance_ceiling` report what a policy admits.
+- **`l0`** (breaking): a `hired_delegation` policy must choose private or outside content with a caveat (`NoExternalContent` or a low `MaxProvenance` for the private side, `DisclosableOnly` or `MaxDisclosure(Public)` for the outside side). `validate_policy` (run by `validate_l0_input`) rejects one that chooses neither with `L0Error::HiredDelegationSideUnchosen`. A hired delegate still never receives `Confidential` content.
+- **`ifc`/`l1`/`l2`**: `check_attempt_taint` holds the whole attempt, not just each item, to the policy. It runs at the end of L1 compilation, in `append_delta` and `compact_turns`, and in `L1Plan::verify` and `L2Layout::verify`, so a plan or layout relabelled in storage is refused before lowering. New `CompileError::AttemptRefusedByPolicy`.
+- **`l2`**: `compact_turns_with_sources` labels a compaction summary with everything its writer read, not only the compacted entries, so a summary drawn from excluded material is refused rather than laundered.
+- **`l1`**: an alternate form is used only when IFC gives it the same verdict as its unit; it is never passed through unprojected.
+- **`builder`**: `caveat`, `hired_delegation` and `disclosure` (the tier the builder gives content it labels itself; default `Internal`).
+- **Tests**: `tests/privacy_lattice.rs` checks every disclosure tier and provenance origin under every caveat set (optional, required and history) on the wire, `Secret` under every provider, hired delegation on both sides, and bypass attempts through alternate forms, compaction summaries, reconciled facts, deltas, new turns and edited stored plans and layouts. The exhaustive lattice test now checks each of its 2.76 million states against an independent statement of the rules.
+
 ### Fixed
 - **`l1`**: The newest `TurnGroup` (the request being answered) is now always required. Under budget pressure it could previously be dropped while compilation still succeeded, producing a request with no question; it now counts toward the mandatory budget and fails closed with `MandatoryBudgetExceeded` if it cannot fit. When the newest group opens on the assistant side (a tool call with its results), the pin reaches back to the nearest group that opens with user text. Leading assistant-opening turns are trimmed from the kept history and reported as omissions, so the history never starts with an assistant message. Removed `unreachable!` panics from library paths.
 - **`l0`**: `validate_turn_group` rejects an empty `TurnGroup` (`L0Error::EmptyTurnGroup`).
