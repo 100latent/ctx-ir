@@ -394,10 +394,7 @@ fn wire_image<'a>(atom: &'a ContentAtom, id: &str) -> Result<Option<WireImage<'a
 fn part_is_wrapped(part: &LoweredTurnPart) -> bool {
     matches!(part.role, TurnPartRole::ToolResult { .. })
         || (!matches!(part.role, TurnPartRole::AssistantReasoning { .. })
-            && matches!(
-                part.label.provenance,
-                ProvenanceOrigin::ExternalWeb | ProvenanceOrigin::ToolSupplied
-            ))
+            && part.label.provenance.is_wrapped_data())
 }
 
 /// The image a user-side item (Zone 4 data, a delta, or a user part) sends, with the text
