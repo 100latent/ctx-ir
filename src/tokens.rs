@@ -10,7 +10,8 @@
 //! per-provider rates, so a JSON tool result full of `&lt;`/`&amp;` entities, quotes and
 //! short keys costs more per byte than English prose, as it does on real tokenizers.
 //! The rates lean high on purpose: the budget must not be overrun, so an overestimate of
-//! a few percent is the intended failure mode.
+//! about 20% (measured against `o200k_base` and Gemma 3 in `tests/token_calibration.rs`)
+//! is the intended failure mode.
 //!
 //! For exact counts, implement [`TokenCounter`] over a real tokenizer (for example
 //! `tiktoken` for OpenAI models) or wrap results from a provider's token-count endpoint,

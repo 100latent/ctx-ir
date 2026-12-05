@@ -103,8 +103,13 @@ uses the highest rates of every provider.
 
 The heuristic is not a tokenizer. Its rates lean high, since the budget must not be
 overrun; Claude's tokenizer is not public, so the Anthropic profile follows the
-tokenizer used since Claude Opus 4.7 and overestimates for older Claude models. To tighten
-it:
+tokenizer used since Claude Opus 4.7 and overestimates for older Claude models.
+`tests/token_calibration.rs` checks the OpenAI and Gemini profiles against exact counts
+saved from `o200k_base` and the Gemma 3 tokenizer on 29 samples (prose, code, JSON tool
+results, logs, hashes, base64 and eight languages): neither undercounts any sample, and
+both come out about 1.2x the exact total. Anthropic counts can be added with
+`scripts/token_calibration.py` and an `ANTHROPIC_API_KEY`; until then the Anthropic
+profile is held to at least 1.2x `o200k` on every sample. To tighten the estimate:
 
 - plug in an exact tokenizer with `FramingAwareOracle::with_counter(Arc::new(my_counter),
   WireFraming::for_provider(p))`, where `my_counter` implements `tokens::TokenCounter`

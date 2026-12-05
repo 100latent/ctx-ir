@@ -45,6 +45,10 @@ fn rows(provider: &str) -> Vec<Row> {
 fn check(provider: &str, profile: TokenizerProfile, min_samples: usize) {
     let counter = HeuristicCounter::new(profile);
     let rows = rows(provider);
+    if rows.is_empty() && min_samples == 0 {
+        println!("{provider}: no saved counts");
+        return;
+    }
     assert!(
         rows.len() >= min_samples,
         "{provider}: only {} samples with saved counts",
@@ -107,5 +111,25 @@ fn conservative_covers_every_saved_count() {
                 r.exact
             );
         }
+    }
+}
+
+/// Until Anthropic counts are saved (they need an API key: see the script), hold the
+/// Anthropic profile to a floor over `o200k`. Current Claude models count more tokens
+/// than `o200k` for the same text (by Anthropic's and third-party reports, roughly
+/// 15-35% more on English and more on code and other languages), so an Anthropic
+/// estimate below 1.2x the exact `o200k` count would very likely undercount Claude.
+/// This is a regression floor, not a calibration.
+#[test]
+fn anthropic_heuristic_stays_above_o200k() {
+    let c = HeuristicCounter::new(TokenizerProfile::Anthropic);
+    for r in rows("openai") {
+        let est = c.count_text(&r.text);
+        assert!(
+            est * 5 >= r.exact * 6,
+            "{}: anthropic estimate {est} < 1.2 x o200k {}",
+            r.name,
+            r.exact
+        );
     }
 }
