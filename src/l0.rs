@@ -56,24 +56,87 @@ impl AuthorityTier {
     ];
 }
 
-/// Confidentiality / disclosure tier.
-/// Ordered from least restrictive (`Public`) to most restrictive (`Confidential`).
+/// Confidentiality / disclosure tier (sensitivity).
+/// Ordered from least restrictive (`Public`) to most restrictive (`Secret`).
+///
+/// - `Public`: may be shown to anyone, outside the organization included. The only tier
+///   [`Caveat::DisclosableOnly`] admits.
+/// - `Internal`: private to the organization.
+/// - `TenantRestricted`: limited to some people or teams inside the tenant.
+/// - `Confidential`: the most sensitive content a model may still see, such as personal
+///   data. Never given to a hired delegate (see [`AttemptPolicy::hired_delegation`]).
+/// - `Secret`: never reaches any model under any policy, in any form: not in full, not
+///   as a redacted projection, a digest or an alternate form, and not through compaction
+///   or an incremental delta. Use it for credentials, keys and anything else whose mere
+///   digest could matter. An optional `Secret` unit or delta is omitted; a required unit,
+///   a history part or a compaction summary carrying `Secret` refuses the compile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum DisclosureScope {
     Public,
     Internal,
     TenantRestricted,
     Confidential,
+    Secret,
+}
+
+impl DisclosureScope {
+    /// Every tier, in lattice order.
+    pub const ALL: [DisclosureScope; 5] = [
+        DisclosureScope::Public,
+        DisclosureScope::Internal,
+        DisclosureScope::TenantRestricted,
+        DisclosureScope::Confidential,
+        DisclosureScope::Secret,
+    ];
+
+    /// True above `Public`: content that must not leave the organization.
+    pub fn is_private(self) -> bool {
+        self > DisclosureScope::Public
+    }
 }
 
 /// Origin class for information-flow provenance tracking.
 /// Ordered from cleanest (`TrustedDeterministic`) to most tainted (`ExternalWeb`).
+///
+/// - `TrustedDeterministic`: produced by the application itself.
+/// - `SenderSupplied`: typed by the person the application serves.
+/// - `ToolSupplied`: output of the application's own tools.
+/// - `OutsideSupplied`: supplied by a party outside the application's trust boundary
+///   that is not the open web, such as a vendor, partner, contractor or hired agent, or a
+///   document one of them uploaded.
+/// - `ExternalWeb`: fetched from the open web or another untrusted source.
+///
+/// `OutsideSupplied` and `ExternalWeb` are *outside* content (see [`Self::is_outside`]):
+/// [`Caveat::NoExternalContent`] excludes both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ProvenanceOrigin {
     TrustedDeterministic,
     SenderSupplied,
     ToolSupplied,
+    OutsideSupplied,
     ExternalWeb,
+}
+
+impl ProvenanceOrigin {
+    /// Every origin, in lattice order.
+    pub const ALL: [ProvenanceOrigin; 5] = [
+        ProvenanceOrigin::TrustedDeterministic,
+        ProvenanceOrigin::SenderSupplied,
+        ProvenanceOrigin::ToolSupplied,
+        ProvenanceOrigin::OutsideSupplied,
+        ProvenanceOrigin::ExternalWeb,
+    ];
+
+    /// True for content from outside the trust boundary (`OutsideSupplied`, `ExternalWeb`).
+    pub fn is_outside(self) -> bool {
+        self >= ProvenanceOrigin::OutsideSupplied
+    }
+
+    /// True for content rendered as data in a `<retrieved-data>` wrapper rather than as
+    /// plain text: tool output and outside content.
+    pub fn is_wrapped_data(self) -> bool {
+        self >= ProvenanceOrigin::ToolSupplied
+    }
 }
 
 /// Key-destruction / cryptographic erasure scope.
@@ -139,6 +202,16 @@ impl SecurityLabel {
     /// A label for tool output.
     pub fn tool_output() -> Self {
         Self::with(AuthorityTier::ToolOutput, ProvenanceOrigin::ToolSupplied)
+    }
+
+    /// A label for content supplied by a party outside the trust boundary that is not the
+    /// open web (a vendor, partner or hired agent). [`Caveat::NoExternalContent`]
+    /// excludes it.
+    pub fn outside_supplied() -> Self {
+        Self::with(
+            AuthorityTier::ExternalObservation,
+            ProvenanceOrigin::OutsideSupplied,
+        )
     }
 
     /// A label for content fetched from the web or another untrusted source. Under
@@ -207,12 +280,25 @@ pub enum RiskTier {
     Critical,
 }
 
-/// Disclosure and content-admission caveats enforced at L0 -> L1.
+/// Disclosure and content-admission caveats.
+///
+/// A caveat holds for the whole attempt: every unit, history part, incremental delta,
+/// alternate form, compaction summary and reconciled fact is judged against it, and
+/// [`crate::l1::L1Plan::verify`] and [`crate::l2::L2Layout::verify`] judge stored plans
+/// and layouts again before they are lowered. A refused required item fails the
+/// compile; a refused optional item is omitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Caveat {
+    /// Admit only content that may leave the organization: `Public` only. Same as
+    /// `MaxDisclosure(Public)`.
     DisclosableOnly,
+    /// Admit no outside content: excludes `OutsideSupplied` and `ExternalWeb`
+    /// provenance. Same as `MaxProvenance(ToolSupplied)`.
     NoExternalContent,
+    /// Admit only content at or below this disclosure tier.
     MaxDisclosure(DisclosureScope),
+    /// Admit only content at or below this provenance origin.
+    MaxProvenance(ProvenanceOrigin),
 }
 
 /// Security and evaluation policy governing a compilation attempt.
@@ -222,7 +308,60 @@ pub struct AttemptPolicy {
     pub risk_level: RiskTier,
     pub disclosure_caveats: Vec<Caveat>,
     pub blind_evaluation: bool,
+    /// The request goes to a recipient outside the trust boundary (a hired model, vendor
+    /// or contractor agent). Such a recipient is never given `Confidential` content, and
+    /// may be given private content (above `Public`) or outside content, never both: an
+    /// outside party's text must not steer a model that also holds private data. The
+    /// policy must choose the side up front with a caveat: `NoExternalContent` (or a
+    /// `MaxProvenance` below `OutsideSupplied`) for the private side, or
+    /// `DisclosableOnly` (or `MaxDisclosure(Public)`) for the outside side. A hired
+    /// policy that chooses neither is rejected by [`validate_policy`].
     pub hired_delegation: bool,
+}
+
+impl AttemptPolicy {
+    /// The highest disclosure tier any caveat admits (`Confidential` when uncapped;
+    /// `Secret` is never admitted).
+    pub fn disclosure_ceiling(&self) -> DisclosureScope {
+        let mut ceiling = DisclosureScope::Confidential;
+        for c in &self.disclosure_caveats {
+            match c {
+                Caveat::DisclosableOnly => ceiling = ceiling.min(DisclosureScope::Public),
+                Caveat::MaxDisclosure(cap) => ceiling = ceiling.min(*cap),
+                Caveat::NoExternalContent | Caveat::MaxProvenance(_) => {}
+            }
+        }
+        if self.hired_delegation {
+            ceiling = ceiling.min(DisclosureScope::TenantRestricted);
+        }
+        ceiling
+    }
+
+    /// The most tainted provenance any caveat admits (`ExternalWeb` when uncapped).
+    pub fn provenance_ceiling(&self) -> ProvenanceOrigin {
+        let mut ceiling = ProvenanceOrigin::ExternalWeb;
+        for c in &self.disclosure_caveats {
+            match c {
+                Caveat::NoExternalContent => ceiling = ceiling.min(ProvenanceOrigin::ToolSupplied),
+                Caveat::MaxProvenance(cap) => ceiling = ceiling.min(*cap),
+                Caveat::DisclosableOnly | Caveat::MaxDisclosure(_) => {}
+            }
+        }
+        ceiling
+    }
+}
+
+/// Checks that a policy is coherent. Today that means a hired delegation chooses a side:
+/// its caveats must exclude either all private content (above `Public`) or all outside
+/// content (see [`AttemptPolicy::hired_delegation`]). [`validate_l0_input`] runs this.
+pub fn validate_policy(policy: &AttemptPolicy) -> Result<(), L0Error> {
+    if policy.hired_delegation
+        && policy.disclosure_ceiling().is_private()
+        && policy.provenance_ceiling().is_outside()
+    {
+        return Err(L0Error::HiredDelegationSideUnchosen);
+    }
+    Ok(())
 }
 
 /// Consumer profile for compilation.
@@ -569,6 +708,9 @@ pub enum L0Error {
     EmptyTurnGroup {
         turn_index: u32,
     },
+    /// A hired-delegation policy admits both private and outside content; it must
+    /// exclude one of them (see [`AttemptPolicy::hired_delegation`]).
+    HiredDelegationSideUnchosen,
 }
 
 impl fmt::Display for L0Error {
@@ -598,6 +740,12 @@ impl fmt::Display for L0Error {
             Self::EmptyTurnGroup { turn_index } => {
                 write!(f, "turn {turn_index} has no parts")
             }
+            Self::HiredDelegationSideUnchosen => write!(
+                f,
+                "hired delegation must exclude either private content (DisclosableOnly or \
+                 MaxDisclosure(Public)) or outside content (NoExternalContent or a \
+                 MaxProvenance below OutsideSupplied)"
+            ),
         }
     }
 }
@@ -627,9 +775,11 @@ pub fn canonical_atom_digest(atom: &ContentAtom) -> Result<String, L0Error> {
 
 /// Validates structural L0 invariants:
 /// - unique unit IDs
+/// - a coherent policy ([`validate_policy`])
 /// - consistent `unit.authority == unit.label.authority`
 /// - strict ordered 1:1 tool exchanges with globally unique `call_id`s across `history`.
 pub fn validate_l0_input(input: &L0ContextInput) -> Result<(), L0Error> {
+    validate_policy(&input.policy)?;
     let mut seen_units = HashSet::new();
     for unit in &input.units {
         if !seen_units.insert(unit.id.as_str()) {
