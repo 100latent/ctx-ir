@@ -67,7 +67,25 @@ list into turn groups. A new group starts at each user message with text; tool r
 join the group of the call they answer. Anthropic `thinking` and `redacted_thinking`
 blocks become reasoning parts. Content ctx-ir does not model yet (documents, audio,
 server-side tool results) is refused with `ImportError::UnsupportedContent` rather than
-dropped. Images become media descriptors; their bytes are not re-sent yet.
+dropped. Images keep their data or URL and are re-sent as the target provider's native
+image block.
+
+## Images
+
+Attach an image with `ContentAtom::image_bytes(mime, &bytes)`,
+`ContentAtom::image_base64(mime, data)` or `ContentAtom::image_url(url, mime, dims)`, then
+add it with `ContextBuilder::user_image`, or pass it to `retrieved`, `memory` or
+`tool_result`. PNG, JPEG, GIF and WebP are accepted (Gemini takes no GIF). Each provider
+gets its own image block; Chat Completions tool messages and Gemini function responses
+take text only, so an image returned by a tool reaches those two as its descriptor.
+
+Base64 data is checked against the descriptor, so a receipt's digest names the bytes that
+were sent. Images are budgeted by size, not by base64 length: give `image_dims` for a URL
+image when you know it, or it is budgeted at 4,784 tokens. Models that bill images at
+higher rates than current Claude, GPT and Gemini models (gpt-4o-mini, gpt-4.1-mini and
+-nano, Gemini at `MEDIA_RESOLUTION_ULTRA_HIGH`) need a larger `media_tokens_estimate`.
+Under `irreversible_actions`, web images are redacted like web text: neither their bytes
+nor their URL reach the request.
 
 ## Agent loops
 

@@ -196,6 +196,7 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
                     byte_len: 120_000,
                     image_dims: Some((1920, 1080)),
                     media_tokens_estimate: 1200,
+                    source: None,
                 },
                 alternates: vec![],
                 tool_definition: None,

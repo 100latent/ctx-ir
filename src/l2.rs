@@ -263,6 +263,45 @@ impl L2Layout {
                         TailEntry::Delta(d) => &d.label,
                     }),
             );
+        // Pixels reach the wire only from content IFC admits in full: a redacted
+        // projection never carries an image, so a stored layout that does is refused.
+        let pixels = self
+            .zone4_mission_memory
+            .iter()
+            .map(|d| (&d.atom, &d.label, d.unit_id.as_str()))
+            .chain(self.zone5_history_and_deltas.entries.iter().flat_map(|e| {
+                let items: Vec<(&ContentAtom, &SecurityLabel, &str)> = match e {
+                    TailEntry::Turn(t) => t
+                        .parts
+                        .iter()
+                        .map(|p| (&p.atom, &p.label, p.part_id.as_str()))
+                        .collect(),
+                    TailEntry::Delta(d) => vec![(&d.atom, &d.label, d.delta_id.as_str())],
+                };
+                items
+            }))
+            .filter(|(atom, _, _)| {
+                matches!(
+                    atom,
+                    ContentAtom::MediaRef {
+                        source: Some(_),
+                        ..
+                    }
+                )
+            });
+        for (atom, label, id) in pixels {
+            let decision = evaluate_ifc(
+                &self.policy,
+                label,
+                AtomClass::from_atom(atom, false),
+                RetentionClass::Optional,
+            );
+            if !matches!(decision, IfcDecision::AdmitFull { .. }) {
+                return Err(CompileError::InconsistentState(format!(
+                    "'{id}' carries image pixels that policy does not admit in full"
+                )));
+            }
+        }
         let mut taint = self.attempt_taint.normalized();
         for l in labels {
             taint = taint.join(l);
@@ -445,6 +484,7 @@ pub(crate) fn render_atom_payload(atom: &ContentAtom) -> Result<(String, bool), 
             byte_len,
             image_dims,
             media_tokens_estimate,
+            ..
         } => {
             let v = serde_json::json!({
                 "byte_len": byte_len,
@@ -892,6 +932,7 @@ pub fn append_delta(
     }
 
     for delta in state_deltas {
+        crate::l0::validate_media(&delta.delta_id, &delta.atom)?;
         let decision = evaluate_ifc(
             policy,
             &delta.label,

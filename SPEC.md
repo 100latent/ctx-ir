@@ -87,7 +87,7 @@ Borrowed directly from multi-level compiler design: **a separate IR level is jus
 - `TargetModelSpec` with `ProviderTarget::{Anthropic, OpenAI, OpenAiResponses, Gemini}`, `context_window`, `requested_budget: Option<u32>`, `output_headroom`, `thinking_budget`, `durable_zone_quantum`.
 - `AttemptPolicy` with `irreversible_actions`, `risk_level: RiskTier`, `disclosure_caveats: Vec<Caveat>`, `blind_evaluation`, `hired_delegation`.
 - `SecurityLabel` with `authority: AuthorityTier`, `disclosure: DisclosureScope`, `provenance: ProvenanceOrigin`, `content_key_ids: Vec<String>`, `encryption_scope: EncryptionScope`, and associative/commutative/idempotent `SecurityLabel::join`.
-- `ContentAtom`: `Text(String)`, `TypedJson(serde_json::Value)`, `Fact(FactBlock)`, `MediaRef { ... }`, `DigestOnlyRef { ... }`.
+- `ContentAtom`: `Text(String)`, `TypedJson(serde_json::Value)`, `Fact(FactBlock)`, `MediaRef { ... }`, `DigestOnlyRef { ... }`. A `MediaRef` with `source: Some(MediaSource::{Base64, Url})` carries pixels: base64 data must match its descriptor (decoded length, SHA-256, format, dimensions) and URLs must be `https://`; `validate_l0_input` refuses one that does not (`L0Error::InvalidMedia`).
 - `SourceUnit` with `Retention::{Required(RequiredReason), Optional { tier, score_bp, zone_hint }}`, `verifiable_claim: bool`, and optional `alternates: Vec<AlternateForm>` verified by `canonical_atom_digest`.
 - `TurnGroup` enforcing strict ordered 1:1 `AssistantToolUse` -> `ToolResult` exchanges with globally unique `call_id`s across `history`.
 
@@ -111,7 +111,7 @@ Borrowed directly from multi-level compiler design: **a separate IR level is jus
 
 3. **4-Way Strict Monotonic Integer Water-Filling & Narrow Boxes-and-Glue:**
    - The newest `TurnGroup` in `history` (the request being answered) is pinned as `Required` and counted here; it is never shed. If it opens on the assistant side, the pin extends back to the nearest group that opens with user text. After suffix admission, leading assistant-opening turns are dropped so the kept history starts with a user turn.
-   - First, measure all admitted `Required` units using `MeasureOracle` (accounting for full serialized `ToolDefinition` JSON, `AssistantToolUse` arguments, XML escaping expansion, and `media_tokens_estimate`) using overflow-checked `u64` sums. If `required_cost > usable_input_budget`, fail closed with `CompileError::MandatoryBudgetExceeded`.
+   - First, measure all admitted `Required` units using `MeasureOracle` (accounting for full serialized `ToolDefinition` JSON, `AssistantToolUse` arguments, XML escaping expansion, and each image's `media::billed_media_tokens`) using overflow-checked `u64` sums. If `required_cost > usable_input_budget`, fail closed with `CompileError::MandatoryBudgetExceeded`.
    - Second, distribute remaining budget across **4 independent slots** (`[DurableFacts, MissionMemory, SupplementalHistoryUnits, TurnHistory]`) via weighted integer water-filling (`[4, 3, 2, 3]`), redistributing capacity only from slots whose full demand is satisfied. Because `TurnHistory` has its own independent slot, admitting an optional unit at `B2 > B1` can never evict a previously admitted turn.
    - Third, **strict prefix/suffix selection**: stop at the first item or turn that cannot fit and record every dropped unit and dropped turn in `L1Plan::omissions`, guaranteeing `selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2`.
    - Fourth, **narrow boxes-and-glue**: alternate `RepresentationForm` (`Medium | Compact | CompressedSchema | ByteRangeExcerpt | Pointer`) is permitted **only** when `verifiable_claim == false` and `canonical_atom_digest(&alt.atom) == alt.producer_digest_sha256`. `L1Plan` strips unselected alternates and unredacted raw payloads.
@@ -142,6 +142,8 @@ Pure incremental transitions:
 Trust boundary on wire:
 - Only Zones 1–3 (`TrustedDeterministic`) enter Anthropic `system`, OpenAI `developer`, or Gemini `systemInstruction`.
 - Zone 4 (`SenderSupplied` / `ToolSupplied` / `ExternalWeb` / memory) and Zone 5 `TailEntry::Delta` entries lower strictly inside user-role messages.
+- Images (`MediaRef` with a source) lower to native image blocks only in user-side content: Anthropic `image`, OpenAI Chat `image_url`, OpenAI Responses `input_image` (also in `function_call_output`), Gemini `inlineData` / `fileData`. A wrapped (web, tool or Zone 4) image keeps its `<retrieved-data>` text block in front of it. Pixels only come from content IFC admits in full; `L2Layout::verify` refuses a layout that breaks this.
+- Image slots are listed in `L3WireArtifact::media_slots`; `measure_artifact` budgets each image by `billed_media_tokens` (pixel-based) instead of its encoded length.
 
 Shared invertible lens primitives:
 - `materialize(envelope: &EnvelopeTemplate, decoded_segments: &[&[u8]]) -> Result<Vec<u8>, L3Error>`

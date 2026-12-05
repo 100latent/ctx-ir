@@ -253,13 +253,8 @@ impl MeasureOracle for FramingAwareOracle {
         tool: Option<&ToolDefinition>,
         _provenance: ProvenanceOrigin,
     ) -> u32 {
-        let media_extra = match atom {
-            ContentAtom::MediaRef {
-                media_tokens_estimate,
-                ..
-            } => u64::from(*media_tokens_estimate),
-            _ => 0,
-        };
+        // Images are billed per image, not by their bytes (see `crate::media`).
+        let media_extra = u64::from(crate::media::billed_media_tokens(atom));
         let mut tokens = self
             .atom_tokens(atom)
             .saturating_add(self.count(display_name));
@@ -328,13 +323,7 @@ impl MeasureOracle for FramingAwareOracle {
                 }
                 Err(_) => u64::from(u32::MAX),
             };
-            let media_extra = match &part.atom {
-                ContentAtom::MediaRef {
-                    media_tokens_estimate,
-                    ..
-                } => u64::from(*media_tokens_estimate),
-                _ => 0,
-            };
+            let media_extra = u64::from(crate::media::billed_media_tokens(&part.atom));
             let part_cost = u64::from(self.per_unit_framing_tokens)
                 .saturating_add(u64::from(self.framing.per_message))
                 .saturating_add(content_tokens)

@@ -417,6 +417,31 @@ impl ContextBuilder {
         self
     }
 
+    /// Adds an image (from [`ContentAtom::image_bytes`], [`ContentAtom::image_base64`] or
+    /// [`ContentAtom::image_url`]) to the user's message: to the current turn when it so
+    /// far holds only user parts, otherwise to a new turn. The image is sent as the target
+    /// provider's native image block.
+    pub fn user_image(self, image: ContentAtom) -> Self {
+        self.user_image_with_label(
+            image,
+            SecurityLabel::sender_supplied(AuthorityTier::UserInput),
+        )
+    }
+
+    /// Like [`ContextBuilder::user_image`] with `label`.
+    pub fn user_image_with_label(mut self, image: ContentAtom, label: SecurityLabel) -> Self {
+        let continues_user_turn = self.current.as_ref().is_some_and(|g| {
+            g.parts
+                .iter()
+                .all(|p| matches!(p.role, TurnPartRole::UserText))
+        });
+        if !continues_user_turn {
+            self.close_turn();
+        }
+        self.push_part(TurnPartRole::UserText, label, image);
+        self
+    }
+
     /// Adds assistant text to the current turn.
     pub fn assistant(mut self, text: impl Into<String>) -> Self {
         let label = self.assistant_label.clone();

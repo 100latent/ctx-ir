@@ -82,6 +82,7 @@ pub mod l0;
 pub mod l1;
 pub mod l2;
 pub mod l3;
+pub mod media;
 pub mod profile;
 pub mod receipt;
 pub mod tokens;
@@ -187,7 +188,7 @@ pub fn compile(
             }
             Err(e) => return Err(e.into()),
             Ok(artifact) => {
-                let measured = oracle.measure_wire(&artifact.wire_body);
+                let measured = l3::measure_artifact(&artifact, oracle);
                 let receipt = CompilationReceipt::build(
                     &plan, &layout, &artifact, measured, attempt, reserved,
                 )?;

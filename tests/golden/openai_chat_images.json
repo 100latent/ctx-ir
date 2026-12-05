@@ -1,0 +1,87 @@
+{
+  "max_completion_tokens": 2048,
+  "messages": [
+    {
+      "content": "[TENANT_SCOPE tenant_hash=822b33ad87c148a0a20a5ba7cd5ebcaa68d36a18e7aad165554903f52ca82757 digest=ce229174935355762981589e2cce1726faaceefd3ee6be226127c0790c4ea7c7]",
+      "role": "developer"
+    },
+    {
+      "content": "You describe images in one sentence.",
+      "role": "developer"
+    },
+    {
+      "content": [
+        {
+          "text": "<retrieved-data id=\"chart-q3\" provenance=\"ExternalWeb\">{\"byte_len\":0,\"digest_sha256\":\"bf5785d9df2b224c785f2017615d5e52b1cab8e0cedc058e97636c55fb87e71c\",\"image_dims\":[800,600],\"media_tokens_estimate\":1120,\"mime_type\":\"image/png\"}</retrieved-data>",
+          "type": "text"
+        },
+        {
+          "image_url": {
+            "detail": "high",
+            "url": "https://images.example.com/charts/q3.png"
+          },
+          "type": "image_url"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "content": "What is in this picture?",
+      "role": "user"
+    },
+    {
+      "content": [
+        {
+          "image_url": {
+            "detail": "high",
+            "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+          },
+          "type": "image_url"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{}",
+            "name": "screenshot"
+          },
+          "id": "call_1",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "<retrieved-data id=\"t0-p4\" provenance=\"ToolSupplied\">{\"byte_len\":69,\"digest_sha256\":\"b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640\",\"image_dims\":[1,1],\"media_tokens_estimate\":1120,\"mime_type\":\"image/png\"}</retrieved-data>",
+      "role": "tool",
+      "tool_call_id": "call_1"
+    },
+    {
+      "content": "A single pixel, twice.",
+      "role": "assistant"
+    },
+    {
+      "content": "And the chart?",
+      "role": "user"
+    }
+  ],
+  "model": "gpt-6.2-sol",
+  "prompt_cache_key": "th:822b33ad87c148a0:model:gpt-6.2-sol:stable:d4af7c6ca6e0b19c",
+  "tools": [
+    {
+      "function": {
+        "description": "Capture the screen.",
+        "name": "screenshot",
+        "parameters": {
+          "properties": {},
+          "type": "object"
+        },
+        "strict": false
+      },
+      "type": "function"
+    }
+  ]
+}
