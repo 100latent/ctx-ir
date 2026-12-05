@@ -94,6 +94,11 @@ pub struct HeuristicParams {
     pub cjk_tokens_per_char_milli: u32,
     /// UTF-8 bytes per token for other non-ASCII characters (emoji, symbols).
     pub symbol_bytes_per_token_milli: u32,
+    /// Characters per token for an opaque identifier: a run of ASCII letters and digits
+    /// of at least [`OPAQUE_MIN_LEN`] characters that mixes both, such as base64, hex
+    /// digests or API keys. Tokenizers have few merges for random strings, so such a
+    /// run costs the larger of this rate and the word and digit rates.
+    pub opaque_chars_per_token_milli: u32,
     /// Multiplier on the total, in thousandths (1000 = none).
     pub margin_milli: u32,
 }
@@ -110,6 +115,7 @@ impl HeuristicParams {
                 whitespace_per_token_milli: 8_000,
                 cjk_tokens_per_char_milli: 1_000,
                 symbol_bytes_per_token_milli: 2_000,
+                opaque_chars_per_token_milli: 1_450,
                 margin_milli: 1_050,
             },
             TokenizerProfile::Anthropic => Self {
@@ -120,6 +126,7 @@ impl HeuristicParams {
                 whitespace_per_token_milli: 4_000,
                 cjk_tokens_per_char_milli: 1_500,
                 symbol_bytes_per_token_milli: 1_500,
+                opaque_chars_per_token_milli: 1_100,
                 margin_milli: 1_100,
             },
             TokenizerProfile::Gemini => Self {
@@ -130,6 +137,7 @@ impl HeuristicParams {
                 whitespace_per_token_milli: 4_000,
                 cjk_tokens_per_char_milli: 1_000,
                 symbol_bytes_per_token_milli: 2_000,
+                opaque_chars_per_token_milli: 1_400,
                 margin_milli: 1_100,
             },
             TokenizerProfile::Conservative => {
@@ -148,12 +156,17 @@ impl HeuristicParams {
                     whitespace_per_token_milli: min(|p| p.whitespace_per_token_milli),
                     cjk_tokens_per_char_milli: max(|p| p.cjk_tokens_per_char_milli),
                     symbol_bytes_per_token_milli: min(|p| p.symbol_bytes_per_token_milli),
+                    opaque_chars_per_token_milli: min(|p| p.opaque_chars_per_token_milli),
                     margin_milli: max(|p| p.margin_milli),
                 }
             }
         }
     }
 }
+
+/// The shortest letter-and-digit run charged as an opaque identifier. Shorter mixed
+/// runs (`v2`, `utf8`, `row42`, `sha256`) are ordinary words.
+pub const OPAQUE_MIN_LEN: usize = 12;
 
 /// Deterministic run-based token estimator. See the [module docs](self).
 #[derive(Clone, Debug)]
@@ -260,10 +273,36 @@ impl HeuristicCounter {
     }
 }
 
+/// A maximal run of letters and digits, charged as one unit so an opaque identifier
+/// can be priced as a whole.
+#[derive(Default)]
+struct WordChunk {
+    tokens: u64,
+    chars: u64,
+    letters: bool,
+    digits: bool,
+}
+
+impl WordChunk {
+    fn finish(&mut self, p: &HeuristicParams) -> u64 {
+        let chunk = std::mem::take(self);
+        let opaque = chunk.letters && chunk.digits && chunk.chars >= OPAQUE_MIN_LEN as u64;
+        if opaque {
+            chunk.tokens.max(run_tokens(
+                chunk.chars * 1_000,
+                p.opaque_chars_per_token_milli,
+            ))
+        } else {
+            chunk.tokens
+        }
+    }
+}
+
 impl TokenCounter for HeuristicCounter {
     fn count_text(&self, text: &str) -> u64 {
         let p = &self.params;
         let mut total = 0u64;
+        let mut word = WordChunk::default();
         let mut chars = text.char_indices().peekable();
         while let Some((start, ch)) = chars.next() {
             let class = classify(ch);
@@ -278,14 +317,30 @@ impl TokenCounter for HeuristicCounter {
                 chars.next();
             }
             let run = &text[start..end];
+            match class {
+                Class::Letter => {
+                    word.tokens += self.letter_run(run);
+                    word.chars += count;
+                    word.letters = true;
+                    continue;
+                }
+                Class::Digit => {
+                    word.tokens += run_tokens(count * 1_000, p.digits_per_token_milli);
+                    word.chars += count;
+                    word.digits = true;
+                    continue;
+                }
+                _ => total += word.finish(p),
+            }
             total += match class {
-                Class::Letter => self.letter_run(run),
-                Class::Digit => run_tokens(count * 1_000, p.digits_per_token_milli),
+                Class::Letter | Class::Digit => 0,
                 Class::Punct => run_tokens(count * 1_000, p.punct_per_token_milli),
                 Class::Space => {
+                    // A single space merges into the word after it. Not into a number:
+                    // o200k and SentencePiece split the space off before digits.
                     let before_word = chars
                         .peek()
-                        .is_some_and(|&(_, n)| matches!(classify(n), Class::Letter | Class::Digit));
+                        .is_some_and(|&(_, n)| classify(n) == Class::Letter);
                     if run == " " && before_word {
                         0
                     } else {
@@ -298,6 +353,7 @@ impl TokenCounter for HeuristicCounter {
                 }
             };
         }
+        total += word.finish(p);
         (total * u64::from(p.margin_milli)).div_ceil(1_000)
     }
 
