@@ -435,6 +435,8 @@ pub struct L1Plan {
         skip_serializing_if = "crate::profile::ContextProfile::is_standard"
     )]
     pub(crate) context_profile: crate::profile::ContextProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) opening_turn: Option<String>,
 }
 
 /// Read access. The fields are private so a plan or layout can only come from the
@@ -451,6 +453,13 @@ impl L1Plan {
     /// or recompile from L0.
     pub fn verify(&self) -> Result<(), CompileError> {
         let bad = |msg: String| Err(CompileError::InconsistentState(msg));
+        if self
+            .opening_turn
+            .as_deref()
+            .is_some_and(|t| t.trim().is_empty())
+        {
+            return bad("opening_turn is empty or whitespace".into());
+        }
         let mut taint = SecurityLabel::bottom();
         for u in &self.admitted_units {
             if u.effective_tool.is_some()
@@ -582,6 +591,12 @@ impl L1Plan {
         &self.context_profile
     }
 
+    /// The trusted user message sent when the request holds no conversation (see
+    /// [`crate::l0::L0ContextInput::opening_turn`]).
+    pub fn opening_turn(&self) -> Option<&str> {
+        self.opening_turn.as_deref()
+    }
+
     pub fn request_params(&self) -> &RequestParams {
         &self.request_params
     }
@@ -604,6 +619,7 @@ impl L1Plan {
 ///     output_headroom: 4_096,
 ///     thinking_budget: 1_024,
 ///     durable_zone_quantum: 4_096,
+///     instruction_role: Default::default(),
 /// };
 /// assert_eq!(compute_usable_budget(&spec)?, 26_880);
 /// # Ok::<(), ctx_ir::l1::CompileError>(())
@@ -796,9 +812,20 @@ pub fn compile_l0_to_l1(
         .iter()
         .filter(|u| u.tool_definition.is_some())
         .count();
+    // The opening turn is reserved whether or not it is sent: whether the conversation
+    // ends up empty is only known after budgeting.
+    let opening_turn_cost = input.opening_turn.as_ref().map_or(0, |text| {
+        oracle.measure_unit(
+            &ContentAtom::Text(text.clone()),
+            "opening_turn",
+            None,
+            ProvenanceOrigin::TrustedDeterministic,
+        )
+    });
     let fixed_overhead = oracle
         .measure_fixed_overhead(&input.target_model)
-        .saturating_add(oracle.measure_tool_catalog(&input.target_model, tool_count));
+        .saturating_add(oracle.measure_tool_catalog(&input.target_model, tool_count))
+        .saturating_add(opening_turn_cost);
 
     let mut attempt_taint = SecurityLabel::bottom();
     let mut mandatory_units = Vec::new();
@@ -1181,6 +1208,7 @@ pub fn compile_l0_to_l1(
         policy: input.policy.clone(),
         request_params: input.request_params.clone(),
         context_profile: input.context_profile.clone(),
+        opening_turn: input.opening_turn.clone(),
         attempt_taint,
         admitted_units,
         admitted_turns: kept_rev,
@@ -1248,6 +1276,7 @@ mod tests {
             output_headroom: 4_000,
             thinking_budget: 2_000,
             durable_zone_quantum: 4_096,
+            instruction_role: Default::default(),
         }
     }
 
@@ -1315,6 +1344,7 @@ mod tests {
         let input = L0ContextInput {
             request_params: Default::default(),
             context_profile: Default::default(),
+            opening_turn: None,
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -1352,6 +1382,7 @@ mod tests {
         let input = L0ContextInput {
             request_params: Default::default(),
             context_profile: Default::default(),
+            opening_turn: None,
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -1500,6 +1531,7 @@ mod tests {
             let input = L0ContextInput {
                 request_params: Default::default(),
                 context_profile: Default::default(),
+                opening_turn: None,
                 schema_version: 1,
                 tenant_id: "t1".into(),
                 execution_id: "e1".into(),
@@ -1578,6 +1610,7 @@ mod tests {
         let input = L0ContextInput {
             request_params: Default::default(),
             context_profile: Default::default(),
+            opening_turn: None,
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
