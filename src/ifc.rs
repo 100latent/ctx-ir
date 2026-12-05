@@ -70,6 +70,10 @@ pub enum OmissionReason {
     UntrustedToolBlocked,
     BudgetExceeded,
     CompactionPruned,
+    /// `DisclosureScope::Secret` content, which no policy admits.
+    SecretExcluded,
+    /// Private content carrying outside provenance, under hired delegation.
+    HiredDelegationMixBlocked,
 }
 
 /// Reasons a required unit fails compilation closed under IFC.
@@ -80,6 +84,12 @@ pub enum IfcRefusalReason {
     MaxDisclosureExceeded,
     HiredDelegationConfidential,
     UntrustedToolDefinition,
+    /// `DisclosureScope::Secret` content, which no policy admits.
+    SecretContent,
+    /// Provenance above a `Caveat::MaxProvenance` cap.
+    MaxProvenanceExceeded,
+    /// A hired delegation would receive private content together with outside content.
+    HiredDelegationPrivateWithOutside,
 }
 
 /// Reason an admitted atom had free text, arbitrary JSON strings, or raw media stripped.
@@ -103,6 +113,21 @@ pub enum IfcDecision {
 }
 
 /// Total finite-lattice IFC evaluator over `(AttemptPolicy, SecurityLabel, AtomClass, RetentionClass)`.
+///
+/// Rules, first match wins. An excluded item is refused when required and omitted when
+/// optional.
+///
+/// 0. `Secret` disclosure is always excluded, before any redaction can apply.
+/// 1. `NoExternalContent` excludes outside provenance (`OutsideSupplied`, `ExternalWeb`);
+///    `MaxProvenance(cap)` excludes provenance above `cap`.
+/// 2. `DisclosableOnly` excludes everything above `Public`; `MaxDisclosure(cap)` excludes
+///    disclosure above `cap`.
+/// 3. Under `hired_delegation`, `Confidential` is excluded, and so is any single label
+///    that is both private and outside (the policy-level side choice is checked by
+///    [`crate::l0::validate_policy`] and [`check_attempt_taint`]).
+/// 4. A tool definition must be `TrustedDeterministic`.
+/// 5. Under `irreversible_actions`, admitted `ExternalWeb` content is redacted to digests
+///    and shape; `blind_evaluation` elides standing scores on facts.
 ///
 /// # Examples
 ///
@@ -142,68 +167,93 @@ pub fn evaluate_ifc(
     atom_class: AtomClass,
     retention: RetentionClass,
 ) -> IfcDecision {
-    // 1. NoExternalContent caveat
+    let exclude = |refusal: IfcRefusalReason, omission: OmissionReason| match retention {
+        RetentionClass::Required => IfcDecision::RefuseRequired(refusal),
+        RetentionClass::Optional => IfcDecision::Omit(omission),
+    };
+
+    // 0. Secret content never reaches a model, under any policy and in any form. This
+    //    runs first so no later rule can turn it into a redacted projection (whose digest
+    //    could still disclose a low-entropy secret).
+    if label.disclosure == DisclosureScope::Secret {
+        return exclude(
+            IfcRefusalReason::SecretContent,
+            OmissionReason::SecretExcluded,
+        );
+    }
+
+    // 1. NoExternalContent caveat: no outside content (OutsideSupplied or ExternalWeb).
     if policy
         .disclosure_caveats
         .contains(&Caveat::NoExternalContent)
-        && label.provenance == ProvenanceOrigin::ExternalWeb
+        && label.provenance.is_outside()
     {
-        return match retention {
-            RetentionClass::Required => {
-                IfcDecision::RefuseRequired(IfcRefusalReason::NoExternalContentCaveat)
-            }
-            RetentionClass::Optional => IfcDecision::Omit(OmissionReason::CaveatRefused),
-        };
+        return exclude(
+            IfcRefusalReason::NoExternalContentCaveat,
+            OmissionReason::CaveatRefused,
+        );
     }
 
-    // 2. DisclosableOnly caveat (blocks TenantRestricted and Confidential)
-    if policy.disclosure_caveats.contains(&Caveat::DisclosableOnly)
-        && label.disclosure >= DisclosureScope::TenantRestricted
-    {
-        return match retention {
-            RetentionClass::Required => {
-                IfcDecision::RefuseRequired(IfcRefusalReason::DisclosableOnlyCaveat)
+    // 1b. Explicit MaxProvenance caveat.
+    for caveat in &policy.disclosure_caveats {
+        if let Caveat::MaxProvenance(cap) = caveat {
+            if label.provenance > *cap {
+                return exclude(
+                    IfcRefusalReason::MaxProvenanceExceeded,
+                    OmissionReason::CaveatRefused,
+                );
             }
-            RetentionClass::Optional => IfcDecision::Omit(OmissionReason::CaveatRefused),
-        };
+        }
+    }
+
+    // 2. DisclosableOnly caveat: Public only.
+    if policy.disclosure_caveats.contains(&Caveat::DisclosableOnly) && label.disclosure.is_private()
+    {
+        return exclude(
+            IfcRefusalReason::DisclosableOnlyCaveat,
+            OmissionReason::CaveatRefused,
+        );
     }
 
     // 3. Explicit MaxDisclosure caveat
     for caveat in &policy.disclosure_caveats {
         if let Caveat::MaxDisclosure(cap) = caveat {
             if label.disclosure > *cap {
-                return match retention {
-                    RetentionClass::Required => {
-                        IfcDecision::RefuseRequired(IfcRefusalReason::MaxDisclosureExceeded)
-                    }
-                    RetentionClass::Optional => IfcDecision::Omit(OmissionReason::CaveatRefused),
-                };
+                return exclude(
+                    IfcRefusalReason::MaxDisclosureExceeded,
+                    OmissionReason::CaveatRefused,
+                );
             }
         }
     }
 
-    // 4. Cross-boundary hired delegation cannot carry Confidential data
-    if policy.hired_delegation && label.disclosure == DisclosureScope::Confidential {
-        return match retention {
-            RetentionClass::Required => {
-                IfcDecision::RefuseRequired(IfcRefusalReason::HiredDelegationConfidential)
-            }
-            RetentionClass::Optional => {
-                IfcDecision::Omit(OmissionReason::ConfidentialDelegationBlocked)
-            }
-        };
+    if policy.hired_delegation {
+        // 4. A hired delegate never receives Confidential data.
+        if label.disclosure >= DisclosureScope::Confidential {
+            return exclude(
+                IfcRefusalReason::HiredDelegationConfidential,
+                OmissionReason::ConfidentialDelegationBlocked,
+            );
+        }
+        // 4b. ...nor private and outside content together. `validate_policy` makes a hired
+        //     policy exclude one side with a caveat, so the rules above normally catch
+        //     this first; it is kept so the evaluator is total on its own.
+        if label.disclosure.is_private() && label.provenance.is_outside() {
+            return exclude(
+                IfcRefusalReason::HiredDelegationPrivateWithOutside,
+                OmissionReason::HiredDelegationMixBlocked,
+            );
+        }
     }
 
     // 5. Zone 0 ToolDefinition requires TrustedDeterministic provenance
     if atom_class == AtomClass::ToolDefinition
         && label.provenance != ProvenanceOrigin::TrustedDeterministic
     {
-        return match retention {
-            RetentionClass::Required => {
-                IfcDecision::RefuseRequired(IfcRefusalReason::UntrustedToolDefinition)
-            }
-            RetentionClass::Optional => IfcDecision::Omit(OmissionReason::UntrustedToolBlocked),
-        };
+        return exclude(
+            IfcRefusalReason::UntrustedToolDefinition,
+            OmissionReason::UntrustedToolBlocked,
+        );
     }
 
     let elide_standing = policy.blind_evaluation && atom_class == AtomClass::FactBlock;
@@ -217,6 +267,56 @@ pub fn evaluate_ifc(
     }
 
     IfcDecision::AdmitFull { elide_standing }
+}
+
+/// Attempt-level check over `taint`, the join of every label a plan or layout admitted.
+///
+/// Each item is judged on its own by [`evaluate_ifc`]; this judges the attempt as a whole,
+/// so a rule cannot be met item by item and broken in aggregate (for example a hired
+/// delegate receiving private content in one unit and outside content in another). It
+/// fails when the taint holds `Secret` content, exceeds a caveat's disclosure or
+/// provenance ceiling, or, under hired delegation, combines private and outside content.
+/// [`crate::l1::L1Plan::verify`] and [`crate::l2::L2Layout::verify`] run it, so it guards
+/// compilation, `append_delta`, `compact_turns` and lowering.
+///
+/// # Examples
+///
+/// ```rust
+/// use ctx_ir::ifc::{check_attempt_taint, IfcRefusalReason};
+/// use ctx_ir::l0::{AttemptPolicy, AuthorityTier, Caveat, DisclosureScope, SecurityLabel};
+///
+/// let policy = AttemptPolicy {
+///     hired_delegation: true,
+///     disclosure_caveats: vec![Caveat::NoExternalContent],
+///     ..AttemptPolicy::default()
+/// };
+/// // Private content alone is fine for a hired delegate on the private side...
+/// let private = SecurityLabel::trusted(AuthorityTier::SystemInstruction);
+/// assert!(check_attempt_taint(&policy, &private).is_ok());
+/// // ...but joined with outside content it is refused.
+/// let mixed = private.join(&SecurityLabel::outside_supplied());
+/// assert!(check_attempt_taint(&policy, &mixed).is_err());
+/// ```
+pub fn check_attempt_taint(
+    policy: &AttemptPolicy,
+    taint: &SecurityLabel,
+) -> Result<(), IfcRefusalReason> {
+    if taint.disclosure == DisclosureScope::Secret {
+        return Err(IfcRefusalReason::SecretContent);
+    }
+    if policy.hired_delegation && taint.disclosure >= DisclosureScope::Confidential {
+        return Err(IfcRefusalReason::HiredDelegationConfidential);
+    }
+    if policy.hired_delegation && taint.disclosure.is_private() && taint.provenance.is_outside() {
+        return Err(IfcRefusalReason::HiredDelegationPrivateWithOutside);
+    }
+    if taint.disclosure > policy.disclosure_ceiling() {
+        return Err(IfcRefusalReason::MaxDisclosureExceeded);
+    }
+    if taint.provenance > policy.provenance_ceiling() {
+        return Err(IfcRefusalReason::MaxProvenanceExceeded);
+    }
+    Ok(())
 }
 
 /// Sanitizes and bounds a display name so untrusted labels cannot smuggle control characters
@@ -657,42 +757,28 @@ mod tests {
     use super::*;
     use crate::l0::{AuthorityTier, EncryptionScope, RiskTier};
 
+    /// Checks every state of the finite product lattice against an independent statement
+    /// of the rules: a unit is excluded exactly when one of them applies, an exclusion is
+    /// a refusal for required content and an omission for optional content, `Secret` is
+    /// always excluded with its own reason, and only admitted web content under
+    /// irreversible actions is redacted.
     #[test]
     fn exhaustive_finite_product_lattice_coverage() {
         let bools = [false, true];
-        let risks = [
-            RiskTier::Low,
-            RiskTier::Medium,
-            RiskTier::High,
-            RiskTier::Critical,
-        ];
+        let risks = [RiskTier::Low, RiskTier::Critical];
         let authorities = [
             AuthorityTier::SystemInstruction,
             AuthorityTier::AuthoritativeFact,
             AuthorityTier::ToolOutput,
             AuthorityTier::ExternalObservation,
         ];
-        let disclosures = [
-            DisclosureScope::Public,
-            DisclosureScope::Internal,
-            DisclosureScope::TenantRestricted,
-            DisclosureScope::Confidential,
-        ];
-        let provenances = [
-            ProvenanceOrigin::TrustedDeterministic,
-            ProvenanceOrigin::SenderSupplied,
-            ProvenanceOrigin::ToolSupplied,
-            ProvenanceOrigin::ExternalWeb,
-        ];
-        let max_disclosures = [
-            None,
-            Some(DisclosureScope::Public),
-            Some(DisclosureScope::Internal),
-            Some(DisclosureScope::TenantRestricted),
-            Some(DisclosureScope::Confidential),
-        ];
+        let max_disclosures: Vec<Option<DisclosureScope>> = std::iter::once(None)
+            .chain(DisclosureScope::ALL.into_iter().map(Some))
+            .collect();
+        let max_provenances: Vec<Option<ProvenanceOrigin>> = std::iter::once(None)
+            .chain(ProvenanceOrigin::ALL.into_iter().map(Some))
+            .collect();
         let key_sets = [vec![], vec!["k-1".to_string()]];
-        let scopes = [EncryptionScope::Tenant, EncryptionScope::Execution];
 
         let mut total_states = 0usize;
         for &irreversible_actions in &bools {
@@ -702,144 +788,122 @@ mod tests {
                         for &blind_evaluation in &bools {
                             for &hired_delegation in &bools {
                                 for &max_disc in &max_disclosures {
-                                    let mut caveats = Vec::new();
-                                    if disclosable_only {
-                                        caveats.push(Caveat::DisclosableOnly);
-                                    }
-                                    if no_external {
-                                        caveats.push(Caveat::NoExternalContent);
-                                    }
-                                    if let Some(cap) = max_disc {
-                                        caveats.push(Caveat::MaxDisclosure(cap));
-                                    }
-                                    let policy = AttemptPolicy {
-                                        irreversible_actions,
-                                        risk_level,
-                                        disclosure_caveats: caveats,
-                                        blind_evaluation,
-                                        hired_delegation,
-                                    };
-
-                                    for &authority in &authorities {
-                                        for &disclosure in &disclosures {
-                                            for &provenance in &provenances {
-                                                for key_ids in &key_sets {
-                                                    for enc_scope in &scopes {
+                                    for &max_prov in &max_provenances {
+                                        let mut caveats = Vec::new();
+                                        if disclosable_only {
+                                            caveats.push(Caveat::DisclosableOnly);
+                                        }
+                                        if no_external {
+                                            caveats.push(Caveat::NoExternalContent);
+                                        }
+                                        if let Some(cap) = max_disc {
+                                            caveats.push(Caveat::MaxDisclosure(cap));
+                                        }
+                                        if let Some(cap) = max_prov {
+                                            caveats.push(Caveat::MaxProvenance(cap));
+                                        }
+                                        let policy = AttemptPolicy {
+                                            irreversible_actions,
+                                            risk_level,
+                                            disclosure_caveats: caveats,
+                                            blind_evaluation,
+                                            hired_delegation,
+                                        };
+                                        for &authority in &authorities {
+                                            for disclosure in DisclosureScope::ALL {
+                                                for provenance in ProvenanceOrigin::ALL {
+                                                    for key_ids in &key_sets {
                                                         let label = SecurityLabel {
                                                             authority,
                                                             disclosure,
                                                             provenance,
                                                             content_key_ids: key_ids.clone(),
-                                                            encryption_scope: enc_scope.clone(),
+                                                            encryption_scope:
+                                                                EncryptionScope::Execution,
                                                         };
-                                                        for &atom_class in &AtomClass::ALL {
-                                                            for &retention in &RetentionClass::ALL {
+                                                        for atom_class in AtomClass::ALL {
+                                                            for retention in RetentionClass::ALL {
                                                                 total_states += 1;
                                                                 let decision = evaluate_ifc(
                                                                     &policy, &label, atom_class,
                                                                     retention,
                                                                 );
-
-                                                                if no_external
-                                                                    && provenance
-                                                                        == ProvenanceOrigin::ExternalWeb
-                                                                {
-                                                                    assert!(matches!(
-                                                                        decision,
-                                                                        IfcDecision::Omit(_)
-                                                                            | IfcDecision::RefuseRequired(_)
-                                                                    ));
-                                                                }
-
-                                                                if disclosable_only
-                                                                    && disclosure
-                                                                        >= DisclosureScope::TenantRestricted
-                                                                {
-                                                                    assert!(matches!(
-                                                                        decision,
-                                                                        IfcDecision::Omit(_)
-                                                                            | IfcDecision::RefuseRequired(_)
-                                                                    ));
-                                                                }
-
-                                                                if let Some(cap) = max_disc {
-                                                                    if disclosure > cap {
-                                                                        assert!(matches!(
-                                                                            decision,
-                                                                            IfcDecision::Omit(_)
-                                                                                | IfcDecision::RefuseRequired(_)
-                                                                        ));
-                                                                    }
-                                                                }
-
-                                                                if hired_delegation
-                                                                    && disclosure
-                                                                        == DisclosureScope::Confidential
-                                                                {
-                                                                    assert!(matches!(
-                                                                        decision,
-                                                                        IfcDecision::Omit(_)
-                                                                            | IfcDecision::RefuseRequired(_)
-                                                                    ));
-                                                                }
-
-                                                                if atom_class
-                                                                    == AtomClass::ToolDefinition
-                                                                    && provenance
-                                                                        != ProvenanceOrigin::TrustedDeterministic
-                                                                {
-                                                                    assert!(matches!(
-                                                                        decision,
-                                                                        IfcDecision::Omit(_)
-                                                                            | IfcDecision::RefuseRequired(_)
-                                                                    ));
-                                                                }
-
-                                                                if irreversible_actions
-                                                                    && provenance
-                                                                        == ProvenanceOrigin::ExternalWeb
-                                                                {
-                                                                    assert!(!matches!(
-                                                                        decision,
-                                                                        IfcDecision::AdmitFull { .. }
-                                                                    ));
-                                                                }
-
-                                                                if retention
-                                                                    == RetentionClass::Required
-                                                                {
-                                                                    assert!(!matches!(
-                                                                        decision,
-                                                                        IfcDecision::Omit(_)
-                                                                    ));
-                                                                }
-
-                                                                if retention
-                                                                    == RetentionClass::Optional
-                                                                {
-                                                                    assert!(!matches!(
-                                                                        decision,
-                                                                        IfcDecision::RefuseRequired(
-                                                                            _
-                                                                        )
-                                                                    ));
-                                                                }
-
-                                                                if blind_evaluation
+                                                                let private =
+                                                                    disclosure.is_private();
+                                                                let outside =
+                                                                    provenance.is_outside();
+                                                                let excluded = disclosure
+                                                                    == DisclosureScope::Secret
+                                                                    || (no_external && outside)
+                                                                    || max_prov
+                                                                        .is_some_and(|c| provenance > c)
+                                                                    || (disclosable_only && private)
+                                                                    || max_disc
+                                                                        .is_some_and(|c| disclosure > c)
+                                                                    || (hired_delegation
+                                                                        && disclosure
+                                                                            >= DisclosureScope::Confidential)
+                                                                    || (hired_delegation
+                                                                        && private
+                                                                        && outside)
+                                                                    || (atom_class
+                                                                        == AtomClass::ToolDefinition
+                                                                        && provenance
+                                                                            != ProvenanceOrigin::TrustedDeterministic);
+                                                                let elide = blind_evaluation
                                                                     && atom_class
-                                                                        == AtomClass::FactBlock
+                                                                        == AtomClass::FactBlock;
+                                                                let expected = if excluded {
+                                                                    None
+                                                                } else if irreversible_actions
+                                                                    && provenance
+                                                                        == ProvenanceOrigin::ExternalWeb
                                                                 {
-                                                                    match decision {
-                                                                        IfcDecision::AdmitFull {
-                                                                            elide_standing,
+                                                                    Some(IfcDecision::AdmitRedactedProjection {
+                                                                        reason: RedactionReason::IrreversibleWebTaint,
+                                                                        elide_standing: elide,
+                                                                    })
+                                                                } else {
+                                                                    Some(IfcDecision::AdmitFull {
+                                                                        elide_standing: elide,
+                                                                    })
+                                                                };
+                                                                match (expected, retention, decision) {
+                                                                    (Some(e), _, d) => assert_eq!(
+                                                                        e, d,
+                                                                        "{policy:?} {label:?} {atom_class:?}"
+                                                                    ),
+                                                                    (
+                                                                        None,
+                                                                        RetentionClass::Required,
+                                                                        IfcDecision::RefuseRequired(r),
+                                                                    ) => {
+                                                                        if disclosure
+                                                                            == DisclosureScope::Secret
+                                                                        {
+                                                                            assert_eq!(
+                                                                                r,
+                                                                                IfcRefusalReason::SecretContent
+                                                                            );
                                                                         }
-                                                                        | IfcDecision::AdmitRedactedProjection {
-                                                                            elide_standing,
-                                                                            ..
-                                                                        } => assert!(elide_standing),
-                                                                        IfcDecision::Omit(_)
-                                                                        | IfcDecision::RefuseRequired(_) => {}
                                                                     }
+                                                                    (
+                                                                        None,
+                                                                        RetentionClass::Optional,
+                                                                        IfcDecision::Omit(r),
+                                                                    ) => {
+                                                                        if disclosure
+                                                                            == DisclosureScope::Secret
+                                                                        {
+                                                                            assert_eq!(
+                                                                                r,
+                                                                                OmissionReason::SecretExcluded
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                    (None, _, d) => panic!(
+                                                                        "expected exclusion, got {d:?} for {policy:?} {label:?} {atom_class:?} {retention:?}"
+                                                                    ),
                                                                 }
                                                             }
                                                         }
@@ -856,7 +920,7 @@ mod tests {
             }
         }
 
-        assert_eq!(total_states, 1_966_080);
+        assert_eq!(total_states, 2 * 2 * 16 * 6 * 6 * 4 * 5 * 5 * 2 * 6 * 2);
     }
 
     #[test]

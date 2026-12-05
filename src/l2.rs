@@ -2,8 +2,8 @@
 //! pure `append_delta`, and `TurnGroup` compaction with taint-join preservation.
 
 use crate::ifc::{
-    evaluate_ifc, opaque_handle, project_atom, project_turn_group, safe_identifier, AtomClass,
-    IfcDecision, IfcRefusalReason, RetentionClass,
+    check_attempt_taint, evaluate_ifc, opaque_handle, project_atom, project_turn_group,
+    safe_identifier, AtomClass, IfcDecision, IfcRefusalReason, RetentionClass,
 };
 use crate::l0::RequestParams;
 use crate::l0::{
@@ -270,6 +270,11 @@ impl L2Layout {
         if taint != self.attempt_taint.normalized() {
             return bad("attempt_taint does not cover every label in the layout");
         }
+        // The taint covers every label, so this holds the whole layout (compaction
+        // summaries, deltas and reconciled facts included) to the policy's rules.
+        crate::l0::validate_policy(&self.policy)?;
+        check_attempt_taint(&self.policy, &self.attempt_taint)
+            .map_err(CompileError::AttemptRefusedByPolicy)?;
         Ok(())
     }
 
@@ -557,9 +562,11 @@ fn lower_turn_group(
             // provider's signature check. IFC only admits it unredacted (see
             // `project_turn_group`).
             (TurnPartRole::AssistantReasoning { .. }, _) => raw_payload,
-            (TurnPartRole::ToolResult { .. }, _)
-            | (_, ProvenanceOrigin::ExternalWeb | ProvenanceOrigin::ToolSupplied) => {
+            (TurnPartRole::ToolResult { .. }, _) => {
                 escape_marked_data(&part.id, part.label.provenance, &raw_payload)
+            }
+            (_, provenance) if provenance.is_wrapped_data() => {
+                escape_marked_data(&part.id, provenance, &raw_payload)
             }
             _ => raw_payload,
         };
@@ -727,7 +734,7 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         let (payload, is_json) = render_atom_payload(&item.effective_atom)?;
 
         // Zones 1-3 accept STRICTLY ProvenanceOrigin::TrustedDeterministic.
-        // SenderSupplied, ToolSupplied, and ExternalWeb unconditionally enter Zone 4.
+        // SenderSupplied, ToolSupplied, OutsideSupplied and ExternalWeb unconditionally enter Zone 4.
         if !is_trusted_deterministic {
             zone4_mission_memory.push(DataSegment {
                 unit_id: item.unit_id.clone(),
@@ -933,6 +940,9 @@ pub fn append_delta(
         }
     }
 
+    check_attempt_taint(policy, &next.attempt_taint)
+        .map_err(CompileError::AttemptRefusedByPolicy)?;
+
     // Re-check total budget after delta addition
     let new_tail_tokens = measure_tail_tokens(&next.zone5_history_and_deltas.entries, oracle)?;
     let total_used = u64::from(next.prefix_tokens_used) + u64::from(new_tail_tokens);
@@ -981,11 +991,43 @@ pub fn append_delta(
 /// Compaction always runs under the layout's own `policy`. It cannot change policy: the
 /// retained turns were admitted under that policy, so a different (for example tighter)
 /// policy requires recompiling from L0 rather than relabelling an existing layout.
+///
+/// The summary is labelled with the join of every compacted entry's label. If whoever
+/// wrote it read anything else (the uncompiled transcript, omitted units, another
+/// document), use [`compact_turns_with_sources`] and declare that material's label, so
+/// the summary cannot carry it past the policy.
 pub fn compact_turns(
     prior: &L2Layout,
     compact_count: usize,
     summary_id: String,
     summary_text: String,
+    reconciled_facts: Vec<FactSegmentInput>,
+    oracle: &dyn MeasureOracle,
+) -> Result<L2Layout, CompileError> {
+    compact_turns_with_sources(
+        prior,
+        compact_count,
+        summary_id,
+        summary_text,
+        &SecurityLabel::bottom(),
+        reconciled_facts,
+        oracle,
+    )
+}
+
+/// [`compact_turns`] for a summary written from more than the compacted entries.
+/// `summary_sources` is the join of the labels of everything the summarizer read beyond
+/// them; the summary is labelled with that joined with the compacted entries' labels and
+/// judged as required content. So a summary drawn from `Secret` material refuses, one
+/// drawn from outside content is refused under `NoExternalContent` (or redacted under
+/// irreversible actions), and so on: compaction cannot launder a label.
+#[allow(clippy::too_many_arguments)]
+pub fn compact_turns_with_sources(
+    prior: &L2Layout,
+    compact_count: usize,
+    summary_id: String,
+    summary_text: String,
+    summary_sources: &SecurityLabel,
     reconciled_facts: Vec<FactSegmentInput>,
     oracle: &dyn MeasureOracle,
 ) -> Result<L2Layout, CompileError> {
@@ -1014,7 +1056,7 @@ pub fn compact_turns(
     let (compacted_slice, remaining_slice) =
         prior.zone5_history_and_deltas.entries.split_at(split_idx);
 
-    let mut compacted_label = SecurityLabel::bottom();
+    let mut compacted_label = summary_sources.normalized();
     let mut first_turn_index = 0u32;
     let mut found_first_turn = false;
     for entry in compacted_slice {
@@ -1155,6 +1197,9 @@ pub fn compact_turns(
             }
         }
     }
+
+    check_attempt_taint(policy, &next.attempt_taint)
+        .map_err(CompileError::AttemptRefusedByPolicy)?;
 
     let mut new_entries = Vec::with_capacity(1 + remaining_slice.len());
     new_entries.push(TailEntry::Turn(summary_group));

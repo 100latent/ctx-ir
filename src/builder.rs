@@ -150,6 +150,22 @@ impl ContextBuilder {
         self
     }
 
+    /// Adds a disclosure or provenance caveat (see [`crate::l0::Caveat`]).
+    pub fn caveat(mut self, caveat: crate::l0::Caveat) -> Self {
+        if !self.input.policy.disclosure_caveats.contains(&caveat) {
+            self.input.policy.disclosure_caveats.push(caveat);
+        }
+        self
+    }
+
+    /// Marks the recipient as a hired delegate outside the trust boundary. Pair it with
+    /// `Caveat::NoExternalContent` (private side) or `Caveat::DisclosableOnly` (outside
+    /// side); see [`AttemptPolicy::hired_delegation`].
+    pub fn hired_delegation(mut self, on: bool) -> Self {
+        self.input.policy.hired_delegation = on;
+        self
+    }
+
     /// How the layout zones group into cache segments (default
     /// [`crate::profile::ContextProfile::standard`]).
     pub fn context_profile(mut self, profile: crate::profile::ContextProfile) -> Self {
