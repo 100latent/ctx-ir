@@ -435,3 +435,25 @@ fn chat_template_requests_fixture_is_current() {
         path.display()
     );
 }
+
+#[test]
+fn cache_diagnostics_name_a_changed_instruction_role_or_opening_turn() {
+    use ctx_ir::{
+        compile,
+        receipt::{explain_cache, CacheBreak},
+    };
+    let oracle = FramingAwareOracle::default();
+    let fp = |b: ContextBuilder| compile(&b.build().unwrap(), &oracle).unwrap().receipt.cache;
+    let dev = fp(conversation(ProviderTarget::OpenAI));
+    let sys = fp(conversation(ProviderTarget::OpenAI).instruction_role(InstructionRole::System));
+    assert_eq!(
+        explain_cache(&dev, &sys).first_break,
+        Some(CacheBreak::Settings)
+    );
+    let a = fp(stable_only(ProviderTarget::OpenAI).opening_turn("Begin."));
+    let b = fp(stable_only(ProviderTarget::OpenAI).opening_turn("Start now."));
+    assert_eq!(
+        explain_cache(&a, &b).first_break,
+        Some(CacheBreak::Settings)
+    );
+}

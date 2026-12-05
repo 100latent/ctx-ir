@@ -229,11 +229,19 @@ impl CacheFingerprint {
     /// Fingerprints a layout.
     pub fn of(layout: &L2Layout) -> Result<Self, CompileError> {
         let spec = layout.target_model();
-        let settings = serde_json::json!({
+        let mut settings = serde_json::json!({
             "output_headroom": spec.output_headroom,
             "thinking_budget": spec.thinking_budget,
             "request_params": layout.request_params(),
         });
+        // Added only when set, so fingerprints of requests that use neither keep their
+        // earlier value.
+        if !spec.instruction_role.is_default() {
+            settings["instruction_role"] = serde_json::json!(spec.instruction_role);
+        }
+        if let Some(opening) = layout.opening_turn() {
+            settings["opening_turn"] = serde_json::json!(opening);
+        }
         let zones = [
             serde_json::json!(layout.zone0_tool_catalog()),
             serde_json::json!({
