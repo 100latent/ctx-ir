@@ -183,6 +183,58 @@ prefix is too short for the provider to cache at all.
 `service_tier` or `tool_choice`, go through `extra_param`. A key ctx-ir writes itself
 (`model`, `messages`, `tools`, token limits, thinking) is rejected rather than overridden.
 
+## OpenAI-compatible servers and open models
+
+OpenAI lowering sends the trusted instructions (Zones 1-3) as one `developer` message per
+block, OpenAI's recommended role for its own models. Servers that speak the OpenAI format
+for open models (vLLM, SGLang, llama.cpp and gateways in front of them) render the
+messages through the model's chat template, and most templates know only `system`. Some
+skip a `developer` message without an error (Qwen 3, GLM), others raise one (Qwen 3.5,
+Mistral). vLLM 0.34 and later rewrite `developer` to `system` themselves; earlier versions
+do not.
+
+For those servers, set the instruction role to `system`:
+
+```rust,ignore
+use ctx_ir::{builder::ContextBuilder, l0::{InstructionRole, ProviderTarget}};
+
+let input = ContextBuilder::new(ProviderTarget::OpenAI, "glm-5.3-flash")
+    .instruction_role(InstructionRole::System)
+    .system("sys", "You are a build agent.")
+    .user("Fix the failing parser test.")
+    .build()?;
+```
+
+The instructions then go in one leading `system` message, blocks separated by a blank
+line, which templates that take `system` only first or only once also accept. The message
+is one envelope slot whose `producer_ref` lists every block's producer (`a+b+c`). The
+setting lives on `TargetModelSpec::instruction_role`, applies to both OpenAI wire formats,
+and is ignored for Anthropic and Gemini.
+
+`scripts/chat_template_check.py` renders requests from both settings through the GLM-5.3
+Flash, Qwen 3, Qwen 3.5, Llama 3.1, Mistral Small 3 and Gemma 3 templates, as sent and
+with vLLM 0.34's rewriting, and checks that every message reaches the prompt. Gemma 3's
+template also requires strictly alternating user and model turns and has no tool role,
+which a request with Zone 4 items or tool results does not meet; that is not covered yet.
+
+### Requests with only instructions
+
+A request with instructions, facts and tools but no Zone 4 data and no history (a task
+brief, say) has no user turn. Anthropic and Gemini reject such a request, and many chat
+templates raise an error or drop the system prompt, so lowering fails with
+`L3Error::EmptyConversation`. Set an opening turn to send instead:
+
+```rust,ignore
+let input = ContextBuilder::new(ProviderTarget::Anthropic, "claude-sonnet-5-5")
+    .system("brief", "Upgrade the parser to the 2026 grammar and open a pull request.")
+    .opening_turn("Begin.")
+    .build()?;
+```
+
+The opening turn is a trusted user message sent only when there is no conversation,
+including when budgeting dropped all of it. Its tokens are always counted in the fixed
+overhead.
+
 ## Persisting plans and layouts
 
 `L1Plan` and `L2Layout` serialize with serde, so a long-running agent can store its layout
