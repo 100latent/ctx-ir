@@ -46,6 +46,7 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
             disclosure_caveats: vec![],
             blind_evaluation: true,
             hired_delegation: false,
+            tool_permissions: None,
         },
         state_revision: 12,
         units: vec![

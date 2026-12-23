@@ -39,6 +39,7 @@
 //!         disclosure_caveats: vec![],
 //!         blind_evaluation: false,
 //!         hired_delegation: false,
+//!         tool_permissions: None,
 //!     },
 //!     state_revision: 1,
 //!     units: vec![SourceUnit {
@@ -78,6 +79,7 @@
 
 pub mod builder;
 pub mod cache;
+pub mod compaction;
 pub mod ifc;
 pub mod import;
 pub mod l0;
@@ -85,6 +87,7 @@ pub mod l1;
 pub mod l2;
 pub mod l3;
 pub mod media;
+pub mod permissions;
 pub mod profile;
 pub mod receipt;
 pub mod tokens;

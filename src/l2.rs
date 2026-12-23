@@ -161,14 +161,6 @@ impl HistoryAndTailZone {
     }
 }
 
-/// Content-level candidate prompt-cache breakpoint anchor.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrefixAnchor {
-    pub zone_index: u8,
-    pub segment_count: usize,
-    pub anchor_digest: String,
-}
-
 /// Typed 6-zone monotonic prefix layout (L2).
 ///
 /// Zone ordering and trust invariants:
@@ -209,7 +201,6 @@ pub struct L2Layout {
     pub(crate) zone4_mission_memory: Vec<DataSegment>,
     pub(crate) zone5_history_and_deltas: HistoryAndTailZone,
     pub(crate) frozen_prefix_digest: String,
-    pub(crate) cache_breakpoints: Vec<PrefixAnchor>,
 }
 
 /// Read access. The fields are private so a plan or layout can only come from the
@@ -321,6 +312,10 @@ impl L2Layout {
         // The taint covers every label, so this holds the whole layout (compaction
         // summaries, deltas and reconciled facts included) to the policy's rules.
         crate::l0::validate_policy(&self.policy)?;
+        let tools = self.zone0_tool_catalog.iter().map(|t| t.tool.name.as_str());
+        if let Some(tool) = self.policy.unlisted_tool(tools) {
+            return Err(crate::l0::L0Error::ToolWithoutPermission(tool.to_string()).into());
+        }
         check_attempt_taint(&self.policy, &self.attempt_taint)
             .map_err(CompileError::AttemptRefusedByPolicy)?;
         Ok(())
@@ -406,10 +401,6 @@ impl L2Layout {
 
     pub fn frozen_prefix_digest(&self) -> &str {
         &self.frozen_prefix_digest
-    }
-
-    pub fn cache_breakpoints(&self) -> &[PrefixAnchor] {
-        &self.cache_breakpoints
     }
 }
 
@@ -548,60 +539,6 @@ fn compute_frozen_prefix_digest(
     });
     let canonical = canonicalize_json_value(&val)?;
     Ok(sha256_hex(canonical.as_bytes()))
-}
-
-fn compute_breakpoints(
-    z0: &[ToolSegment],
-    z1_pol: &[PolicySegment],
-    z2: &[InstructionSegment],
-    z3: &[FactSegment],
-    z4: &[DataSegment],
-    entries: &[TailEntry],
-) -> Result<Vec<PrefixAnchor>, CompileError> {
-    let mut anchors = Vec::new();
-    if !z0.is_empty() {
-        let v = serde_json::to_value(z0).map_err(|e| CompileError::DeltaError(e.to_string()))?;
-        anchors.push(PrefixAnchor {
-            zone_index: 0,
-            segment_count: z0.len(),
-            anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
-        });
-    }
-    if !z1_pol.is_empty() || !z2.is_empty() {
-        let v = serde_json::json!({ "z1": z1_pol, "z2": z2 });
-        anchors.push(PrefixAnchor {
-            zone_index: 2,
-            segment_count: z1_pol.len() + z2.len(),
-            anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
-        });
-    }
-    if !z3.is_empty() {
-        let v = serde_json::to_value(z3).map_err(|e| CompileError::DeltaError(e.to_string()))?;
-        anchors.push(PrefixAnchor {
-            zone_index: 3,
-            segment_count: z3.len(),
-            anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
-        });
-    }
-    if !z4.is_empty() {
-        let v = serde_json::to_value(z4).map_err(|e| CompileError::DeltaError(e.to_string()))?;
-        anchors.push(PrefixAnchor {
-            zone_index: 4,
-            segment_count: z4.len(),
-            anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
-        });
-    }
-    if entries.len() > 1 {
-        let prefix_entries = &entries[..entries.len() - 1];
-        let v = serde_json::to_value(prefix_entries)
-            .map_err(|e| CompileError::DeltaError(e.to_string()))?;
-        anchors.push(PrefixAnchor {
-            zone_index: 5,
-            segment_count: prefix_entries.len(),
-            anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
-        });
-    }
-    Ok(anchors)
 }
 
 fn lower_turn_group(
@@ -884,15 +821,6 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         &zone4_mission_memory,
     )?;
 
-    let cache_breakpoints = compute_breakpoints(
-        &zone0_tool_catalog,
-        &zone1_tenant_policy,
-        &zone2_role_playbook,
-        &zone3_frozen_facts,
-        &zone4_mission_memory,
-        &entries,
-    )?;
-
     Ok(L2Layout {
         target_model: plan.target_model.clone(),
         tenant_id: plan.tenant_id.clone(),
@@ -914,7 +842,6 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         zone4_mission_memory,
         zone5_history_and_deltas: HistoryAndTailZone { entries },
         frozen_prefix_digest,
-        cache_breakpoints,
     })
 }
 
@@ -1020,14 +947,6 @@ pub fn append_delta(
         &next.zone4_mission_memory,
     )?;
     next.frozen_prefix_digest = new_prefix_digest.clone();
-    next.cache_breakpoints = compute_breakpoints(
-        &next.zone0_tool_catalog,
-        &next.zone1_tenant_policy,
-        &next.zone2_role_playbook,
-        &next.zone3_frozen_facts,
-        &next.zone4_mission_memory,
-        &next.zone5_history_and_deltas.entries,
-    )?;
 
     let report = KeptPrefixReport {
         kept_zones: 5,
@@ -1048,6 +967,10 @@ pub fn append_delta(
 /// Compaction always runs under the layout's own `policy`. It cannot change policy: the
 /// retained turns were admitted under that policy, so a different (for example tighter)
 /// policy requires recompiling from L0 rather than relabelling an existing layout.
+///
+/// For Claude models with adaptive thinking, the thinking blocks of the kept turns are
+/// dropped: the model binds them to the history the summary replaces and would refuse the
+/// request. They are kept for every other target.
 ///
 /// The summary is labelled with the join of every compacted entry's label. If whoever
 /// wrote it read anything else (the uncompiled transcript, omitted units, another
@@ -1260,7 +1183,24 @@ pub fn compact_turns_with_sources(
 
     let mut new_entries = Vec::with_capacity(1 + remaining_slice.len());
     new_entries.push(TailEntry::Turn(summary_group));
-    new_entries.extend(remaining_slice.iter().cloned());
+    let drop_reasoning = crate::compaction::drops_reasoning(&next.target_model);
+    for entry in remaining_slice {
+        let stripped = match entry {
+            TailEntry::Turn(t) if drop_reasoning => {
+                crate::compaction::without_reasoning(&t.original_turn)
+            }
+            _ => None,
+        };
+        match stripped {
+            None => new_entries.push(entry.clone()),
+            // A turn that held nothing but reasoning goes with it.
+            Some(turn) if turn.parts.is_empty() => {}
+            Some(turn) => new_entries.push(TailEntry::Turn(lower_turn_group(
+                &turn,
+                &mut HashSet::new(),
+            )?)),
+        }
+    }
     next.zone5_history_and_deltas = HistoryAndTailZone {
         entries: new_entries,
     };
@@ -1292,14 +1232,6 @@ pub fn compact_turns_with_sources(
         &next.zone2_role_playbook,
         &next.zone3_frozen_facts,
         &next.zone4_mission_memory,
-    )?;
-    next.cache_breakpoints = compute_breakpoints(
-        &next.zone0_tool_catalog,
-        &next.zone1_tenant_policy,
-        &next.zone2_role_playbook,
-        &next.zone3_frozen_facts,
-        &next.zone4_mission_memory,
-        &next.zone5_history_and_deltas.entries,
     )?;
 
     Ok(next)
@@ -1352,6 +1284,7 @@ mod tests {
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
+                tool_permissions: None,
             },
             state_revision: 1,
             units: vec![SourceUnit {
@@ -1387,6 +1320,7 @@ mod tests {
             disclosure_caveats: vec![],
             blind_evaluation: false,
             hired_delegation: false,
+            tool_permissions: None,
         };
         let input = L0ContextInput {
             request_params: Default::default(),
