@@ -34,7 +34,15 @@ public record Layout(String json) {
 
     /** Adds turns, then deltas. {@code turn} may be null. */
     public Compiled append(Turn turn, List<Delta> deltas) {
-        List<Map<String, Object>> specs = deltas.stream()
+        return Compiled.from(call("append", Map.of("ops", ops(turn), "deltas", specs(deltas))));
+    }
+
+    private static List<Map<String, Object>> ops(Turn turn) {
+        return turn == null ? List.of() : turn.history;
+    }
+
+    private static List<Map<String, Object>> specs(List<Delta> deltas) {
+        return deltas.stream()
                 .<Map<String, Object>>map(delta -> {
                     Map<String, Object> spec = new LinkedHashMap<>();
                     spec.put("id", delta.id());
@@ -43,8 +51,74 @@ public record Layout(String json) {
                     return spec;
                 })
                 .toList();
-        return Compiled.from(
-                call("append", Map.of("ops", turn == null ? List.of() : turn.history, "deltas", specs)));
+    }
+
+    /**
+     * Reads the model's reply to this request. Parse it with the layout whose request you sent:
+     * that decides how far the reply is trusted.
+     */
+    public Reply parseReply(String body) {
+        return Reply.from(call("parse_reply", Map.of("body", body)));
+    }
+
+    /** Reads the reply to this request while it streams in. */
+    public ReplyStream streamReply() {
+        return new ReplyStream(this);
+    }
+
+    /**
+     * Adds the model's reply with the output of every tool it called. On a
+     * {@link CtxIrException.Kind#BUDGET} error, {@link #compact} and append the reply to the
+     * result.
+     */
+    public Compiled appendReply(Reply reply, List<ToolOutput> outputs) {
+        return appendReply(reply, outputs, null, List.of(), List.of());
+    }
+
+    /**
+     * Adds a reply with no tool calls, then the user's next message. Wait for that message
+     * before you add the reply.
+     */
+    public Compiled appendReply(Reply reply, Turn then) {
+        return appendReply(reply, List.of(), then, List.of(), List.of());
+    }
+
+    /**
+     * Adds the model's reply with the output of every tool it called, then a turn and deltas.
+     *
+     * @param then may be null
+     * @param derivedFrom IDs of the items the reply is based on. It goes stale with them.
+     */
+    public Compiled appendReply(
+            Reply reply, List<ToolOutput> outputs, Turn then, List<Delta> deltas, List<String> derivedFrom) {
+        List<Map<String, Object>> results = outputs.stream()
+                .map(output -> {
+                    Map<String, Object> spec = new LinkedHashMap<>();
+                    spec.put("call_id", output.callId());
+                    spec.put("content", History.content(output.content()));
+                    spec.put("label", output.label());
+                    spec.put("is_error", output.isError());
+                    spec.put("sources", output.sources());
+                    return spec;
+                })
+                .toList();
+        return Compiled.from(call(
+                "append_reply",
+                Map.of(
+                        "reply", reply.json(),
+                        "outputs", results,
+                        "derived_from", derivedFrom,
+                        "ops", ops(then),
+                        "deltas", specs(deltas))));
+    }
+
+    /**
+     * Records source versions and dependencies, and drops or flags what is out of date now.
+     * {@link Compiled#stale} says what changed. Authorize the tool calls of a reply before you
+     * refresh the layout it answers.
+     */
+    public Compiled refreshSources(Lineage lineage) {
+        return Compiled.from(call("refresh_sources", Map.of("lineage", lineage)));
     }
 
     /** Replaces the oldest turns with a summary, which inherits the taint of those turns. */
@@ -93,7 +167,7 @@ public record Layout(String json) {
         return new Layout(call("set_token_scale", Map.of("token_scale", permille)).textValue());
     }
 
-    private JsonNode call(String name, Map<String, Object> args) {
+    JsonNode call(String name, Map<String, Object> args) {
         Map<String, Object> all = new LinkedHashMap<>(args);
         all.put("layout", json);
         return Core.call(name, all);

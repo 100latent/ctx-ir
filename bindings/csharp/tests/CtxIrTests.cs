@@ -212,4 +212,93 @@ public class CtxIrTests
         var digest = layout.Lower().Digest;
         Parallel.For(0, 200, _ => Assert.Equal(digest, layout.Lower().Digest));
     }
+
+    private static string TestData(string name) => File.ReadAllText($"testdata/{name}");
+
+    private const string Answer =
+        """{"type": "message", "role": "assistant", "content": [{"type": "text", "text": "ANSWER"}], "stop_reason": "end_turn"}""";
+
+    [Fact]
+    public void ReplyGoesBackWithItsToolOutputs()
+    {
+        var first = Agent().Compile();
+        var reply = Reply.FromJson(first.Layout.ParseReply(TestData("anthropic_reply.json")).Json);
+        Assert.Equal(("m1", "claude", "Let me look 📦", "Hm.", "ToolUse", null),
+            (reply.Id, reply.Model, reply.Text, reply.Reasoning, reply.StopReason, reply.OtherStopReason));
+        Assert.Equal(new Usage(9, 0, 0, 5, 0), reply.Usage);
+        var call = Assert.Single(reply.ToolCalls);
+        Assert.Equal(("c1", "lookup"), (call.CallId, call.ToolName));
+        Assert.Equal(9007199254740993, call.Arguments.GetProperty("n").GetInt64());
+        Fails(ErrorKind.Input, () => first.Layout.AppendReply(reply));
+
+        var second = first.Layout.AppendReply(reply, [new ToolOutput("c1", new { status = "shipped" })]);
+        Assert.Contains("SIG", second.Body);
+        Assert.Contains("shipped", second.Body);
+        Assert.Equal(4, second.PartIds.Count);
+        var third = second.Layout.AppendReply(
+            second.Layout.ParseReply(Answer), then: new Turn().User("Thanks"), deltas: [new Delta("eta", 2, Label.AppState)]);
+        Assert.All(["ANSWER", "Thanks", "eta"], text => Assert.Contains(text, third.Body));
+        Assert.Null(second.Layout.ParseReply(Answer).Usage);
+    }
+
+    [Fact]
+    public void StreamGivesTheSameReplyHoweverItIsCut()
+    {
+        var layout = Agent().Compile().Layout;
+        var whole = layout.ParseReply(TestData("anthropic_reply.json")).Json;
+        var text = TestData("anthropic_stream.sse");
+        var bytes = Encoding.UTF8.GetBytes(text);
+        foreach (var size in new[] { 1, 5, bytes.Length })
+        {
+            var stream = layout.StreamReply();
+            var deltas = bytes.Chunk(size).SelectMany(chunk => stream.Push(chunk)).ToList();
+            Assert.Equal([new(true, "Hm."), new(false, "Let me "), new(false, "look 📦")], deltas);
+            Assert.Equal(whole, stream.Finish().Json);
+        }
+
+        var cut = layout.StreamReply();
+        foreach (var line in text.Split('\n').Where(line => line.StartsWith("data: ")).SkipLast(1))
+        {
+            cut.PushEvent(line[6..]);
+        }
+        Assert.Equal(ErrorKind.IncompleteStream, Assert.Throws<CtxIrException>(cut.Finish).Kind);
+        var failure = """
+            {"type": "error",
+             "error": {"type": "overloaded_error", "message": "busy"}}
+            """;
+        Assert.Equal(ErrorKind.Provider, Assert.Throws<CtxIrException>(() => cut.PushEvent(failure)).Kind);
+        Assert.Equal(ErrorKind.Reply, Assert.Throws<CtxIrException>(() => layout.ParseReply("<html>")).Kind);
+    }
+
+    [Fact]
+    public void ContentFromAChangedSourceIsDroppedOrFlagged()
+    {
+        var now = new Settings { Lineage = new Lineage().Current("kb", "v2") };
+        var first = Agent(now)
+            .Memory("old", "OLD FACT").ReadFrom("kb", "v1")
+            .Memory("new", "NEW FACT").ReadFrom("kb", "v2")
+            .Memory("notes", "NOTES").DerivedFrom("old")
+            .Compile();
+        Assert.Contains("NEW FACT", first.Body);
+        Assert.DoesNotContain("OLD FACT", first.Body);
+        Assert.Equal(["notes", "old"], first.Stale.Dropped.Select(item => item.Id).Order());
+
+        var second = first.Layout.AppendReply(
+            first.Layout.ParseReply(TestData("anthropic_reply.json")),
+            [new ToolOutput("c1", "ORDER v1", Sources: new Dictionary<string, string> { ["orders/7"] = "v1" })]);
+        var third = second.Layout.AppendReply(
+            second.Layout.ParseReply(Answer), then: new Turn().User("Sure?"), derivedFrom: [second.PartIds[^1]]);
+        var fresh = third.Layout.RefreshSources(new Lineage().Current("orders/7", "v2"));
+        Assert.DoesNotContain("ORDER v1", fresh.Body);
+        Assert.DoesNotContain("ANSWER", fresh.Body);
+        Assert.Equal(2, fresh.Stale.Dropped.Count);
+        var flagged = third.Layout.RefreshSources(new Lineage().Removed("orders/7").OnStale(StaleAction.Flag));
+        Assert.Contains("ORDER v1", flagged.Body);
+        Assert.Contains("out_of_date", flagged.Body);
+        var again = flagged.Layout.RefreshSources(new Lineage().Current("orders/7", "v1"));
+        Assert.Equal(2, again.Stale.CurrentAgain.Count);
+
+        Fails(ErrorKind.Stale, Agent(now).Playbook("p", "x").ReadFrom("kb", "v1").Compile);
+        Fails(ErrorKind.Input, new ContextBuilder(Provider.Anthropic, "claude-sonnet-5-5").ReadFrom("a", "1").Compile);
+    }
 }

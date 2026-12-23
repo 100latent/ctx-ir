@@ -99,15 +99,94 @@ export interface Delta {
   label: Label;
 }
 
+/** The result of running one `ToolCall`. */
+export interface ToolOutput {
+  callId: string;
+  content: Content;
+  isError?: boolean;
+  /**
+   * What the tool returns; `"tool_output"` by default. Use `"external_web"` for text an
+   * outsider controls. The reply's own label is always added to it.
+   */
+  label?: Label;
+  /** The version of each source the tool read, such as `{ "README.md": "sha-1" }`. */
+  sources?: Readonly<Record<string, string>>;
+}
+
+/**
+ * Which version of which source each item was read from, and what was derived from what. An
+ * item goes stale when its source changes or an item it was derived from does.
+ *
+ * Items are named by unit ID, delta ID, or an ID from `Compiled.partIds`. Versions are any
+ * strings that change when the source does, such as a hash or an ETag.
+ */
+export class Lineage {
+  /** @internal */
+  readonly ops: object[] = [];
+
+  private add(op: string, fields: object): this {
+    this.ops.push({ op, ...fields });
+    return this;
+  }
+
+  /** `item` was read from `source` at `version`. */
+  read(item: string, source: string, version: string): this {
+    return this.add("read", { item, source, version });
+  }
+
+  /** `item` was derived from `parents`. */
+  derived(item: string, ...parents: string[]): this {
+    return this.add("derived", { item, parents });
+  }
+
+  /** The version `source` has now. A source never mentioned counts as unchanged. */
+  current(source: string, version: string): this {
+    return this.add("current", { source, version });
+  }
+
+  /** `source` no longer exists. */
+  removed(source: string): this {
+    return this.add("removed", { source });
+  }
+
+  /** `item` is out of date for some other reason. */
+  invalidate(item: string): this {
+    return this.add("invalidate", { item });
+  }
+
+  /**
+   * `"Drop"` (the default) removes stale items. `"Flag"` keeps them and tells the model that
+   * they are out of date, which also keeps the prompt cache.
+   */
+  onStale(action: "Drop" | "Flag"): this {
+    return this.add("on_stale", { action });
+  }
+}
+
 type ToolLabels = Record<string, Label>;
 
 /** Conversation history in order. A new turn starts at each `user` call. */
 export class Turn {
   /** @internal */
   readonly history: object[] = [];
+  /** @internal The list that holds the item just added. */
+  protected last: object[] = this.history;
 
   private add(op: string, fields: object): this {
     this.history.push({ op, ...fields });
+    this.last = this.history;
+    return this;
+  }
+
+  /** The item just added was read from `source` at `version`. See `Lineage`. */
+  readFrom(source: string, version: string): this {
+    this.last.push({ op: "read_from", source, version });
+    return this;
+  }
+
+  /** The item just added was derived from the items with these IDs. */
+  derivedFrom(...parents: string[]): this {
+    this.last.push({ op: "derived_from", parents });
     return this;
   }
 
@@ -231,6 +310,8 @@ export interface Settings {
   topP?: number;
   stopSequences?: readonly string[];
   extraParams?: Record<string, unknown>;
+  /** Which source versions are current, and what to do with stale items. */
+  lineage?: Lineage;
 }
 
 /** Everything that could go into a request. */
@@ -238,18 +319,19 @@ export class ContextBuilder extends Turn {
   private readonly units: object[] = [];
   private readonly settings: object;
 
-  constructor(provider: Provider, model: string, settings: Settings = {}) {
+  constructor(provider: Provider, model: string, { lineage, ...settings }: Settings = {}) {
     super();
     // Settings are single words or camelCase; the Rust side refuses any it does not know.
     const snakeCase = Object.entries(settings).map(([key, value]) => [
       key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`),
       value,
     ]);
-    this.settings = { ...Object.fromEntries(snakeCase), provider, model };
+    this.settings = { ...Object.fromEntries(snakeCase), provider, model, lineage: lineage?.ops };
   }
 
   private unit(op: string, fields: object): this {
     this.units.push({ op, ...fields });
+    this.last = this.units;
     return this;
   }
 
@@ -303,6 +385,175 @@ export class ContextBuilder extends Turn {
   }
 }
 
+function turnOps(turn?: Turn): object[] | undefined {
+  if (turn instanceof ContextBuilder) {
+    throw new TypeError("pass a Turn, not a ContextBuilder");
+  }
+  return turn?.history;
+}
+
+function deltaSpecs(deltas?: readonly Delta[]): object[] | undefined {
+  return deltas?.map((d) => ({ ...d, content: contentSpec(d.content) }));
+}
+
+/** A tool call the model made. Nothing has checked it: see `Layout.authorizeToolCall`. */
+export interface ToolCall {
+  callId: string;
+  toolName: string;
+  /** Integers above 2^53 are rounded here, but go back to the model exactly. */
+  arguments: unknown;
+}
+
+/** Tokens billed, with every provider's fields mapped to the same meaning. */
+export interface Usage {
+  /** The whole prompt, cached or not. */
+  inputTokens: number;
+  /** The part of `inputTokens` read from the cache. */
+  cachedInputTokens: number;
+  /** The part of `inputTokens` written to the cache, where it is reported. */
+  cacheWriteTokens: number;
+  /** Everything generated, reasoning included. */
+  outputTokens: number;
+  /** The part of `outputTokens` spent on reasoning, where it is reported. */
+  reasoningTokens: number;
+}
+
+export type StopReason =
+  | "EndTurn"
+  | "ToolUse"
+  | "StopSequence"
+  | "MaxTokens"
+  | "ContextWindowExceeded"
+  | "Refusal"
+  | "Other";
+
+interface WireReply {
+  id: string | null;
+  model: string | null;
+  text: string;
+  reasoning: string;
+  tool_calls: { call_id: string; tool_name: string; arguments: unknown }[];
+  stop_reason: StopReason;
+  other_stop_reason: string | null;
+  usage: Record<string, number> | null;
+  discarded_tool_calls: number;
+  label: Label;
+  reply: string;
+}
+
+/** A model's reply. Store it with `toJson`, for example while its tools run. */
+export class Reply {
+  readonly text: string;
+  /** Readable reasoning to show, where the provider returns any. */
+  readonly reasoning: string;
+  readonly toolCalls: readonly ToolCall[];
+  /** Why the model stopped. More reasons can be added. */
+  readonly stopReason: StopReason;
+  /** The provider's own word, when `stopReason` is `"Other"`. */
+  readonly otherStopReason: string | null;
+  readonly usage: Usage | null;
+  /** Calls left out because the reply was cut short or refused. They must not run. */
+  readonly discardedToolCalls: number;
+  /** How tainted the reply is, for moving it into another request. */
+  readonly label: Label;
+  readonly id: string | null;
+  readonly model: string | null;
+  readonly #json: string;
+
+  /** @internal */
+  constructor(wire: WireReply) {
+    this.text = wire.text;
+    this.reasoning = wire.reasoning;
+    this.toolCalls = wire.tool_calls.map((c) => ({
+      callId: c.call_id,
+      toolName: c.tool_name,
+      arguments: c.arguments,
+    }));
+    this.stopReason = wire.stop_reason;
+    this.otherStopReason = wire.other_stop_reason;
+    this.usage = wire.usage && {
+      inputTokens: wire.usage["input_tokens"]!,
+      cachedInputTokens: wire.usage["cached_input_tokens"]!,
+      cacheWriteTokens: wire.usage["cache_write_tokens"]!,
+      outputTokens: wire.usage["output_tokens"]!,
+      reasoningTokens: wire.usage["reasoning_tokens"]!,
+    };
+    this.discardedToolCalls = wire.discarded_tool_calls;
+    this.label = wire.label;
+    this.id = wire.id;
+    this.model = wire.model;
+    this.#json = wire.reply;
+  }
+
+  /** The reply as JSON text. Keep it where only you can write. */
+  toJson(): string {
+    return this.#json;
+  }
+
+  /** A reply from `toJson`. */
+  static fromJson(json: string): Reply {
+    return new Reply(call("load_reply", { reply: json }));
+  }
+}
+
+/** Text to show while a reply is still arriving. */
+export interface StreamDelta {
+  kind: "text" | "reasoning";
+  text: string;
+}
+
+/**
+ * Reads a server-sent event stream. Pass in the bytes as `fetch` yields them, in pieces of any
+ * size.
+ *
+ * Gemini streams events only with `?alt=sse`. OpenAI Chat Completions reports usage only when
+ * the request sets `stream_options`: pass
+ * `extraParams: { stream_options: { include_usage: true } }`.
+ */
+export class ReplyStream {
+  readonly #layout: string;
+  readonly #provider: Provider;
+  #received = "";
+  /** The end of `#received`, which may not be a whole event yet. */
+  #pending = "";
+  readonly #decoder = new TextDecoder();
+
+  /** @internal */
+  constructor(layout: string) {
+    this.#layout = layout;
+    this.#provider = call("provider", { layout });
+  }
+
+  /** Takes the next bytes and returns the text they completed. */
+  push(data: Uint8Array): StreamDelta[] {
+    const text = this.#decoder.decode(data, { stream: true });
+    this.#received += text;
+    this.#pending += text;
+    if (!text.includes("\n")) return [];
+    const result = call<{ deltas: StreamDelta[]; consumed: number }>("stream_deltas", {
+      provider: this.#provider,
+      data: this.#pending,
+    });
+    // `consumed` counts bytes of UTF-8, not characters.
+    const rest = new TextEncoder().encode(this.#pending).subarray(result.consumed);
+    this.#pending = new TextDecoder("utf-8", { ignoreBOM: true }).decode(rest);
+    return result.deltas;
+  }
+
+  /** Takes one event that a client library has already decoded. */
+  pushEvent(event: object): StreamDelta[] {
+    return this.push(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+  }
+
+  /**
+   * Ends the stream. Throws an `incomplete_stream` error when the connection closed too early.
+   */
+  finish(): Reply {
+    const body = this.#received + this.#decoder.decode();
+    return new Reply(call("parse_reply", { layout: this.#layout, body, stream: true }));
+  }
+}
+
 /**
  * A compiled context to continue from. Store it with `toJson`, somewhere only you can
  * write: ctx-ir detects damage, not forgery.
@@ -337,13 +588,61 @@ export class Layout {
    * when they do not fit; `compact` first.
    */
   append(turn?: Turn, options: { deltas?: readonly Delta[] } = {}): Compiled {
-    if (turn instanceof ContextBuilder) {
-      throw new TypeError("append takes a Turn, not a ContextBuilder");
-    }
-    return this.#next("append", {
-      ops: turn?.history,
-      deltas: options.deltas?.map((d) => ({ ...d, content: contentSpec(d.content) })),
+    return this.#next("append", { ops: turnOps(turn), deltas: deltaSpecs(options.deltas) });
+  }
+
+  /**
+   * Reads the model's reply to this request, as text or parsed JSON. Parse it with the layout
+   * whose request you sent: that decides how far the reply is trusted.
+   */
+  parseReply(body: string | object): Reply {
+    const text = typeof body === "string" ? body : JSON.stringify(body);
+    return new Reply(call("parse_reply", { layout: this.#json, body: text }));
+  }
+
+  /** Reads the reply to this request while it streams in. */
+  streamReply(): ReplyStream {
+    return new ReplyStream(this.#json);
+  }
+
+  /**
+   * Adds the model's reply with the output of every tool it called, then `then` and `deltas`.
+   * After a reply with no tool calls, wait for the user's next message and pass it as `then`.
+   * `derivedFrom` names the items the reply is based on; it goes stale with them.
+   *
+   * On a `budget` error, `compact` and append the reply to the result.
+   */
+  appendReply(
+    reply: Reply,
+    outputs: readonly ToolOutput[] = [],
+    options: {
+      then?: Turn;
+      deltas?: readonly Delta[];
+      derivedFrom?: readonly string[];
+    } = {},
+  ): Compiled {
+    return this.#next("append_reply", {
+      reply: reply.toJson(),
+      outputs: outputs.map((o) => ({
+        call_id: o.callId,
+        content: contentSpec(o.content),
+        is_error: o.isError,
+        label: o.label,
+        sources: o.sources,
+      })),
+      derived_from: options.derivedFrom,
+      ops: turnOps(options.then),
+      deltas: deltaSpecs(options.deltas),
     });
+  }
+
+  /**
+   * Records source versions and dependencies, and drops or flags what is out of date now.
+   * `Compiled.stale` says what changed. Authorize the tool calls of a reply before you refresh
+   * the layout it answers.
+   */
+  refreshSources(lineage: Lineage): Compiled {
+    return this.#next("refresh_sources", { lineage: lineage.ops });
   }
 
   /**
@@ -415,6 +714,24 @@ export interface Compiled {
   receipt: Receipt;
   /** IDs of deltas the policy left out. */
   omittedDeltas: string[];
+  /** IDs of the history parts this call added, in order, for `Lineage`. */
+  partIds: string[];
+  /** What this call dropped or flagged as out of date. */
+  stale: Stale;
+}
+
+/** An item that is out of date. `causes` has the form of the Rust `StaleCause`. */
+export interface StaleItem {
+  id: string;
+  causes: unknown[];
+}
+
+/** Items that are out of date, by what was done with them. */
+export interface Stale {
+  dropped: StaleItem[];
+  flagged: StaleItem[];
+  /** Flagged earlier, and current again. */
+  currentAgain: string[];
 }
 
 /** The Rust `CacheFingerprint`. */
@@ -448,6 +765,8 @@ interface WireCompiled {
   cache: CacheFingerprint;
   receipt: Receipt;
   omitted_deltas: string[];
+  part_ids: string[];
+  stale: { dropped: StaleItem[]; flagged: StaleItem[]; current_again: string[] };
 }
 
 function toCompiled(result: WireCompiled): Compiled {
@@ -459,6 +778,12 @@ function toCompiled(result: WireCompiled): Compiled {
     cache: result.cache,
     receipt: result.receipt,
     omittedDeltas: result.omitted_deltas,
+    partIds: result.part_ids,
+    stale: {
+      dropped: result.stale.dropped,
+      flagged: result.stale.flagged,
+      currentAgain: result.stale.current_again,
+    },
   };
 }
 

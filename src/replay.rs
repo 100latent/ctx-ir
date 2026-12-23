@@ -60,7 +60,10 @@ pub fn is_replayable(role: &TurnPartRole, atom: &ContentAtom, target: ProviderTa
 /// Anthropic's fix for a summary the caller writes is to remove the kept turns' thinking.
 /// They accept assistant messages without thinking in adaptive mode. Models with a fixed
 /// thinking budget do not check, and need the thinking of an open tool loop.
-pub(crate) fn needs_unchanged_history(target: &TargetModelSpec) -> bool {
+///
+/// [`crate::Session`] applies this by itself; check it when you append a parsed reply to
+/// another layout than the one it answers.
+pub fn needs_unchanged_history(target: &TargetModelSpec) -> bool {
     target.provider == ProviderTarget::Anthropic
         && target.effective_capabilities().thinking == ThinkingMode::Adaptive
 }

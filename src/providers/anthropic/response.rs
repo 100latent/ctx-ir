@@ -112,6 +112,17 @@ fn append(target: &mut Value, more: &str) {
 }
 
 impl StreamAccumulator {
+    /// Starts the block a delta belongs to, for a reader that did not see it start.
+    pub fn join_midway(&mut self, e: &Value) {
+        if e["type"] == "content_block_delta" {
+            let index = e["index"].as_u64().unwrap_or(0);
+            self.blocks.entry(index).or_insert_with(|| Block {
+                value: json!({}),
+                partial_json: String::new(),
+            });
+        }
+    }
+
     pub fn event(&mut self, e: &Value, out: &mut Vec<StreamDelta>) -> Result<(), ResponseError> {
         let index = e["index"].as_u64().unwrap_or(0);
         match e["type"].as_str().unwrap_or("") {

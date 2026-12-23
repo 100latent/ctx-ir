@@ -11,6 +11,12 @@ defmodule CtxIr.Error do
     * `:state` - a stored layout is damaged, was edited, or comes from an unsupported release
     * `:lowering` - the provider would reject the request
     * `:tool_refused` - the tool call may not run, see `CtxIr.authorize_tool_call/2`
+    * `:stale` - an instruction, policy or tool was read from a source that has changed;
+      compile again with the new version
+    * `:reply` - the model's reply has a shape or content that ctx-ir does not support, or
+      says nothing
+    * `:incomplete_stream` - the stream ended early; do not keep the reply
+    * `:provider` - the provider answered with an error
 
   New kinds can be added, so give a `case` a default.
   """
@@ -49,16 +55,141 @@ end
 defmodule CtxIr.Context do
   @moduledoc "Everything that could go into a request. Make one with `CtxIr.new/3`."
   @enforce_keys [:settings, :token_scale]
-  defstruct [:settings, :token_scale, units: [], history: []]
+  # `last` is the list that holds the item just added.
+  defstruct [:settings, :token_scale, units: [], history: [], last: :history]
 
-  @opaque t :: %__MODULE__{settings: map, token_scale: term, units: [map], history: [map]}
+  @opaque t :: %__MODULE__{
+            settings: map,
+            token_scale: term,
+            units: [map],
+            history: [map],
+            last: :units | :history
+          }
 end
 
 defmodule CtxIr.Turn do
   @moduledoc "New history to add with `CtxIr.append/3`. Make one with `CtxIr.turn/0`."
-  defstruct history: []
+  defstruct history: [], last: :history
 
-  @opaque t :: %__MODULE__{history: [map]}
+  @opaque t :: %__MODULE__{history: [map], last: :history}
+end
+
+defmodule CtxIr.Reply do
+  @moduledoc """
+  A model's reply, from `CtxIr.parse_reply/2` or `CtxIr.finish_stream/1`.
+
+    * `id`, `model` - the provider's, or `nil`
+    * `text` - the answer, without reasoning
+    * `reasoning` - readable reasoning to show, where the provider returns any
+    * `tool_calls` - maps with `:call_id`, `:tool_name` and `:arguments`. Nothing has checked
+      them: see `CtxIr.authorize_tool_call/2`.
+    * `stop_reason` - `"EndTurn"`, `"ToolUse"`, `"StopSequence"`, `"MaxTokens"`,
+      `"ContextWindowExceeded"`, `"Refusal"` or `"Other"`. More can be added.
+    * `other_stop_reason` - the provider's own word, when `stop_reason` is `"Other"`
+    * `usage` - tokens billed, or `nil`: a map with `:input_tokens` (the whole prompt, cached
+      or not), `:cached_input_tokens`, `:cache_write_tokens`, `:output_tokens` (reasoning
+      included) and `:reasoning_tokens`
+    * `discarded_tool_calls` - how many calls were left out because the reply was cut short or
+      refused. They must not run.
+    * `label` - how tainted the reply is, for moving it into another request
+    * `json` - the text to store, for `CtxIr.load_reply/1`. Keep it where only you can write.
+  """
+  @enforce_keys [
+    :id,
+    :model,
+    :text,
+    :reasoning,
+    :tool_calls,
+    :stop_reason,
+    :other_stop_reason,
+    :usage,
+    :discarded_tool_calls,
+    :label,
+    :json
+  ]
+  defstruct @enforce_keys
+
+  @type t :: %__MODULE__{
+          id: String.t() | nil,
+          model: String.t() | nil,
+          text: String.t(),
+          reasoning: String.t(),
+          tool_calls: [%{call_id: String.t(), tool_name: String.t(), arguments: term}],
+          stop_reason: String.t(),
+          other_stop_reason: String.t() | nil,
+          usage: %{atom => non_neg_integer} | nil,
+          discarded_tool_calls: non_neg_integer,
+          label: CtxIr.label(),
+          json: String.t()
+        }
+end
+
+defmodule CtxIr.ReplyStream do
+  @moduledoc "A reply that is still arriving. Make one with `CtxIr.stream_reply/1`."
+  @enforce_keys [:layout, :provider]
+  # `pending` is the end of what was received, which may not be a whole event yet.
+  defstruct [:layout, :provider, received: [], pending: ""]
+
+  @opaque t :: %__MODULE__{
+            layout: CtxIr.layout(),
+            provider: String.t(),
+            received: iodata,
+            pending: binary
+          }
+end
+
+defmodule CtxIr.Lineage do
+  @moduledoc """
+  Which version of which source each item was read from, and what was derived from what. An
+  item goes stale when its source changes or an item it was derived from does.
+
+  Items are named by unit ID, delta ID, or an ID from the `part_ids` of a `CtxIr.Compiled`.
+  Versions are any strings that change when the source does, such as a hash or an ETag.
+
+      CtxIr.Lineage.new() |> CtxIr.Lineage.current("README.md", "sha-2")
+  """
+  defstruct ops: []
+
+  @opaque t :: %__MODULE__{ops: [map]}
+
+  @spec new() :: t
+  def new, do: %__MODULE__{}
+
+  @doc "`item` was read from `source` at `version`."
+  @spec read(t, String.t(), String.t(), String.t()) :: t
+  def read(lineage, item, source, version),
+    do: add(lineage, %{op: :read, item: item, source: source, version: version})
+
+  @doc "`item` was derived from `parents`."
+  @spec derived(t, String.t(), [String.t()]) :: t
+  def derived(lineage, item, parents),
+    do: add(lineage, %{op: :derived, item: item, parents: parents})
+
+  @doc "The version `source` has now. A source never mentioned counts as unchanged."
+  @spec current(t, String.t(), String.t()) :: t
+  def current(lineage, source, version),
+    do: add(lineage, %{op: :current, source: source, version: version})
+
+  @doc "`source` no longer exists."
+  @spec removed(t, String.t()) :: t
+  def removed(lineage, source), do: add(lineage, %{op: :removed, source: source})
+
+  @doc "`item` is out of date for some other reason."
+  @spec invalidate(t, String.t()) :: t
+  def invalidate(lineage, item), do: add(lineage, %{op: :invalidate, item: item})
+
+  @doc """
+  What to do with stale items. `:drop` (the default) removes them. `:flag` keeps them and tells
+  the model that they are out of date, which also keeps the prompt cache.
+  """
+  @spec on_stale(t, :drop | :flag) :: t
+  def on_stale(lineage, :drop), do: add(lineage, %{op: :on_stale, action: "Drop"})
+  def on_stale(lineage, :flag), do: add(lineage, %{op: :on_stale, action: "Flag"})
+
+  defp add(%__MODULE__{ops: ops} = lineage, op), do: %{lineage | ops: [op | ops]}
+
+  @doc false
+  def to_ops(%__MODULE__{ops: ops}), do: Enum.reverse(ops)
 end
 
 defmodule CtxIr.Compiled do
@@ -75,8 +206,22 @@ defmodule CtxIr.Compiled do
     * `receipt` - what happened. A full compile returns the Rust `CompilationReceipt`: what
       was kept, redacted and dropped, and why. Later steps return the shorter `StepReceipt`.
     * `omitted_deltas` - deltas the policy left out
+    * `part_ids` - the IDs of the history parts this call added, in order, for `CtxIr.Lineage`
+    * `stale` - what this call dropped or flagged as out of date: a map with `:dropped`,
+      `:flagged` and `:current_again` (flagged earlier). The first two list maps with `"id"`
+      and `"causes"`, in the form of the Rust `StaleItem`.
   """
-  @enforce_keys [:body, :digest, :measured_tokens, :layout, :cache, :receipt, :omitted_deltas]
+  @enforce_keys [
+    :body,
+    :digest,
+    :measured_tokens,
+    :layout,
+    :cache,
+    :receipt,
+    :omitted_deltas,
+    :part_ids,
+    :stale
+  ]
   defstruct @enforce_keys
 
   @type t :: %__MODULE__{
@@ -86,6 +231,8 @@ defmodule CtxIr.Compiled do
           layout: CtxIr.layout(),
           cache: map,
           receipt: map,
-          omitted_deltas: [String.t()]
+          omitted_deltas: [String.t()],
+          part_ids: [String.t()],
+          stale: %{dropped: [map], flagged: [map], current_again: [String.t()]}
         }
 end

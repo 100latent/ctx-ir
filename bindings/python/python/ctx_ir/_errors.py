@@ -10,6 +10,10 @@ ErrorKind = Literal[
     "state",
     "lowering",
     "tool_refused",
+    "stale",
+    "reply",
+    "incomplete_stream",
+    "provider",
 ]
 
 
@@ -26,6 +30,12 @@ class CtxIrError(Exception):
       unsupported release
     - ``lowering``: the provider would reject the request
     - ``tool_refused``: the tool call may not run; see ``Layout.authorize_tool_call``
+    - ``stale``: an instruction, policy or tool was read from a source that has changed;
+      compile again with the new version
+    - ``reply``: the model's reply has a shape or content that ctx-ir does not support, or
+      says nothing
+    - ``incomplete_stream``: the stream ended early; do not keep the reply
+    - ``provider``: the provider answered with an error
     """
 
     kind: ErrorKind

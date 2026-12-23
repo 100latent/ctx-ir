@@ -9,7 +9,9 @@ import {
   explainCache,
   Image,
   Layout,
+  Lineage,
   type Provider,
+  Reply,
   type Settings,
   Turn,
 } from "ctx-ir";
@@ -235,4 +237,120 @@ test("risky tools are refused after reading the web", () => {
   assert.ok(!redacted.append(web).body.includes("EVIL"));
   redacted.append(web).layout.authorizeToolCall("pay");
   assert.throws(() => agent({ toolPermissions: {} }).compile(), { kind: "input" });
+});
+
+const body = {
+  type: "message",
+  role: "assistant",
+  id: "m1",
+  model: "claude",
+  content: [
+    { type: "thinking", thinking: "Hm.", signature: "SIG" },
+    { type: "text", text: "Let me look 📦" },
+    { type: "tool_use", id: "c1", name: "lookup", input: { id: "7" } },
+  ],
+  stop_reason: "tool_use",
+  usage: { input_tokens: 9, output_tokens: 5 },
+};
+const answer = { ...body, content: [{ type: "text", text: "ANSWER" }], stop_reason: "end_turn" };
+const events = [
+  { type: "message_start", message: { id: "m1", model: "claude", usage: { input_tokens: 9 } } },
+  { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+  { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Hm." } },
+  { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "SIG" } },
+  { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+  { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "Let me " } },
+  { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "look 📦" } },
+  {
+    type: "content_block_start",
+    index: 2,
+    content_block: { type: "tool_use", id: "c1", name: "lookup", input: {} },
+  },
+  {
+    type: "content_block_delta",
+    index: 2,
+    delta: { type: "input_json_delta", partial_json: '{"id": "7"}' },
+  },
+  { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } },
+  { type: "message_stop" },
+];
+const sse = (all: object[]): Uint8Array =>
+  new TextEncoder().encode(all.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""));
+
+test("a reply goes back with its tool outputs", () => {
+  const first = agent().compile();
+  const reply = Reply.fromJson(first.layout.parseReply(JSON.stringify(body)).toJson());
+  assert.deepEqual(
+    [reply.id, reply.text, reply.reasoning, reply.stopReason, reply.otherStopReason],
+    ["m1", "Let me look 📦", "Hm.", "ToolUse", null],
+  );
+  assert.deepEqual(reply.toolCalls, [
+    { callId: "c1", toolName: "lookup", arguments: { id: "7" } },
+  ]);
+  assert.equal(reply.usage?.inputTokens, 9);
+  assert.throws(() => first.layout.appendReply(reply), { kind: "input" });
+
+  const second = first.layout.appendReply(reply, [{ callId: "c1", content: { status: "shipped" } }]);
+  assert.deepEqual(JSON.parse(second.body).messages[1].content, body.content);
+  assert.equal(second.partIds.length, 4);
+  const third = second.layout.appendReply(second.layout.parseReply(answer), [], {
+    then: new Turn().user("Thanks"),
+    deltas: [{ id: "eta", content: 2, label: "app_state" }],
+  });
+  for (const text of ["ANSWER", "Thanks", "eta"]) assert.ok(third.body.includes(text));
+});
+
+test("a stream gives the same reply, however it is cut", () => {
+  const layout = agent().compile().layout;
+  const bytes = sse(events);
+  const whole = layout.parseReply(body).toJson();
+  for (const size of [1, 5, bytes.length]) {
+    const stream = layout.streamReply();
+    const deltas = [];
+    for (let i = 0; i < bytes.length; i += size) deltas.push(...stream.push(bytes.subarray(i, i + size)));
+    assert.deepEqual(deltas, [
+      { kind: "reasoning", text: "Hm." },
+      { kind: "text", text: "Let me " },
+      { kind: "text", text: "look 📦" },
+    ]);
+    assert.equal(stream.finish().toJson(), whole);
+  }
+  const cut = layout.streamReply();
+  for (const event of events.slice(0, -1)) cut.pushEvent(event);
+  assert.throws(() => cut.finish(), { kind: "incomplete_stream" });
+  const failure = { type: "error", error: { type: "overloaded_error", message: "busy" } };
+  assert.throws(() => layout.streamReply().pushEvent(failure), { kind: "provider" });
+  assert.throws(() => layout.parseReply("<html>"), { kind: "reply" });
+});
+
+test("content from a changed source is dropped or flagged", () => {
+  const first = agent({ lineage: new Lineage().current("kb", "v2") })
+    .memory("old", "OLD FACT")
+    .readFrom("kb", "v1")
+    .memory("new", "NEW FACT")
+    .readFrom("kb", "v2")
+    .memory("notes", "NOTES")
+    .derivedFrom("old")
+    .compile();
+  assert.ok(first.body.includes("NEW FACT") && !first.body.includes("OLD FACT"));
+  assert.deepEqual(first.stale.dropped.map((s) => s.id).sort(), ["notes", "old"]);
+
+  const second = first.layout.appendReply(first.layout.parseReply(body), [
+    { callId: "c1", content: "ORDER v1", sources: { "orders/7": "v1" } },
+  ]);
+  const third = second.layout.appendReply(second.layout.parseReply(answer), [], {
+    then: new Turn().user("Sure?"),
+    derivedFrom: second.partIds.slice(-1),
+  });
+  const fresh = third.layout.refreshSources(new Lineage().current("orders/7", "v2"));
+  assert.ok(!fresh.body.includes("ORDER v1") && !fresh.body.includes("ANSWER"));
+  assert.equal(fresh.stale.dropped.length, 2);
+  const flagged = third.layout.refreshSources(new Lineage().removed("orders/7").onStale("Flag"));
+  assert.ok(flagged.body.includes("ORDER v1") && flagged.body.includes("out_of_date"));
+  assert.equal(flagged.stale.flagged.length, 2);
+  const again = flagged.layout.refreshSources(new Lineage().current("orders/7", "v1"));
+  assert.equal(again.stale.currentAgain.length, 2);
+
+  const stale = agent({ lineage: new Lineage().current("p", "2") }).playbook("p", "x");
+  assert.throws(() => stale.readFrom("p", "1").compile(), { kind: "stale" });
 });

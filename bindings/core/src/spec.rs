@@ -9,6 +9,7 @@ use ctx_ir::{
         InstructionRole, L0ContextInput, PriorityTier, ProvenanceOrigin, ProviderTarget,
         SecurityLabel, TurnGroup,
     },
+    lineage::{Lineage, StaleAction},
     permissions::{MixedToolRule, ToolPermissions},
     profile::ContextProfile,
     reasoning::{Reasoning, ReasoningEffort},
@@ -66,6 +67,8 @@ pub(crate) struct ContextSpec {
     stop_sequences: Option<Vec<String>>,
     #[serde(default)]
     extra_params: BTreeMap<String, Value>,
+    #[serde(default)]
+    lineage: Vec<LineageOp>,
     #[serde(default)]
     units: Vec<UnitOp>,
     #[serde(default)]
@@ -142,6 +145,15 @@ pub(crate) enum UnitOp {
         provenance: ProvenanceOrigin,
         priority: PriorityTier,
     },
+    /// Where the unit before it was read from.
+    ReadFrom {
+        source: String,
+        version: String,
+    },
+    /// What the unit before it was derived from.
+    DerivedFrom {
+        parents: Vec<String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -198,6 +210,58 @@ pub(crate) enum HistoryOp {
         #[serde(default)]
         tool_labels: BTreeMap<String, Value>,
     },
+    /// Where the part before it was read from.
+    ReadFrom {
+        source: String,
+        version: String,
+    },
+    /// What the part before it was derived from.
+    DerivedFrom {
+        parents: Vec<String>,
+    },
+}
+
+/// One call on [`Lineage`].
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum LineageOp {
+    Read {
+        item: String,
+        source: String,
+        version: String,
+    },
+    Derived {
+        item: String,
+        parents: Vec<String>,
+    },
+    Current {
+        source: String,
+        version: String,
+    },
+    Removed {
+        source: String,
+    },
+    Invalidate {
+        item: String,
+    },
+    OnStale {
+        action: StaleAction,
+    },
+}
+
+pub(crate) fn lineage(ops: Vec<LineageOp>) -> Lineage {
+    ops.into_iter().fold(Lineage::new(), |l, op| match op {
+        LineageOp::Read {
+            item,
+            source,
+            version,
+        } => l.read(item, source, version),
+        LineageOp::Derived { item, parents } => l.derived(item, parents),
+        LineageOp::Current { source, version } => l.current(source, version),
+        LineageOp::Removed { source } => l.removed(source),
+        LineageOp::Invalidate { item } => l.invalidate(item),
+        LineageOp::OnStale { action } => l.on_stale(action),
+    })
 }
 
 /// Tagged, so JSON content that happens to look like an image stays JSON.
@@ -271,7 +335,7 @@ impl Image {
 }
 
 impl Content {
-    fn into_atom(self) -> Result<ContentAtom, BindingError> {
+    pub(crate) fn into_atom(self) -> Result<ContentAtom, BindingError> {
         Ok(match self {
             Self::Text(text) => ContentAtom::Text(text),
             Self::Json(value) => ContentAtom::TypedJson(value),
@@ -363,6 +427,8 @@ impl UnitOp {
                 provenance,
                 priority,
             } => b.retrieved(id, content.into_atom()?, provenance, priority),
+            Self::ReadFrom { source, version } => b.read_from(source, version),
+            Self::DerivedFrom { parents } => b.derived_from(parents),
         })
     }
 }
@@ -421,6 +487,8 @@ impl HistoryOp {
                 messages,
                 tool_labels,
             } => b.import(import_openai_chat(&messages, &import_labels(tool_labels)?)?),
+            Self::ReadFrom { source, version } => b.read_from(source, version),
+            Self::DerivedFrom { parents } => b.derived_from(parents),
         })
     }
 }
@@ -485,6 +553,7 @@ impl ContextSpec {
         for (key, value) in self.extra_params {
             b = b.extra_param(key, value);
         }
+        b = b.lineage(lineage(self.lineage));
         for op in self.units {
             b = op.apply(b)?;
         }
@@ -495,12 +564,13 @@ impl ContextSpec {
     }
 }
 
-/// Builds history turns with the builder's labels, numbered from `first_index`.
+/// Builds history turns with the builder's labels, numbered from `first_index`, and the
+/// lineage of their parts.
 pub(crate) fn turns(
     ops: Vec<HistoryOp>,
     first_index: u32,
     disclosure: Option<DisclosureScope>,
-) -> Result<Vec<TurnGroup>, BindingError> {
+) -> Result<(Vec<TurnGroup>, Lineage), BindingError> {
     // The provider and model are unused: only the history is taken from this builder.
     let mut b = ContextBuilder::new(ProviderTarget::Anthropic, "");
     if let Some(scope) = disclosure {
@@ -516,13 +586,19 @@ pub(crate) fn turns(
         ));
     }
     let mut turns = input.history;
+    let mut recorded = input.lineage.items;
+    let mut lineage = Lineage::new();
     for turn in &mut turns {
         turn.turn_index += first_index;
         for (n, part) in turn.parts.iter_mut().enumerate() {
-            part.id = format!("t{}-p{}", turn.turn_index, n + 1);
+            let id = format!("t{}-p{}", turn.turn_index, n + 1);
+            if let Some(entry) = recorded.remove(&part.id) {
+                lineage.items.insert(id.clone(), entry);
+            }
+            part.id = id;
         }
     }
-    Ok(turns)
+    Ok((turns, lineage))
 }
 
 #[cfg(test)]

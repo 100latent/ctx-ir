@@ -15,7 +15,7 @@ npm install ./ctx-ir-0.2.0.tgz   # in your project, with the path to the file
 ```
 
 ```ts
-import { ContextBuilder, Turn } from "ctx-ir";
+import { ContextBuilder, type ToolOutput, Turn } from "ctx-ir";
 
 const first = new ContextBuilder("Anthropic", "claude-sonnet-5-5", {
   tenant: "acme",
@@ -32,12 +32,16 @@ const first = new ContextBuilder("Anthropic", "claude-sonnet-5-5", {
   .compile();
 // POST first.body to https://api.anthropic.com/v1/messages
 
-// Run the tool the model asked for, then add both sides. The cached prefix does not change.
-const second = first.layout.append(
-  new Turn()
-    .toolCall("call_1", "lookup_invoice", { id: "42" })
-    .toolResult("call_1", "lookup_invoice", { status: "duplicate" }),
-);
+// Read what came back, run the tools and add their output. The cached prefix does not change.
+const reply = first.layout.parseReply(responseBody);
+const outputs: ToolOutput[] = [];
+for (const call of reply.toolCalls) {
+  first.layout.authorizeToolCall(call.toolName); // throws when the call may not run
+  outputs.push({ callId: call.callId, content: await run(call.toolName, call.arguments) });
+}
+const second = first.layout.appendReply(reply, outputs);
+// After a reply with no tool calls:
+//   appendReply(reply, [], { then: new Turn().user(nextMessage) })
 ```
 
 - **Send `body` as it is.** Parsing and re-serializing it can break the prompt cache.
@@ -45,7 +49,14 @@ const second = first.layout.append(
   Label tools that read the web with `toolLabels: { fetch: "external_web" }`.
 - **Long conversations:** when `append` throws a `CtxIrError` whose `kind` is `"budget"`,
   call `layout.compact(turns, summaryId, summary)` and append again.
-- **Storage:** `layout.toJson()` and `Layout.fromJson(text)`.
+- **Storage:** `layout.toJson()` and `Layout.fromJson(text)`; a reply has the same two.
+- **Streaming:** `layout.streamReply()` reads server-sent events. Give each chunk to `push`, which
+  returns the text to show, then call `finish()` for the reply.
+- **Changing sources:** note the version of what you put in with `.readFrom("README.md", "sha-1")`, or
+  with `sources: {...}` on a tool output. When a file or page changes,
+  `layout.refreshSources(new Lineage().current("README.md", "sha-2"))` drops what was read from the old
+  version and everything derived from it, or flags it with `onStale("Flag")`.
+  `compiled.stale` says what changed.
 - **Safe and risky tools in one request:** list every tool with `toolPermissions: {
   search_web: "safe", send_payment: "risky" }`. By default, content a risky tool may not act
   on is redacted. With `mixedToolRule: "RefuseCalls"` it stays readable, and you must call

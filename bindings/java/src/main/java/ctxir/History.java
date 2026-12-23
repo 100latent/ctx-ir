@@ -13,6 +13,8 @@ import java.util.Map;
  */
 public abstract sealed class History<T extends History<T>> permits ContextBuilder, Turn {
     final List<Map<String, Object>> history = new ArrayList<>();
+    /** The list that holds the item just added. */
+    List<Map<String, Object>> last = history;
 
     History() {}
 
@@ -37,6 +39,19 @@ public abstract sealed class History<T extends History<T>> permits ContextBuilde
 
     private T add(String name, Object... fields) {
         history.add(op(name, fields));
+        last = history;
+        return self();
+    }
+
+    /** The item just added was read from {@code source} at {@code version}. See {@link Lineage}. */
+    public T readFrom(String source, String version) {
+        last.add(op("read_from", "source", source, "version", version));
+        return self();
+    }
+
+    /** The item just added was derived from the items with these IDs. */
+    public T derivedFrom(String... parents) {
+        last.add(op("derived_from", "parents", List.of(parents)));
         return self();
     }
 

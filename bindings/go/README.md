@@ -36,11 +36,19 @@ c.User("Why was invoice 42 charged twice?")
 first, err := c.Compile()
 // POST first.Body to https://api.anthropic.com/v1/messages
 
-// Run the tool the model asked for, then add both sides. The cached prefix does not change.
-var turn ctxir.Turn
-turn.ToolCall("call_1", "lookup_invoice", map[string]any{"id": "42"})
-turn.ToolResult("call_1", "lookup_invoice", map[string]any{"status": "duplicate"})
-second, err := first.Layout.Append(&turn)
+// Read what came back, run the tools and add their output. The cached prefix does not change.
+reply, err := first.Layout.ParseReply(responseBody)
+var outputs []ctxir.ToolOutput
+for _, call := range reply.ToolCalls {
+	if err := first.Layout.AuthorizeToolCall(call.ToolName); err != nil {
+		return err // the call may not run
+	}
+	outputs = append(outputs, ctxir.ToolOutput{
+		CallID: call.CallID, Content: run(call.ToolName, call.Arguments),
+	})
+}
+second, err := first.Layout.AppendReply(ctxir.ReplyTurn{Reply: reply, Outputs: outputs})
+// After a reply with no tool calls, set Then to a Turn with the user's next message.
 ```
 
 - **Send `Body` as it is.** Parsing and re-serializing it can break the prompt cache.
@@ -48,7 +56,15 @@ second, err := first.Layout.Append(&turn)
   that read the web with `map[string]ctxir.Label{"fetch": ctxir.LabelExternalWeb}`.
 - **Long conversations:** when `Append` returns an error for which
   `ctxir.IsKind(err, ctxir.KindBudget)` is true, call `Layout.Compact` and append again.
-- **Storage:** `Layout.String()` and `ctxir.ParseLayout(text)`.
+- **Storage:** `Layout.String()` and `ctxir.ParseLayout(text)`; for a reply, `String()` and
+  `ctxir.ParseStoredReply(text)`.
+- **Streaming:** `Layout.StreamReply()` reads server-sent events. Give each chunk to `Push`, which
+  returns the text to show, then call `Finish()` for the reply.
+- **Changing sources:** note the version of what you put in with `c.ReadFrom("README.md", "sha-1")`, or
+  with `Sources` on a tool output. When a file or page changes,
+  `Layout.RefreshSources(lineage)` drops what was read from the old
+  version and everything derived from it, or flags it with `OnStale(ctxir.Flag)`.
+  `Compiled.Stale` says what changed.
 - **Safe and risky tools in one request:** list every tool with `ToolPermissions` in
   `Settings`. By default, content a risky tool may not act on is redacted. With
   `MixedToolRule: ctxir.RefuseCalls` it stays readable, and you must call

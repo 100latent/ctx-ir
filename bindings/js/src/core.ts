@@ -9,7 +9,11 @@ export type ErrorKind =
   | "compaction"
   | "state"
   | "lowering"
-  | "tool_refused";
+  | "tool_refused"
+  | "stale"
+  | "reply"
+  | "incomplete_stream"
+  | "provider";
 
 /**
  * A context that ctx-ir refused. Branch on `kind`:
@@ -23,6 +27,12 @@ export type ErrorKind =
  * - `state`: a stored layout is damaged, was edited, or comes from an unsupported release
  * - `lowering`: the provider would reject the request
  * - `tool_refused`: the tool call may not run; see `Layout.authorizeToolCall`
+ * - `stale`: an instruction, policy or tool was read from a source that has changed; compile
+ *   again with the new version
+ * - `reply`: the model's reply has a shape or content that ctx-ir does not support, or says
+ *   nothing
+ * - `incomplete_stream`: the stream ended early; do not keep the reply
+ * - `provider`: the provider answered with an error
  */
 export class CtxIrError extends Error {
   readonly kind: ErrorKind;

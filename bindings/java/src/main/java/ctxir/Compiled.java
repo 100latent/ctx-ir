@@ -18,6 +18,8 @@ import java.util.List;
  *     what was kept, redacted and dropped, and why. Later steps return the shorter
  *     {@code StepReceipt}.
  * @param omittedDeltas deltas the policy left out
+ * @param partIds the IDs of the history parts this call added, in order, for {@link Lineage}
+ * @param stale what this call dropped or flagged as out of date
  */
 public record Compiled(
         String body,
@@ -26,7 +28,23 @@ public record Compiled(
         Layout layout,
         JsonNode cache,
         JsonNode receipt,
-        List<String> omittedDeltas) {
+        List<String> omittedDeltas,
+        List<String> partIds,
+        Stale stale) {
+
+    /**
+     * An item that is out of date.
+     *
+     * @param causes in the form of the Rust {@code StaleCause}
+     */
+    public record StaleItem(String id, List<JsonNode> causes) {}
+
+    /**
+     * Items that are out of date, by what was done with them.
+     *
+     * @param currentAgain flagged earlier, and current again
+     */
+    public record Stale(List<StaleItem> dropped, List<StaleItem> flagged, List<String> currentAgain) {}
 
     /** The request body as UTF-8. */
     public byte[] bodyBytes() {
@@ -34,8 +52,7 @@ public record Compiled(
     }
 
     static Compiled from(JsonNode node) {
-        List<String> omitted = new ArrayList<>();
-        node.path("omitted_deltas").forEach(id -> omitted.add(id.asText()));
+        JsonNode stale = node.get("stale");
         return new Compiled(
                 node.get("body").textValue(),
                 node.get("digest").textValue(),
@@ -43,6 +60,27 @@ public record Compiled(
                 new Layout(node.get("layout").textValue()),
                 node.get("cache"),
                 node.get("receipt"),
-                List.copyOf(omitted));
+                strings(node.get("omitted_deltas")),
+                strings(node.get("part_ids")),
+                new Stale(
+                        staleItems(stale.get("dropped")),
+                        staleItems(stale.get("flagged")),
+                        strings(stale.get("current_again"))));
+    }
+
+    private static List<String> strings(JsonNode array) {
+        List<String> strings = new ArrayList<>();
+        array.forEach(item -> strings.add(item.textValue()));
+        return List.copyOf(strings);
+    }
+
+    private static List<StaleItem> staleItems(JsonNode array) {
+        List<StaleItem> items = new ArrayList<>();
+        for (JsonNode item : array) {
+            List<JsonNode> causes = new ArrayList<>();
+            item.get("causes").forEach(causes::add);
+            items.add(new StaleItem(item.get("id").textValue(), List.copyOf(causes)));
+        }
+        return List.copyOf(items);
     }
 }

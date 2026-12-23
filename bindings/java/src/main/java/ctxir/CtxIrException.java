@@ -25,7 +25,18 @@ public final class CtxIrException extends RuntimeException {
         /** The provider would reject the request. */
         LOWERING,
         /** The tool call may not run. See {@link Layout#authorizeToolCall}. */
-        TOOL_REFUSED
+        TOOL_REFUSED,
+        /**
+         * An instruction, policy or tool was read from a source that has changed. Compile again
+         * with the new version.
+         */
+        STALE,
+        /** The reply has a shape or content that ctx-ir does not support, or says nothing. */
+        REPLY,
+        /** The stream ended early. Do not keep the reply. */
+        INCOMPLETE_STREAM,
+        /** The provider answered with an error. */
+        PROVIDER
     }
 
     private final Kind kind;

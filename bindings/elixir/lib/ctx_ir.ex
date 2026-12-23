@@ -21,7 +21,7 @@ defmodule CtxIr do
   one of `t:label/0`; without one, content gets the default for its kind.
   """
 
-  alias CtxIr.{Compiled, Context, Error, Image, Native, Turn}
+  alias CtxIr.{Compiled, Context, Error, Image, Lineage, Native, Reply, ReplyStream, Turn}
 
   @type provider :: :anthropic | :openai | :openai_responses | :gemini
   @type priority :: :critical | :high | :normal | :low
@@ -77,6 +77,8 @@ defmodule CtxIr do
     * `:opening_turn` - sent as the user message when there is no conversation
     * `:context_profile` - `"standard"`, `"two_segment"` or a full Rust `ContextProfile`
     * `:temperature`, `:top_p`, `:stop_sequences`, `:extra_params`
+    * `:lineage` - a `CtxIr.Lineage`: which source versions are current, and what to do with
+      stale items
     * `:token_scale` - corrects the token estimate, see `calibration_permille/2`
 
   An unknown setting is an error of kind `:request` when the context compiles.
@@ -95,6 +97,7 @@ defmodule CtxIr do
   end
 
   defp setting(:reasoning, :xhigh), do: "XHigh"
+  defp setting(:lineage, lineage), do: Lineage.to_ops(lineage)
 
   defp setting(:tool_permissions, limits) do
     Map.new(limits, fn
@@ -243,6 +246,20 @@ defmodule CtxIr do
     history(target, %{op: :openai_messages, messages: messages}, opts, [:tool_labels])
   end
 
+  @doc "The item just added was read from `source` at `version`. See `CtxIr.Lineage`."
+  @spec read_from(target, String.t(), String.t()) :: target when target: Context.t() | Turn.t()
+  def read_from(target, source, version) do
+    about_last(target, %{op: :read_from, source: source, version: version})
+  end
+
+  @doc "The item just added was derived from the items with these IDs."
+  @spec derived_from(target, [String.t()]) :: target when target: Context.t() | Turn.t()
+  def derived_from(target, parents),
+    do: about_last(target, %{op: :derived_from, parents: parents})
+
+  defp about_last(%module{last: list} = target, op) when module in [Context, Turn],
+    do: Map.update!(target, list, &[op | &1])
+
   @doc "Compiles the request."
   @spec compile(Context.t()) :: result
   def compile(%Context{} = context) do
@@ -270,11 +287,148 @@ defmodule CtxIr do
   def append(layout, %Turn{history: history} \\ %Turn{}, opts \\ []) do
     opts = Keyword.validate!(opts, deltas: [])
 
-    deltas =
-      for {id, content, label} <- opts[:deltas],
-          do: %{id: id, content: content(content), label: label}
+    call_compiled(:append, %{
+      layout: layout,
+      ops: Enum.reverse(history),
+      deltas: deltas(opts[:deltas])
+    })
+  end
 
-    call_compiled(:append, %{layout: layout, ops: Enum.reverse(history), deltas: deltas})
+  defp deltas(deltas) do
+    for {id, content, label} <- deltas, do: %{id: id, content: content(content), label: label}
+  end
+
+  @doc """
+  Reads the model's reply to this request, as JSON text or decoded.
+
+  Parse it with the layout whose request you sent: that decides how far the reply is trusted.
+  """
+  @spec parse_reply(layout, String.t() | map) :: {:ok, Reply.t()} | {:error, Error.t()}
+  def parse_reply(layout, body) when is_map(body), do: parse_reply(layout, JSON.encode!(body))
+  def parse_reply(layout, body), do: call_reply(:parse_reply, %{layout: layout, body: body})
+
+  @doc "Loads a reply from its `json`."
+  @spec load_reply(String.t()) :: {:ok, Reply.t()} | {:error, Error.t()}
+  def load_reply(json), do: call_reply(:load_reply, %{reply: json})
+
+  @doc """
+  Starts reading the reply to this request while it streams in, as server-sent events.
+
+  Give the bytes to `push/2` as they arrive, then call `finish_stream/1`. Gemini streams events
+  only with `?alt=sse`. OpenAI Chat Completions reports usage only when the request sets
+  `stream_options`: use `extra_params: %{stream_options: %{include_usage: true}}`.
+  """
+  @spec stream_reply(layout) :: {:ok, ReplyStream.t()} | {:error, Error.t()}
+  def stream_reply(layout) do
+    with {:ok, provider} <- call(:provider, %{layout: layout}) do
+      {:ok, %ReplyStream{layout: layout, provider: provider}}
+    end
+  end
+
+  @doc """
+  Takes the next bytes, in pieces of any size. Returns the text they completed, as
+  `{:text, text}` and `{:reasoning, text}`.
+  """
+  @spec push(ReplyStream.t(), binary) ::
+          {:ok, [{:text | :reasoning, String.t()}], ReplyStream.t()} | {:error, Error.t()}
+  def push(%ReplyStream{} = stream, data) do
+    stream = %{stream | received: [stream.received, data], pending: stream.pending <> data}
+
+    case :binary.matches(data, "\n") do
+      [] ->
+        {:ok, [], stream}
+
+      found ->
+        # Only whole lines are sure to be whole characters.
+        {last, 1} = List.last(found)
+        size = byte_size(stream.pending) - byte_size(data) + last + 1
+        lines = stream.pending |> binary_part(0, size) |> String.replace_invalid()
+
+        with {:ok, result} <- call(:stream_deltas, %{provider: stream.provider, data: lines}) do
+          used = min(result["consumed"], byte_size(stream.pending))
+          pending = binary_part(stream.pending, used, byte_size(stream.pending) - used)
+          {:ok, Enum.map(result["deltas"], &delta/1), %{stream | pending: pending}}
+        end
+    end
+  end
+
+  defp delta(%{"kind" => "text", "text" => text}), do: {:text, text}
+  defp delta(%{"kind" => "reasoning", "text" => text}), do: {:reasoning, text}
+
+  @doc "Takes one event that a client library has already decoded. Otherwise like `push/2`."
+  @spec push_event(ReplyStream.t(), map) ::
+          {:ok, [{:text | :reasoning, String.t()}], ReplyStream.t()} | {:error, Error.t()}
+  def push_event(stream, event), do: push(stream, "data: #{JSON.encode!(event)}\n\n")
+
+  @doc """
+  Ends the stream. The error is `:incomplete_stream` when the connection closed too early.
+  """
+  @spec finish_stream(ReplyStream.t()) :: {:ok, Reply.t()} | {:error, Error.t()}
+  def finish_stream(%ReplyStream{layout: layout, received: received}) do
+    body = received |> IO.iodata_to_binary() |> String.replace_invalid()
+    call_reply(:parse_reply, %{layout: layout, body: body, stream: true})
+  end
+
+  @doc """
+  Adds the model's reply with the output of every tool it called.
+
+  `outputs` is a list of `{call_id, content}` or `{call_id, content, opts}`, where the options
+  are:
+
+    * `:label` - what the tool returns, `:tool_output` by default. Use `:external_web` for text
+      an outsider controls. The reply's own label is always added to it.
+    * `:is_error` - whether the tool failed
+    * `:sources` - a map with the version of each source the tool read
+
+  The other options are:
+
+    * `:then` - a turn to add after the reply. After a reply with no tool calls, wait for the
+      user's next message and pass it here.
+    * `:deltas` - as for `append/3`
+    * `:derived_from` - IDs of the items the reply is based on. It goes stale with them.
+
+  On a `:budget` error, `compact/5` and append the reply to the result.
+  """
+  @spec append_reply(
+          layout,
+          Reply.t(),
+          [{String.t(), content} | {String.t(), content, keyword}],
+          then: Turn.t(),
+          deltas: [{String.t(), content, label}],
+          derived_from: [String.t()]
+        ) :: result
+  def append_reply(layout, %Reply{json: json}, outputs \\ [], opts \\ []) do
+    opts = Keyword.validate!(opts, then: %Turn{}, deltas: [], derived_from: [])
+    %Turn{history: history} = opts[:then]
+
+    call_compiled(:append_reply, %{
+      layout: layout,
+      reply: json,
+      outputs: Enum.map(outputs, &output/1),
+      derived_from: opts[:derived_from],
+      ops: Enum.reverse(history),
+      deltas: deltas(opts[:deltas])
+    })
+  end
+
+  defp output({call_id, content}), do: output({call_id, content, []})
+
+  defp output({call_id, content, opts}) do
+    opts
+    |> Keyword.validate!([:label, :is_error, :sources])
+    |> Map.new()
+    |> Map.merge(%{call_id: call_id, content: content(content)})
+  end
+
+  @doc """
+  Records source versions and dependencies, and drops or flags what is out of date now.
+
+  `stale` in the result says what changed. Authorize the tool calls of a reply before you
+  refresh the layout it answers.
+  """
+  @spec refresh_sources(layout, Lineage.t()) :: result
+  def refresh_sources(layout, %Lineage{} = lineage) do
+    call_compiled(:refresh_sources, %{layout: layout, lineage: Lineage.to_ops(lineage)})
   end
 
   @doc """
@@ -358,13 +512,14 @@ defmodule CtxIr do
     call(:calibration_permille, %{estimated: estimated, actual: actual})
   end
 
-  defp unit(%Context{units: units} = context, op), do: %{context | units: [op | units]}
+  defp unit(%Context{units: units} = context, op),
+    do: %{context | units: [op | units], last: :units}
 
   defp history(%module{history: history} = target, op, opts \\ [], allowed \\ [])
        when module in [Context, Turn] do
     opts = Keyword.validate!(opts, allowed)
     op = for {name, value} <- opts, value != nil, into: op, do: {name, value}
-    %{target | history: [op | history]}
+    %{target | history: [op | history], last: :history}
   end
 
   defp content(text) when is_binary(text), do: %{text: text}
@@ -383,9 +538,51 @@ defmodule CtxIr do
          layout: result["layout"],
          cache: result["cache"],
          receipt: result["receipt"],
-         omitted_deltas: result["omitted_deltas"]
+         omitted_deltas: result["omitted_deltas"],
+         part_ids: result["part_ids"],
+         stale: %{
+           dropped: result["stale"]["dropped"],
+           flagged: result["stale"]["flagged"],
+           current_again: result["stale"]["current_again"]
+         }
        }}
     end
+  end
+
+  defp call_reply(name, args) do
+    with {:ok, result} <- call(name, args) do
+      calls =
+        for %{"call_id" => id, "tool_name" => tool, "arguments" => arguments} <-
+              result["tool_calls"],
+            do: %{call_id: id, tool_name: tool, arguments: arguments}
+
+      {:ok,
+       %Reply{
+         id: result["id"],
+         model: result["model"],
+         text: result["text"],
+         reasoning: result["reasoning"],
+         tool_calls: calls,
+         stop_reason: result["stop_reason"],
+         other_stop_reason: result["other_stop_reason"],
+         usage: usage(result["usage"]),
+         discarded_tool_calls: result["discarded_tool_calls"],
+         label: result["label"],
+         json: result["reply"]
+       }}
+    end
+  end
+
+  defp usage(nil), do: nil
+
+  defp usage(usage) do
+    %{
+      input_tokens: usage["input_tokens"],
+      cached_input_tokens: usage["cached_input_tokens"],
+      cache_write_tokens: usage["cache_write_tokens"],
+      output_tokens: usage["output_tokens"],
+      reasoning_tokens: usage["reasoning_tokens"]
+    }
   end
 
   defp call(name, args) do
