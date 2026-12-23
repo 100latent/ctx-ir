@@ -44,7 +44,7 @@ ctx-ir is not on crates.io yet. Depend on the repository:
 
 ```toml
 [dependencies]
-ctx-ir = { git = "https://github.com/100latent/ctx-ir" }
+ctx-ir = { git = "https://github.com/100latent/ctx-ir", tag = "v0.2.0" }
 ```
 
 Build an input with `ContextBuilder`, compile it, and send `wire_body` as the request

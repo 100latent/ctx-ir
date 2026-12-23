@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+Most callers have to change code to upgrade; the entries marked "breaking" say how. Layouts
+saved by 0.1.0 have to be recompiled.
+
+### Wire changes
+Prompt caches are reset once for the requests these touch. The entries marked "wire change"
+below have the details.
+- OpenAI: `prompt_cache_key`, the output limit, `reasoning_effort` on Chat Completions, and replayed reasoning on Responses.
+- Gemini: the output limit, and `id` and thought signatures on function calls for Gemini 3 and later.
+- Anthropic: thinking blocks are left out of kept turns when older turns were dropped (models with adaptive thinking).
+- All providers: the assistant's own text is never wrapped in `<retrieved-data>`.
+
 ### Python and TypeScript bindings
 - **`bindings/`** (new, a separate Cargo workspace, so the crate's dependencies and MSRV do not change): a Python package (PyO3, one `abi3` wheel for Python 3.10 and later) and a TypeScript package (WebAssembly, for Node.js, Bun, Deno, browsers and edge runtimes). Both cover the builder, the Anthropic and OpenAI importers, images, `append_delta`, `compact_turns`, layout persistence, per-tool permissions, receipts, cache explanations and token calibration. They share `bindings/core`, a JSON facade over `ContextBuilder`, so labels and defaults live only in Rust; it refuses unknown fields. Both test suites check their requests against `tests/golden/`. Neither package is published.
 
