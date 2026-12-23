@@ -122,6 +122,35 @@ summary you supply; the summary inherits the taint of what it replaces.
 
 See `examples/agent_loop.rs`.
 
+### When to compact
+
+Ask `compaction::compaction_advice` before each append. Pass
+`oracle.measure_turn(&turn)` as the incoming tokens, or an allowance for the next turn:
+
+```rust,ignore
+let settings = CompactionSettings::default();
+let advice = compaction_advice(&layout, &settings, oracle.measure_turn(&turn), &oracle)?;
+if let Some(plan) = &advice.plan {
+    let summary = summarize(&layout, plan.compact_count, plan.summary_max_tokens);
+    layout = compact_turns(&layout, plan.compact_count, id, summary, facts, &oracle)?;
+}
+```
+
+`advice.urgency` is `Recommended` from 80% of the usable budget and `Required` when the
+append would fail. By default the plan compacts down to 50%, keeps the newest four turns
+and sets aside 1,024 tokens for the summary; change these in `CompactionSettings`. Check
+these fields of the plan:
+
+- `covers_latest_user_turn`: the summary replaces the request being worked on, so it must
+  restate it. This is normal in a long tool loop that answers one message.
+- `summary`: `Redacted` means the compacted turns hold web content and the policy allows
+  irreversible actions, so the model will not see your summary. The advice avoids this
+  when a smaller compaction is enough.
+- `makes_room`: false when compaction alone cannot fit the incoming content.
+
+`plan` is `None` over the trigger when compacting would free little, for example because
+the prefix itself fills the budget.
+
 ### Reasoning replay
 
 Anthropic requires the thinking blocks of the current tool loop to be sent back
