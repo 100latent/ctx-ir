@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Python and TypeScript bindings
+- **`bindings/`** (new, a separate Cargo workspace, so the crate's dependencies and MSRV do not change): a Python package (PyO3, one `abi3` wheel for Python 3.10 and later) and a TypeScript package (WebAssembly, for Node.js, Bun, Deno, browsers and edge runtimes). Both cover the builder, the Anthropic and OpenAI importers, images, `append_delta`, `compact_turns`, layout persistence, per-tool permissions, receipts, cache explanations and token calibration. They share `bindings/core`, a JSON facade over `ContextBuilder`, so labels and defaults live only in Rust; it refuses unknown fields. Both test suites check their requests against `tests/golden/`. Neither package is published.
+
 ### Source versions and dependencies
 - **`lineage`** (new): `Lineage` records which source version each unit, history part or delta was read from and which items were derived from which. An item is stale when a source it was read from has a different current version or is gone, when it is invalidated by hand, or when something it was derived from is stale.
 - **`StaleAction::Drop`** (default) removes stale items: units and deltas are left out (`OmissionReason::StaleSource`) and history parts are replaced with a stub, so tool calls stay paired. A stale fact is dropped even when required; any other stale required unit fails with `CompileError::StaleRequired`. **`StaleAction::Flag`** keeps them and appends a notice naming them, which leaves the cached prefix intact.

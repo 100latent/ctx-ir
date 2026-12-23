@@ -1,0 +1,27 @@
+{
+  "name": "ctx-ir",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Context compiler for LLM agents: labelled inputs in, a budgeted, cache-stable provider request out",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/100latent/ctx-ir",
+  "type": "module",
+  "sideEffects": ["./dist/index.js"],
+  "engines": { "node": ">=20" },
+  "files": ["dist"],
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./web": { "types": "./dist/web.d.ts", "default": "./dist/web.js" },
+    "./ctx_ir.wasm": "./dist/ctx_ir.wasm"
+  },
+  "scripts": {
+    "build": "npm run build:wasm && npm run build:ts",
+    "build:wasm": "cargo build --locked --profile wasm --target wasm32-unknown-unknown -p ctx-ir-wasm && mkdir -p dist && cp ../target/wasm32-unknown-unknown/wasm/ctx_ir.wasm dist/",
+    "build:ts": "tsc",
+    "test": "tsc --noEmit -p test && node --test \"test/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^7.1.2"
+  }
+}

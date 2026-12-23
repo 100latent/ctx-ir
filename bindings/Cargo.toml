@@ -1,0 +1,22 @@
+# A separate workspace, so binding toolchains never touch the ctx-ir crate's own
+# dependency tree or its Rust 1.75 MSRV.
+[workspace]
+resolver = "2"
+members = ["core", "python", "js/wasm"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/100latent/ctx-ir"
+publish = false
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# WebAssembly is downloaded by every page that uses it, so favour size.
+[profile.wasm]
+inherits = "release"
+opt-level = "s"

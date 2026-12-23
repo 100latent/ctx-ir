@@ -1,0 +1,542 @@
+//! The JSON form of a [`ContextBuilder`] call sequence.
+
+use crate::{overlay, BindingError};
+use ctx_ir::{
+    builder::ContextBuilder,
+    import::{import_anthropic_messages, import_openai_chat, ImportLabels},
+    l0::{
+        AttemptPolicy, AuthorityTier, ContentAtom, DisclosureScope, FactBlock, FactStatus,
+        InstructionRole, L0ContextInput, PriorityTier, ProvenanceOrigin, ProviderTarget,
+        SecurityLabel, TurnGroup,
+    },
+    l2::TailDeltaInput,
+    permissions::{MixedToolRule, ToolPermissions},
+    profile::ContextProfile,
+    reasoning::{Reasoning, ReasoningEffort},
+};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Settings plus the content, in call order.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContextSpec {
+    provider: ProviderTarget,
+    model: String,
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    execution: Option<String>,
+    #[serde(default)]
+    state_revision: Option<u64>,
+    #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
+    budget: Option<u32>,
+    #[serde(default)]
+    max_output_tokens: Option<u32>,
+    #[serde(default)]
+    reasoning: Option<ReasoningSpec>,
+    #[serde(default)]
+    irreversible_actions: Option<bool>,
+    /// Disclosure tier of everything added without an explicit label.
+    #[serde(default)]
+    pub(crate) disclosure: Option<DisclosureScope>,
+    #[serde(default)]
+    instruction_role: Option<InstructionRole>,
+    #[serde(default)]
+    opening_turn: Option<String>,
+    /// Fields of [`AttemptPolicy`] to change from its default.
+    #[serde(default)]
+    policy: Option<Value>,
+    /// Limit of every tool the request offers. See [`ToolPermissions`].
+    #[serde(default)]
+    tool_permissions: Option<BTreeMap<String, ToolLimit>>,
+    #[serde(default)]
+    mixed_tool_rule: Option<MixedToolRule>,
+    /// `"standard"`, `"two_segment"` or a full [`ContextProfile`].
+    #[serde(default)]
+    context_profile: Option<Value>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    top_p: Option<f64>,
+    #[serde(default)]
+    stop_sequences: Option<Vec<String>>,
+    #[serde(default)]
+    extra_params: BTreeMap<String, Value>,
+    #[serde(default)]
+    units: Vec<UnitOp>,
+    #[serde(default)]
+    history: Vec<HistoryOp>,
+}
+
+/// `"safe"`, `"risky"`, or the most tainted provenance the tool may act on.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ToolLimit {
+    Preset(ToolPreset),
+    Max(ProvenanceOrigin),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ToolPreset {
+    Safe,
+    Risky,
+}
+
+/// `"Off"`, `"ProviderDefault"`, an effort level such as `"High"`, or a token budget.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReasoningSpec {
+    Budget(u32),
+    Effort(ReasoningEffort),
+    Mode(Reasoning),
+}
+
+impl From<ReasoningSpec> for Reasoning {
+    fn from(spec: ReasoningSpec) -> Self {
+        match spec {
+            ReasoningSpec::Budget(tokens) => Self::Budget(tokens),
+            ReasoningSpec::Effort(effort) => Self::Effort(effort),
+            ReasoningSpec::Mode(mode) => mode,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum UnitOp {
+    System {
+        id: String,
+        text: String,
+    },
+    OrgPolicy {
+        id: String,
+        text: String,
+    },
+    Playbook {
+        id: String,
+        text: String,
+    },
+    Fact {
+        id: String,
+        statement: String,
+        status: FactStatus,
+    },
+    Tool {
+        name: String,
+        description: String,
+        input_schema: Value,
+    },
+    Memory {
+        id: String,
+        content: Content,
+        priority: PriorityTier,
+    },
+    Retrieved {
+        id: String,
+        content: Content,
+        provenance: ProvenanceOrigin,
+        priority: PriorityTier,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum HistoryOp {
+    User {
+        text: String,
+        #[serde(default)]
+        label: Option<Value>,
+    },
+    UserImage {
+        image: Image,
+        #[serde(default)]
+        label: Option<Value>,
+    },
+    /// Labels the `assistant`, `tool_call` and `reasoning` parts after it.
+    AssistantLabel {
+        label: Value,
+    },
+    Assistant {
+        text: String,
+    },
+    ToolCall {
+        call_id: String,
+        tool_name: String,
+        arguments: Value,
+    },
+    ToolResult {
+        call_id: String,
+        tool_name: String,
+        content: Content,
+        #[serde(default)]
+        is_error: bool,
+        #[serde(default)]
+        label: Option<Value>,
+    },
+    Reasoning {
+        origin: ProviderTarget,
+        text: String,
+        #[serde(default)]
+        signature: Option<String>,
+        #[serde(default)]
+        redacted: bool,
+    },
+    AnthropicMessages {
+        messages: Value,
+        #[serde(default)]
+        system: Option<Value>,
+        #[serde(default)]
+        tool_labels: BTreeMap<String, Value>,
+    },
+    OpenaiMessages {
+        messages: Value,
+        #[serde(default)]
+        tool_labels: BTreeMap<String, Value>,
+    },
+}
+
+/// Tagged, so JSON content that happens to look like an image stays JSON.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Content {
+    Text(String),
+    Json(Value),
+    Image(Image),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Image {
+    Base64 {
+        mime_type: String,
+        data: String,
+    },
+    Url {
+        url: String,
+        #[serde(default)]
+        mime_type: Option<String>,
+        #[serde(default)]
+        dimensions: Option<(u32, u32)>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeltaSpec {
+    id: String,
+    content: Content,
+    label: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FactSpec {
+    pub(crate) id: String,
+    statement: String,
+    status: FactStatus,
+}
+
+impl FactSpec {
+    pub(crate) fn into_block(self) -> FactBlock {
+        FactBlock::new(self.id, self.statement, self.status)
+    }
+}
+
+impl DeltaSpec {
+    pub(crate) fn into_input(self) -> Result<TailDeltaInput, BindingError> {
+        Ok(TailDeltaInput::new(
+            self.id,
+            label(self.label)?,
+            self.content.into_atom()?,
+        ))
+    }
+}
+
+impl Image {
+    fn into_atom(self) -> Result<ContentAtom, BindingError> {
+        Ok(match self {
+            Self::Base64 { mime_type, data } => ContentAtom::image_base64(&mime_type, &data)?,
+            Self::Url {
+                url,
+                mime_type,
+                dimensions,
+            } => ContentAtom::image_url(&url, mime_type.as_deref(), dimensions)?,
+        })
+    }
+}
+
+impl Content {
+    fn into_atom(self) -> Result<ContentAtom, BindingError> {
+        Ok(match self {
+            Self::Text(text) => ContentAtom::Text(text),
+            Self::Json(value) => ContentAtom::TypedJson(value),
+            Self::Image(image) => image.into_atom()?,
+        })
+    }
+}
+
+/// A preset name, or an object with `authority`, `provenance` and any other
+/// [`SecurityLabel`] fields to change from the preset constructor's defaults.
+pub(crate) fn label(spec: Value) -> Result<SecurityLabel, BindingError> {
+    if let Value::String(name) = &spec {
+        return match name.as_str() {
+            "external_web" => Ok(SecurityLabel::external_web()),
+            "outside_supplied" => Ok(SecurityLabel::outside_supplied()),
+            "tool_output" => Ok(SecurityLabel::tool_output()),
+            "user_input" => Ok(SecurityLabel::sender_supplied(AuthorityTier::UserInput)),
+            "app_state" => Ok(SecurityLabel::trusted(AuthorityTier::MemoryItem)),
+            _ => Err(BindingError::request(format!(
+                "unknown label `{name}`; use external_web, outside_supplied, tool_output, user_input, app_state or a label object"
+            ))),
+        };
+    }
+    for key in ["authority", "provenance"] {
+        if spec.get(key).is_none() {
+            return Err(BindingError::request(format!("label needs `{key}`")));
+        }
+    }
+    overlay(SecurityLabel::external_web(), spec, "label")
+}
+
+/// Policy fields the bindings support. A new `AttemptPolicy` field is refused until it is
+/// added here: some rules only protect a caller who can also reach the method that enforces
+/// them, so passing one through unexposed would give false safety.
+const POLICY_FIELDS: [&str; 4] = [
+    "irreversible_actions",
+    "disclosure_caveats",
+    "blind_evaluation",
+    "hired_delegation",
+];
+
+fn check_policy_fields(policy: &Value) -> Result<(), BindingError> {
+    let unsupported = policy
+        .as_object()
+        .and_then(|p| p.keys().find(|k| !POLICY_FIELDS.contains(&k.as_str())));
+    match unsupported.map(String::as_str) {
+        Some("tool_permissions") => Err(BindingError::request(
+            "set tool permissions with the `tool_permissions` setting, not in `policy`",
+        )),
+        Some(field) => Err(BindingError::request(format!(
+            "policy field `{field}` is not supported by the bindings"
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn import_labels(tools: BTreeMap<String, Value>) -> Result<ImportLabels, BindingError> {
+    let mut labels = ImportLabels::default();
+    for (tool, spec) in tools {
+        labels = labels.with_tool_label(tool, label(spec)?);
+    }
+    Ok(labels)
+}
+
+impl UnitOp {
+    fn apply(self, b: ContextBuilder) -> Result<ContextBuilder, BindingError> {
+        Ok(match self {
+            Self::System { id, text } => b.system(id, text),
+            Self::OrgPolicy { id, text } => b.org_policy(id, text),
+            Self::Playbook { id, text } => b.playbook(id, text),
+            Self::Fact {
+                id,
+                statement,
+                status,
+            } => b.fact(id, statement, status),
+            Self::Tool {
+                name,
+                description,
+                input_schema,
+            } => b.tool(name, description, input_schema),
+            Self::Memory {
+                id,
+                content,
+                priority,
+            } => b.memory(id, content.into_atom()?, priority),
+            Self::Retrieved {
+                id,
+                content,
+                provenance,
+                priority,
+            } => b.retrieved(id, content.into_atom()?, provenance, priority),
+        })
+    }
+}
+
+impl HistoryOp {
+    fn apply(self, b: ContextBuilder) -> Result<ContextBuilder, BindingError> {
+        Ok(match self {
+            Self::User { text, label: None } => b.user(text),
+            Self::User {
+                text,
+                label: Some(l),
+            } => b.user_with_label(text, label(l)?),
+            Self::UserImage { image, label: None } => b.user_image(image.into_atom()?),
+            Self::UserImage {
+                image,
+                label: Some(l),
+            } => b.user_image_with_label(image.into_atom()?, label(l)?),
+            Self::AssistantLabel { label: l } => b.assistant_label(label(l)?),
+            Self::Assistant { text } => b.assistant(text),
+            Self::ToolCall {
+                call_id,
+                tool_name,
+                arguments,
+            } => b.tool_call(call_id, tool_name, arguments),
+            Self::ToolResult {
+                call_id,
+                tool_name,
+                content,
+                is_error,
+                label: spec,
+            } => {
+                let content = content.into_atom()?;
+                match spec {
+                    None => b.tool_result(call_id, tool_name, content, is_error),
+                    Some(l) => {
+                        b.tool_result_with_label(call_id, tool_name, content, is_error, label(l)?)
+                    }
+                }
+            }
+            Self::Reasoning {
+                origin,
+                text,
+                signature,
+                redacted,
+            } => b.reasoning(origin, text, signature, redacted),
+            Self::AnthropicMessages {
+                messages,
+                system,
+                tool_labels,
+            } => b.import(import_anthropic_messages(
+                &messages,
+                system.as_ref(),
+                &import_labels(tool_labels)?,
+            )?),
+            Self::OpenaiMessages {
+                messages,
+                tool_labels,
+            } => b.import(import_openai_chat(&messages, &import_labels(tool_labels)?)?),
+        })
+    }
+}
+
+impl ContextSpec {
+    pub(crate) fn into_input(self) -> Result<L0ContextInput, BindingError> {
+        let mut b = ContextBuilder::new(self.provider, self.model);
+        macro_rules! set {
+            ($($field:ident => $method:ident),* $(,)?) => {
+                $(if let Some(v) = self.$field { b = b.$method(v); })*
+            };
+        }
+        if let Some(policy) = self.policy {
+            check_policy_fields(&policy)?;
+            b = b.policy(overlay(AttemptPolicy::default(), policy, "policy")?);
+        }
+        set! {
+            tenant => tenant,
+            execution => execution,
+            state_revision => state_revision,
+            context_window => context_window,
+            budget => budget,
+            max_output_tokens => max_output_tokens,
+            irreversible_actions => irreversible_actions,
+            disclosure => disclosure,
+            instruction_role => instruction_role,
+            opening_turn => opening_turn,
+            temperature => temperature,
+            top_p => top_p,
+            stop_sequences => stop_sequences,
+        }
+        if let Some(reasoning) = self.reasoning {
+            b = b.reasoning_mode(reasoning.into());
+        }
+        match (self.tool_permissions, self.mixed_tool_rule) {
+            (Some(tools), rule) => {
+                let mut permissions = ToolPermissions::new().when_mixed(rule.unwrap_or_default());
+                for (tool, limit) in tools {
+                    permissions = match limit {
+                        ToolLimit::Preset(ToolPreset::Safe) => permissions.safe(tool),
+                        ToolLimit::Preset(ToolPreset::Risky) => permissions.risky(tool),
+                        ToolLimit::Max(provenance) => permissions.limit(tool, provenance),
+                    };
+                }
+                b = b.tool_permissions(permissions);
+            }
+            (None, Some(_)) => {
+                return Err(BindingError::request(
+                    "mixed_tool_rule does nothing without tool_permissions",
+                ))
+            }
+            (None, None) => {}
+        }
+        if let Some(profile) = self.context_profile {
+            b = b.context_profile(match profile.as_str() {
+                Some("standard") => ContextProfile::standard(),
+                Some("two_segment") => ContextProfile::two_segment(),
+                _ => serde_json::from_value(profile)
+                    .map_err(|e| BindingError::request(format!("context_profile: {e}")))?,
+            });
+        }
+        for (key, value) in self.extra_params {
+            b = b.extra_param(key, value);
+        }
+        for op in self.units {
+            b = op.apply(b)?;
+        }
+        for op in self.history {
+            b = op.apply(b)?;
+        }
+        Ok(b.build()?)
+    }
+}
+
+/// Builds history turns with the builder's labels, numbered from `first_index`.
+pub(crate) fn turns(
+    ops: Vec<HistoryOp>,
+    first_index: u32,
+    disclosure: Option<DisclosureScope>,
+) -> Result<Vec<TurnGroup>, BindingError> {
+    // The provider and model are unused: only the history is taken from this builder.
+    let mut b = ContextBuilder::new(ProviderTarget::Anthropic, "");
+    if let Some(scope) = disclosure {
+        b = b.disclosure(scope);
+    }
+    for op in ops {
+        b = op.apply(b)?;
+    }
+    let input = b.build()?;
+    if !input.units.is_empty() {
+        return Err(BindingError::request(
+            "system instructions cannot be appended to a compiled layout; compile a new context",
+        ));
+    }
+    let mut turns = input.history;
+    for turn in &mut turns {
+        turn.turn_index += first_index;
+        for (n, part) in turn.parts.iter_mut().enumerate() {
+            part.id = format!("t{}-p{}", turn.turn_index, n + 1);
+        }
+    }
+    Ok(turns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_policy_fields_are_refused() {
+        let error = check_policy_fields(&serde_json::json!({"tool_permissions": {}})).unwrap_err();
+        assert_eq!(error.kind, "request");
+        // Every supported field must exist, or the list has gone stale.
+        let default = serde_json::to_value(AttemptPolicy::default()).unwrap();
+        for field in POLICY_FIELDS {
+            assert!(default.get(field).is_some(), "{field}");
+        }
+    }
+}
