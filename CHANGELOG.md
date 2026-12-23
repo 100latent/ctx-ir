@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Provider modules
+- **`providers`** (new, private): each provider's capability defaults, lowering, request checks and importer now live together in `src/providers/{anthropic,openai,gemini}/`, moved out of `l3.rs`, `profile.rs` and `import.rs`. Requests are byte-identical and every public path is unchanged.
+
 ### Images on the wire
 - **`media`** (new): images reach the model as each provider's native image block instead of a JSON description. `ContentAtom::MediaRef` gains `source: Option<MediaSource>` (`Base64 { data }` or `Url { url }`; breaking for struct literals, left out of serialized atoms when `None`, so existing digests do not change). Build one with `ContentAtom::image_bytes`, `image_base64` or `image_url`; the builder adds `user_image` / `user_image_with_label`, and `memory` / `retrieved` / `tool_result` take an image atom too.
 - **`l3`**: Anthropic gets `image` blocks (base64 or URL source, also inside `tool_result` content), OpenAI Chat Completions `image_url` parts with a `data:` URL or the image URL, OpenAI Responses `input_image` parts (also inside `function_call_output`), and Gemini `inlineData` / `fileData` parts. OpenAI images ask for `detail: "high"`, which bounds their cost. Web or tool-supplied images keep their `<retrieved-data>` wrapper as a text block in front of the pixels. Chat Completions tool messages and Gemini function responses take text only, so an image there still goes as its descriptor. Gemini refuses GIF and URL images of unknown type with an error rather than dropping them.

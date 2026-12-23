@@ -87,6 +87,7 @@ pub mod l2;
 pub mod l3;
 pub mod media;
 pub mod profile;
+mod providers;
 pub mod receipt;
 pub mod tokens;
 

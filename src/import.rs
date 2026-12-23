@@ -39,9 +39,12 @@
 //! (documents, audio, server tool results) are refused with
 //! [`ImportError::UnsupportedContent`] rather than silently dropped.
 
+pub use crate::providers::anthropic::import_anthropic_messages;
+pub use crate::providers::openai::import_openai_chat;
+
 use crate::l0::{
-    validate_turn_group_with_seen, AuthorityTier, ContentAtom, L0Error, ProviderTarget,
-    SecurityLabel, TurnGroup, TurnPartNode, TurnPartRole,
+    validate_turn_group_with_seen, AuthorityTier, ContentAtom, L0Error, SecurityLabel, TurnGroup,
+    TurnPartNode, TurnPartRole,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -131,7 +134,7 @@ impl From<L0Error> for ImportError {
     }
 }
 
-fn malformed(path: &str, detail: impl Into<String>) -> ImportError {
+pub(crate) fn malformed(path: &str, detail: impl Into<String>) -> ImportError {
     ImportError::Malformed {
         path: path.to_string(),
         detail: detail.into(),
@@ -139,7 +142,7 @@ fn malformed(path: &str, detail: impl Into<String>) -> ImportError {
 }
 
 /// Accumulates parts into turn groups.
-struct Grouper<'a> {
+pub(crate) struct Grouper<'a> {
     labels: &'a ImportLabels,
     groups: Vec<TurnGroup>,
     current: Option<TurnGroup>,
@@ -148,7 +151,7 @@ struct Grouper<'a> {
 }
 
 impl<'a> Grouper<'a> {
-    fn new(labels: &'a ImportLabels) -> Self {
+    pub(crate) fn new(labels: &'a ImportLabels) -> Self {
         Self {
             labels,
             groups: Vec::new(),
@@ -158,14 +161,14 @@ impl<'a> Grouper<'a> {
         }
     }
 
-    fn start_turn(&mut self) {
+    pub(crate) fn start_turn(&mut self) {
         // Aggregated labels stay at bottom (no extra floor); see `ContextBuilder`.
         if let Some(g) = self.current.take() {
             self.groups.push(g);
         }
     }
 
-    fn push(&mut self, role: TurnPartRole, label: SecurityLabel, atom: ContentAtom) {
+    pub(crate) fn push(&mut self, role: TurnPartRole, label: SecurityLabel, atom: ContentAtom) {
         let next_index = self.groups.len() as u32;
         let group = self.current.get_or_insert_with(|| TurnGroup {
             turn_index: next_index,
@@ -181,7 +184,7 @@ impl<'a> Grouper<'a> {
         });
     }
 
-    fn tool_call(&mut self, call_id: String, name: String, arguments: Value) {
+    pub(crate) fn tool_call(&mut self, call_id: String, name: String, arguments: Value) {
         self.call_names.insert(call_id.clone(), name.clone());
         let label = self.labels.assistant.clone();
         self.push(
@@ -195,7 +198,7 @@ impl<'a> Grouper<'a> {
         );
     }
 
-    fn tool_result(
+    pub(crate) fn tool_result(
         &mut self,
         path: &str,
         call_id: String,
@@ -223,7 +226,10 @@ impl<'a> Grouper<'a> {
         Ok(())
     }
 
-    fn finish(mut self, system: Vec<String>) -> Result<ImportedConversation, ImportError> {
+    pub(crate) fn finish(
+        mut self,
+        system: Vec<String>,
+    ) -> Result<ImportedConversation, ImportError> {
         self.start_turn();
         let mut seen = HashSet::new();
         for g in &self.groups {
@@ -238,11 +244,15 @@ impl<'a> Grouper<'a> {
 
 /// An image block as an atom that carries its pixels: base64 data is decoded and checked
 /// (format, digest, dimensions); a URL is kept for the provider to fetch.
-fn image_from_base64(path: &str, mime_type: &str, data: &str) -> Result<ContentAtom, ImportError> {
+pub(crate) fn image_from_base64(
+    path: &str,
+    mime_type: &str,
+    data: &str,
+) -> Result<ContentAtom, ImportError> {
     ContentAtom::image_base64(mime_type, data).map_err(|e| image_error(path, e))
 }
 
-fn image_from_url(path: &str, url: &str) -> Result<ContentAtom, ImportError> {
+pub(crate) fn image_from_url(path: &str, url: &str) -> Result<ContentAtom, ImportError> {
     if let Some((mime, data)) = crate::media::parse_data_url(url) {
         return image_from_base64(path, mime, data);
     }
@@ -272,317 +282,9 @@ fn mime_from_extension(url: &str) -> Option<&'static str> {
     }
 }
 
-fn text_of(value: &Value, path: &str) -> Result<String, ImportError> {
+pub(crate) fn text_of(value: &Value, path: &str) -> Result<String, ImportError> {
     value
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| malformed(path, "expected a string"))
-}
-
-// ----- Anthropic -----------------------------------------------------------------------
-
-/// Imports an Anthropic Messages API `messages` array, plus its top-level `system`
-/// (a string or an array of text blocks) when given.
-///
-/// `thinking` and `redacted_thinking` blocks become
-/// [`TurnPartRole::AssistantReasoning`] parts with origin `Anthropic`, which are replayed
-/// verbatim when the target is Anthropic and dropped otherwise.
-pub fn import_anthropic_messages(
-    messages: &Value,
-    system: Option<&Value>,
-    labels: &ImportLabels,
-) -> Result<ImportedConversation, ImportError> {
-    let mut system_texts = Vec::new();
-    match system {
-        None | Some(Value::Null) => {}
-        Some(Value::String(s)) => system_texts.push(s.clone()),
-        Some(Value::Array(blocks)) => {
-            for (i, b) in blocks.iter().enumerate() {
-                let path = format!("system[{i}]");
-                system_texts.push(text_of(&b["text"], &format!("{path}.text"))?);
-            }
-        }
-        Some(_) => return Err(malformed("system", "expected a string or an array")),
-    }
-
-    let list = messages
-        .as_array()
-        .ok_or_else(|| malformed("messages", "expected an array"))?;
-    let mut g = Grouper::new(labels);
-    for (mi, msg) in list.iter().enumerate() {
-        let path = format!("messages[{mi}]");
-        let role = msg["role"].as_str().unwrap_or("");
-        let blocks: Vec<Value> = match &msg["content"] {
-            Value::String(s) => vec![serde_json::json!({"type": "text", "text": s})],
-            Value::Array(a) => a.clone(),
-            _ => {
-                return Err(malformed(
-                    &format!("{path}.content"),
-                    "expected a string or an array",
-                ))
-            }
-        };
-        match role {
-            "user" => {
-                let opens_with_result = blocks.first().is_some_and(|b| b["type"] == "tool_result");
-                if !opens_with_result {
-                    g.start_turn();
-                }
-                for (bi, block) in blocks.iter().enumerate() {
-                    let bpath = format!("{path}.content[{bi}]");
-                    match block["type"].as_str().unwrap_or("") {
-                        "text" => {
-                            let text = text_of(&block["text"], &bpath)?;
-                            g.push(TurnPartRole::UserText, labels.user.clone(), text.into());
-                        }
-                        "image" => {
-                            let src = &block["source"];
-                            let atom = match src["type"].as_str() {
-                                Some("base64") => image_from_base64(
-                                    &bpath,
-                                    src["media_type"].as_str().unwrap_or(""),
-                                    src["data"].as_str().unwrap_or(""),
-                                )?,
-                                Some("url") => {
-                                    image_from_url(&bpath, src["url"].as_str().unwrap_or(""))?
-                                }
-                                _ => return Err(malformed(&bpath, "unknown image source")),
-                            };
-                            g.push(TurnPartRole::UserText, labels.user.clone(), atom);
-                        }
-                        "tool_result" => {
-                            let call_id =
-                                text_of(&block["tool_use_id"], &format!("{bpath}.tool_use_id"))?;
-                            let atom = anthropic_tool_result_content(&block["content"], &bpath)?;
-                            let is_error = block["is_error"].as_bool().unwrap_or(false);
-                            g.tool_result(&bpath, call_id, atom, is_error)?;
-                        }
-                        other => {
-                            return Err(ImportError::UnsupportedContent {
-                                path: bpath,
-                                kind: other.to_string(),
-                            })
-                        }
-                    }
-                }
-            }
-            "assistant" => {
-                for (bi, block) in blocks.iter().enumerate() {
-                    let bpath = format!("{path}.content[{bi}]");
-                    match block["type"].as_str().unwrap_or("") {
-                        "text" => {
-                            let text = text_of(&block["text"], &bpath)?;
-                            g.push(
-                                TurnPartRole::AssistantText,
-                                labels.assistant.clone(),
-                                text.into(),
-                            );
-                        }
-                        "tool_use" => {
-                            let id = text_of(&block["id"], &format!("{bpath}.id"))?;
-                            let name = text_of(&block["name"], &format!("{bpath}.name"))?;
-                            g.tool_call(id, name, block["input"].clone());
-                        }
-                        "thinking" => {
-                            let text = text_of(&block["thinking"], &format!("{bpath}.thinking"))?;
-                            g.push(
-                                TurnPartRole::AssistantReasoning {
-                                    origin: ProviderTarget::Anthropic,
-                                    signature: block["signature"].as_str().map(str::to_string),
-                                    redacted: false,
-                                },
-                                labels.assistant.clone(),
-                                text.into(),
-                            );
-                        }
-                        "redacted_thinking" => {
-                            let data = text_of(&block["data"], &format!("{bpath}.data"))?;
-                            g.push(
-                                TurnPartRole::AssistantReasoning {
-                                    origin: ProviderTarget::Anthropic,
-                                    signature: None,
-                                    redacted: true,
-                                },
-                                labels.assistant.clone(),
-                                data.into(),
-                            );
-                        }
-                        other => {
-                            return Err(ImportError::UnsupportedContent {
-                                path: bpath,
-                                kind: other.to_string(),
-                            })
-                        }
-                    }
-                }
-            }
-            other => {
-                return Err(malformed(
-                    &format!("{path}.role"),
-                    format!("unknown role `{other}`"),
-                ))
-            }
-        }
-    }
-    g.finish(system_texts)
-}
-
-fn anthropic_tool_result_content(content: &Value, path: &str) -> Result<ContentAtom, ImportError> {
-    match content {
-        Value::Null => Ok(ContentAtom::Text(String::new())),
-        Value::String(s) => Ok(ContentAtom::Text(s.clone())),
-        Value::Array(blocks) => {
-            let mut texts = Vec::new();
-            for (i, b) in blocks.iter().enumerate() {
-                match b["type"].as_str() {
-                    Some("text") => {
-                        texts.push(text_of(&b["text"], &format!("{path}.content[{i}]"))?)
-                    }
-                    other => {
-                        return Err(ImportError::UnsupportedContent {
-                            path: format!("{path}.content[{i}]"),
-                            kind: format!("tool_result {}", other.unwrap_or("?")),
-                        })
-                    }
-                }
-            }
-            Ok(ContentAtom::Text(texts.join("\n")))
-        }
-        _ => Err(malformed(
-            path,
-            "tool_result content must be a string or an array",
-        )),
-    }
-}
-
-// ----- OpenAI Chat Completions ---------------------------------------------------------
-
-/// Imports an OpenAI Chat Completions `messages` array. `system` and `developer`
-/// messages are returned in [`ImportedConversation::system`]; tool-call `arguments`
-/// strings are parsed as JSON.
-pub fn import_openai_chat(
-    messages: &Value,
-    labels: &ImportLabels,
-) -> Result<ImportedConversation, ImportError> {
-    let list = messages
-        .as_array()
-        .ok_or_else(|| malformed("messages", "expected an array"))?;
-    let mut system = Vec::new();
-    let mut g = Grouper::new(labels);
-    for (mi, msg) in list.iter().enumerate() {
-        let path = format!("messages[{mi}]");
-        match msg["role"].as_str().unwrap_or("") {
-            "system" | "developer" => {
-                system.push(openai_text(&msg["content"], &format!("{path}.content"))?);
-            }
-            "user" => {
-                g.start_turn();
-                match &msg["content"] {
-                    Value::String(s) => g.push(
-                        TurnPartRole::UserText,
-                        labels.user.clone(),
-                        s.clone().into(),
-                    ),
-                    Value::Array(parts) => {
-                        for (pi, part) in parts.iter().enumerate() {
-                            let ppath = format!("{path}.content[{pi}]");
-                            match part["type"].as_str().unwrap_or("") {
-                                "text" => {
-                                    let t = text_of(&part["text"], &ppath)?;
-                                    g.push(TurnPartRole::UserText, labels.user.clone(), t.into());
-                                }
-                                "image_url" => {
-                                    let url = part["image_url"]["url"].as_str().unwrap_or("");
-                                    let atom = image_from_url(&ppath, url)?;
-                                    g.push(TurnPartRole::UserText, labels.user.clone(), atom);
-                                }
-                                other => {
-                                    return Err(ImportError::UnsupportedContent {
-                                        path: ppath,
-                                        kind: other.to_string(),
-                                    })
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        return Err(malformed(
-                            &format!("{path}.content"),
-                            "expected a string or an array",
-                        ))
-                    }
-                }
-            }
-            "assistant" => {
-                if !msg["content"].is_null() {
-                    let text = openai_text(&msg["content"], &format!("{path}.content"))?;
-                    if !text.is_empty() {
-                        g.push(
-                            TurnPartRole::AssistantText,
-                            labels.assistant.clone(),
-                            text.into(),
-                        );
-                    }
-                }
-                if let Some(calls) = msg.get("tool_calls").filter(|v| !v.is_null()) {
-                    let calls = calls.as_array().ok_or_else(|| {
-                        malformed(&format!("{path}.tool_calls"), "expected an array")
-                    })?;
-                    for (ci, call) in calls.iter().enumerate() {
-                        let cpath = format!("{path}.tool_calls[{ci}]");
-                        let id = text_of(&call["id"], &format!("{cpath}.id"))?;
-                        let name =
-                            text_of(&call["function"]["name"], &format!("{cpath}.function.name"))?;
-                        let raw = call["function"]["arguments"].as_str().unwrap_or("{}");
-                        let args: Value =
-                            serde_json::from_str(if raw.trim().is_empty() { "{}" } else { raw })
-                                .map_err(|e| {
-                                    malformed(&format!("{cpath}.function.arguments"), e.to_string())
-                                })?;
-                        g.tool_call(id, name, args);
-                    }
-                }
-            }
-            "tool" => {
-                let call_id = text_of(&msg["tool_call_id"], &format!("{path}.tool_call_id"))?;
-                let content = openai_text(&msg["content"], &format!("{path}.content"))?;
-                g.tool_result(&path, call_id, ContentAtom::Text(content), false)?;
-            }
-            other => {
-                return Err(malformed(
-                    &format!("{path}.role"),
-                    format!("unknown role `{other}`"),
-                ))
-            }
-        }
-    }
-    g.finish(system)
-}
-
-/// Text content of an OpenAI message: a string or an array of `text` parts.
-fn openai_text(content: &Value, path: &str) -> Result<String, ImportError> {
-    match content {
-        Value::String(s) => Ok(s.clone()),
-        Value::Array(parts) => {
-            let mut out = Vec::new();
-            for (i, p) in parts.iter().enumerate() {
-                match p["type"].as_str() {
-                    Some("text") | Some("output_text") | Some("input_text") => {
-                        out.push(text_of(&p["text"], &format!("{path}[{i}].text"))?)
-                    }
-                    other => {
-                        return Err(ImportError::UnsupportedContent {
-                            path: format!("{path}[{i}]"),
-                            kind: other.unwrap_or("?").to_string(),
-                        })
-                    }
-                }
-            }
-            Ok(out.join("\n"))
-        }
-        _ => Err(malformed(
-            path,
-            "expected a string or an array of text parts",
-        )),
-    }
 }
