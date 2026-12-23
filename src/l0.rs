@@ -57,8 +57,16 @@ pub struct TargetModelSpec {
     pub context_window: u32,
     pub requested_budget: Option<u32>,
     pub output_headroom: u32,
-    pub thinking_budget: u32,
-    pub durable_zone_quantum: u32,
+    /// How much the model reasons (default: whatever the provider does for the model).
+    /// JSON written before this setting existed held a token count in `thinking_budget`,
+    /// which still loads.
+    #[serde(
+        default,
+        alias = "thinking_budget",
+        deserialize_with = "crate::reasoning::deserialize_reasoning",
+        skip_serializing_if = "crate::reasoning::Reasoning::is_provider_default"
+    )]
+    pub reasoning: crate::reasoning::Reasoning,
     /// Role of the trusted instruction messages on the OpenAI wire formats
     /// (default [`InstructionRole::Developer`]). Ignored for Anthropic and Gemini.
     #[serde(default, skip_serializing_if = "InstructionRole::is_default")]
@@ -311,15 +319,6 @@ impl SecurityLabel {
     }
 }
 
-/// Risk level of the current execution attempt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum RiskTier {
-    Low,
-    Medium,
-    High,
-    Critical,
-}
-
 /// Disclosure and content-admission caveats.
 ///
 /// A caveat holds for the whole attempt: every unit, history part, incremental delta,
@@ -345,7 +344,6 @@ pub enum Caveat {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptPolicy {
     pub irreversible_actions: bool,
-    pub risk_level: RiskTier,
     pub disclosure_caveats: Vec<Caveat>,
     pub blind_evaluation: bool,
     /// The request goes to a recipient outside the trust boundary (a hired model, vendor
@@ -402,15 +400,6 @@ pub fn validate_policy(policy: &AttemptPolicy) -> Result<(), L0Error> {
         return Err(L0Error::HiredDelegationSideUnchosen);
     }
     Ok(())
-}
-
-/// Consumer profile for compilation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ConsumerProfile {
-    AgentExecution,
-    DiscoveryOnly,
-    JudgeEvaluation,
-    SubagentFork { allow_narrowed_tools: bool },
 }
 
 /// Reason a unit is marked as required (fail-closed if refused or over budget).
@@ -635,7 +624,6 @@ pub struct L0ContextInput {
     pub tenant_id: String,
     pub execution_id: String,
     pub target_model: TargetModelSpec,
-    pub consumer: ConsumerProfile,
     pub policy: AttemptPolicy,
     pub state_revision: u64,
     pub units: Vec<SourceUnit>,
@@ -661,8 +649,8 @@ pub struct L0ContextInput {
 }
 
 impl TargetModelSpec {
-    /// A target with a 200k-token window, 4096 output tokens, no thinking budget, no
-    /// requested budget cap and a 4096-token durable-zone quantum. Adjust the fields or
+    /// A target with a 200k-token window, 4096 output tokens, the provider's
+    /// default reasoning and no requested budget cap. Adjust the fields or
     /// use [`crate::builder::ContextBuilder`].
     pub fn new(provider: ProviderTarget, model_id: impl Into<String>) -> Self {
         Self {
@@ -672,8 +660,7 @@ impl TargetModelSpec {
             context_window: 200_000,
             requested_budget: None,
             output_headroom: 4_096,
-            thinking_budget: 0,
-            durable_zone_quantum: 4_096,
+            reasoning: Default::default(),
             instruction_role: InstructionRole::Developer,
         }
     }
@@ -687,14 +674,24 @@ impl TargetModelSpec {
             .clone()
             .unwrap_or_else(|| crate::profile::TargetCapabilities::for_target(self))
     }
+
+    /// Output tokens reserved for reasoning on top of `output_headroom`: the token budget,
+    /// or [`ReasoningEffort::reserved_tokens`](crate::reasoning::ReasoningEffort::reserved_tokens)
+    /// for the level this model gets. Zero under the provider's default and when off.
+    pub fn reasoning_reserve(&self) -> u32 {
+        self.reasoning_plan().reserve()
+    }
+
+    pub(crate) fn reasoning_plan(&self) -> crate::reasoning::ReasoningPlan {
+        crate::reasoning::ReasoningPlan::new(self.reasoning, &self.effective_capabilities())
+    }
 }
 
 impl Default for AttemptPolicy {
-    /// Low risk, reversible actions, no caveats.
+    /// Reversible actions, no caveats.
     fn default() -> Self {
         Self {
             irreversible_actions: false,
-            risk_level: RiskTier::Low,
             disclosure_caveats: Vec::new(),
             blind_evaluation: false,
             hired_delegation: false,

@@ -1,8 +1,8 @@
 use ctx_ir::l0::{
-    digest_l0, AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, DisclosureScope,
-    EncryptionScope, FactBlock, FactStatus, L0ContextInput, OptionalZone, PriorityTier,
-    ProvenanceOrigin, ProviderTarget, RequiredReason, Retention, RiskTier, SecurityLabel,
-    SourceUnit, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
+    digest_l0, AttemptPolicy, AuthorityTier, ContentAtom, DisclosureScope, EncryptionScope,
+    FactBlock, FactStatus, L0ContextInput, OptionalZone, PriorityTier, ProvenanceOrigin,
+    ProviderTarget, RequiredReason, Retention, SecurityLabel, SourceUnit, TargetModelSpec,
+    ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
 };
 use ctx_ir::l1::{compile_l0_to_l1, FramingAwareOracle};
 use ctx_ir::l2::{append_delta, compact_turns, compile_l1_to_l2, TailDeltaInput};
@@ -27,14 +27,11 @@ fn build_demo_input(provider: ProviderTarget) -> L0ContextInput {
             context_window: 128_000,
             requested_budget: Some(32_000),
             output_headroom: 4_096,
-            thinking_budget: 1_024,
-            durable_zone_quantum: 4_096,
+            reasoning: ctx_ir::reasoning::Reasoning::Budget(1_024),
             instruction_role: Default::default(),
         },
-        consumer: ConsumerProfile::AgentExecution,
         policy: AttemptPolicy {
             irreversible_actions: true,
-            risk_level: RiskTier::High,
             disclosure_caveats: vec![],
             blind_evaluation: true,
             hired_delegation: false,

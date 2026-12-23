@@ -1209,8 +1209,8 @@ pub fn compact_turns_with_sources(
 mod tests {
     use super::*;
     use crate::l0::{
-        ConsumerProfile, DisclosureScope, EncryptionScope, L0ContextInput, ProviderTarget,
-        RequiredReason, Retention, RiskTier, SourceUnit, TurnPartNode,
+        DisclosureScope, EncryptionScope, L0ContextInput, ProviderTarget, RequiredReason,
+        Retention, SourceUnit, TurnPartNode,
     };
     use crate::l1::{compile_l0_to_l1, FramingAwareOracle};
 
@@ -1242,14 +1242,11 @@ mod tests {
                 context_window: 100_000,
                 requested_budget: Some(50_000),
                 output_headroom: 4_000,
-                thinking_budget: 0,
-                durable_zone_quantum: 4_096,
+                reasoning: Default::default(),
                 instruction_role: Default::default(),
             },
-            consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {
                 irreversible_actions: false,
-                risk_level: RiskTier::Low,
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
@@ -1284,7 +1281,6 @@ mod tests {
         // compiled under irreversible_actions=true.
         let policy = AttemptPolicy {
             irreversible_actions: true,
-            risk_level: RiskTier::Low,
             disclosure_caveats: vec![],
             blind_evaluation: false,
             hired_delegation: false,
@@ -1303,11 +1299,9 @@ mod tests {
                 context_window: 100_000,
                 requested_budget: Some(50_000),
                 output_headroom: 4_000,
-                thinking_budget: 0,
-                durable_zone_quantum: 4_096,
+                reasoning: Default::default(),
                 instruction_role: Default::default(),
             },
-            consumer: ConsumerProfile::AgentExecution,
             policy: policy.clone(),
             state_revision: 1,
             units: vec![SourceUnit {

@@ -47,11 +47,13 @@
 //! Every label above is `Internal` unless [`ContextBuilder::disclosure`] sets another tier.
 
 use crate::l0::{
-    validate_l0_input, AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, DisclosureScope,
-    FactBlock, FactStatus, InstructionRole, L0ContextInput, L0Error, OptionalZone, PriorityTier,
+    validate_l0_input, AttemptPolicy, AuthorityTier, ContentAtom, DisclosureScope, FactBlock,
+    FactStatus, InstructionRole, L0ContextInput, L0Error, OptionalZone, PriorityTier,
     ProvenanceOrigin, ProviderTarget, RequestParams, RequiredReason, Retention, SecurityLabel,
     SourceUnit, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
 };
+
+use crate::reasoning::{Reasoning, ReasoningEffort};
 
 /// Builds an [`L0ContextInput`]. See the [module docs](self).
 #[derive(Clone, Debug)]
@@ -75,7 +77,6 @@ impl ContextBuilder {
                 tenant_id: "default".into(),
                 execution_id: "default".into(),
                 target_model: TargetModelSpec::new(provider, model_id),
-                consumer: ConsumerProfile::AgentExecution,
                 policy: AttemptPolicy::default(),
                 state_revision: 0,
                 units: Vec::new(),
@@ -138,10 +139,21 @@ impl ContextBuilder {
         self
     }
 
-    /// Thinking or reasoning budget, reserved on top of the output tokens.
-    pub fn thinking_budget(mut self, tokens: u32) -> Self {
-        self.input.target_model.thinking_budget = tokens;
+    /// How much the model reasons: the provider's default, off, an effort level or a token
+    /// budget. The room it needs is reserved on top of the output tokens.
+    pub fn reasoning_mode(mut self, reasoning: Reasoning) -> Self {
+        self.input.target_model.reasoning = reasoning;
         self
+    }
+
+    /// Shorthand for [`Reasoning::Effort`].
+    pub fn reasoning_effort(self, effort: ReasoningEffort) -> Self {
+        self.reasoning_mode(Reasoning::Effort(effort))
+    }
+
+    /// Shorthand for [`Reasoning::Budget`].
+    pub fn thinking_budget(self, tokens: u32) -> Self {
+        self.reasoning_mode(Reasoning::Budget(tokens))
     }
 
     /// Replaces the whole target model spec.
@@ -218,12 +230,6 @@ impl ContextBuilder {
     /// fail with `L3Error::EmptyConversation`. See [`L0ContextInput::opening_turn`].
     pub fn opening_turn(mut self, text: impl Into<String>) -> Self {
         self.input.opening_turn = Some(text.into());
-        self
-    }
-
-    /// Sets the consumer profile.
-    pub fn consumer(mut self, consumer: ConsumerProfile) -> Self {
-        self.input.consumer = consumer;
         self
     }
 

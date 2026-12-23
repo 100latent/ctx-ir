@@ -5,10 +5,10 @@
 use ctx_ir::{
     compile_to_l2, compile_to_l3,
     l0::{
-        AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, DisclosureScope,
-        EncryptionScope, L0ContextInput, OptionalZone, PriorityTier, ProvenanceOrigin,
-        ProviderTarget, RequiredReason, Retention, RiskTier, SecurityLabel, SourceUnit,
-        TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
+        AttemptPolicy, AuthorityTier, ContentAtom, DisclosureScope, EncryptionScope,
+        L0ContextInput, OptionalZone, PriorityTier, ProvenanceOrigin, ProviderTarget,
+        RequiredReason, Retention, SecurityLabel, SourceUnit, TargetModelSpec, ToolDefinition,
+        TurnGroup, TurnPartNode, TurnPartRole,
     },
     l1::{compile_l0_to_l1, CompileError, FramingAwareOracle, MeasureOracle},
     l3::{compile_l2_to_l3, compile_l2_to_l3_checked, validate_wire_artifact, L3Error},
@@ -31,8 +31,7 @@ fn model(provider: ProviderTarget, model_id: &str, budget: u32, thinking: u32) -
         context_window: 200_000,
         requested_budget: Some(budget),
         output_headroom: 2_000,
-        thinking_budget: thinking,
-        durable_zone_quantum: 4_096,
+        reasoning: ctx_ir::reasoning::Reasoning::Budget(thinking),
         instruction_role: Default::default(),
     }
 }
@@ -40,7 +39,6 @@ fn model(provider: ProviderTarget, model_id: &str, budget: u32, thinking: u32) -
 fn policy(irreversible_actions: bool) -> AttemptPolicy {
     AttemptPolicy {
         irreversible_actions,
-        risk_level: RiskTier::Medium,
         disclosure_caveats: vec![],
         blind_evaluation: false,
         hired_delegation: false,
@@ -130,7 +128,6 @@ fn input(
         tenant_id: "tenant-x".into(),
         execution_id: "exec-x".into(),
         target_model: target,
-        consumer: ConsumerProfile::AgentExecution,
         policy: policy(irreversible),
         state_revision: 1,
         units,

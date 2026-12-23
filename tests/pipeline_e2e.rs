@@ -1,9 +1,9 @@
 use ctx_ir::l0::{
     canonical_atom_digest, digest_l0, AlternateForm, AttemptPolicy, AuthorityTier, Caveat,
-    ConsumerProfile, ContentAtom, DisclosureScope, EncryptionScope, FactBlock, FactStatus,
-    L0ContextInput, L0Error, OptionalZone, PriorityTier, ProvenanceOrigin, ProviderTarget,
-    RepresentationForm, RequiredReason, Retention, RiskTier, SecurityLabel, SourceUnit,
-    TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
+    ContentAtom, DisclosureScope, EncryptionScope, FactBlock, FactStatus, L0ContextInput, L0Error,
+    OptionalZone, PriorityTier, ProvenanceOrigin, ProviderTarget, RepresentationForm,
+    RequiredReason, Retention, SecurityLabel, SourceUnit, TargetModelSpec, ToolDefinition,
+    TurnGroup, TurnPartNode, TurnPartRole,
 };
 use ctx_ir::l1::{compile_l0_to_l1, CompileError, FramingAwareOracle};
 use ctx_ir::l2::{append_delta, compact_turns, compile_l1_to_l2, TailDeltaInput};
@@ -32,18 +32,11 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
             context_window: 128_000,
             requested_budget: Some(64_000),
             output_headroom: 4_096,
-            thinking_budget: 2_048,
-            durable_zone_quantum: 4_096,
+            reasoning: ctx_ir::reasoning::Reasoning::Budget(2_048),
             instruction_role: Default::default(),
         },
-        consumer: ConsumerProfile::AgentExecution,
         policy: AttemptPolicy {
             irreversible_actions,
-            risk_level: if irreversible_actions {
-                RiskTier::High
-            } else {
-                RiskTier::Medium
-            },
             disclosure_caveats: vec![],
             blind_evaluation: true,
             hired_delegation: false,

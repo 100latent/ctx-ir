@@ -135,12 +135,11 @@ pub enum IfcDecision {
 /// use ctx_ir::ifc::{evaluate_ifc, AtomClass, IfcDecision, RedactionReason, RetentionClass};
 /// use ctx_ir::l0::{
 ///     AttemptPolicy, AuthorityTier, DisclosureScope, EncryptionScope, ProvenanceOrigin,
-///     RiskTier, SecurityLabel,
+///     SecurityLabel,
 /// };
 ///
 /// let policy = AttemptPolicy {
 ///     irreversible_actions: true,
-///     risk_level: RiskTier::High,
 ///     disclosure_caveats: vec![],
 ///     blind_evaluation: false,
 ///     hired_delegation: false,
@@ -756,7 +755,7 @@ pub fn project_turn_group(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::l0::{AuthorityTier, EncryptionScope, RiskTier};
+    use crate::l0::{AuthorityTier, EncryptionScope};
 
     /// Checks every state of the finite product lattice against an independent statement
     /// of the rules: a unit is excluded exactly when one of them applies, an exclusion is
@@ -766,7 +765,6 @@ mod tests {
     #[test]
     fn exhaustive_finite_product_lattice_coverage() {
         let bools = [false, true];
-        let risks = [RiskTier::Low, RiskTier::Critical];
         let authorities = [
             AuthorityTier::SystemInstruction,
             AuthorityTier::AuthoritativeFact,
@@ -783,57 +781,53 @@ mod tests {
 
         let mut total_states = 0usize;
         for &irreversible_actions in &bools {
-            for &risk_level in &risks {
-                for &disclosable_only in &bools {
-                    for &no_external in &bools {
-                        for &blind_evaluation in &bools {
-                            for &hired_delegation in &bools {
-                                for &max_disc in &max_disclosures {
-                                    for &max_prov in &max_provenances {
-                                        let mut caveats = Vec::new();
-                                        if disclosable_only {
-                                            caveats.push(Caveat::DisclosableOnly);
-                                        }
-                                        if no_external {
-                                            caveats.push(Caveat::NoExternalContent);
-                                        }
-                                        if let Some(cap) = max_disc {
-                                            caveats.push(Caveat::MaxDisclosure(cap));
-                                        }
-                                        if let Some(cap) = max_prov {
-                                            caveats.push(Caveat::MaxProvenance(cap));
-                                        }
-                                        let policy = AttemptPolicy {
-                                            irreversible_actions,
-                                            risk_level,
-                                            disclosure_caveats: caveats,
-                                            blind_evaluation,
-                                            hired_delegation,
-                                        };
-                                        for &authority in &authorities {
-                                            for disclosure in DisclosureScope::ALL {
-                                                for provenance in ProvenanceOrigin::ALL {
-                                                    for key_ids in &key_sets {
-                                                        let label = SecurityLabel {
-                                                            authority,
-                                                            disclosure,
-                                                            provenance,
-                                                            content_key_ids: key_ids.clone(),
-                                                            encryption_scope:
-                                                                EncryptionScope::Execution,
-                                                        };
-                                                        for atom_class in AtomClass::ALL {
-                                                            for retention in RetentionClass::ALL {
-                                                                total_states += 1;
-                                                                let decision = evaluate_ifc(
-                                                                    &policy, &label, atom_class,
-                                                                    retention,
-                                                                );
-                                                                let private =
-                                                                    disclosure.is_private();
-                                                                let outside =
-                                                                    provenance.is_outside();
-                                                                let excluded = disclosure
+            for &disclosable_only in &bools {
+                for &no_external in &bools {
+                    for &blind_evaluation in &bools {
+                        for &hired_delegation in &bools {
+                            for &max_disc in &max_disclosures {
+                                for &max_prov in &max_provenances {
+                                    let mut caveats = Vec::new();
+                                    if disclosable_only {
+                                        caveats.push(Caveat::DisclosableOnly);
+                                    }
+                                    if no_external {
+                                        caveats.push(Caveat::NoExternalContent);
+                                    }
+                                    if let Some(cap) = max_disc {
+                                        caveats.push(Caveat::MaxDisclosure(cap));
+                                    }
+                                    if let Some(cap) = max_prov {
+                                        caveats.push(Caveat::MaxProvenance(cap));
+                                    }
+                                    let policy = AttemptPolicy {
+                                        irreversible_actions,
+                                        disclosure_caveats: caveats,
+                                        blind_evaluation,
+                                        hired_delegation,
+                                    };
+                                    for &authority in &authorities {
+                                        for disclosure in DisclosureScope::ALL {
+                                            for provenance in ProvenanceOrigin::ALL {
+                                                for key_ids in &key_sets {
+                                                    let label = SecurityLabel {
+                                                        authority,
+                                                        disclosure,
+                                                        provenance,
+                                                        content_key_ids: key_ids.clone(),
+                                                        encryption_scope:
+                                                            EncryptionScope::Execution,
+                                                    };
+                                                    for atom_class in AtomClass::ALL {
+                                                        for retention in RetentionClass::ALL {
+                                                            total_states += 1;
+                                                            let decision = evaluate_ifc(
+                                                                &policy, &label, atom_class,
+                                                                retention,
+                                                            );
+                                                            let private = disclosure.is_private();
+                                                            let outside = provenance.is_outside();
+                                                            let excluded = disclosure
                                                                     == DisclosureScope::Secret
                                                                     || (no_external && outside)
                                                                     || max_prov
@@ -851,25 +845,25 @@ mod tests {
                                                                         == AtomClass::ToolDefinition
                                                                         && provenance
                                                                             != ProvenanceOrigin::TrustedDeterministic);
-                                                                let elide = blind_evaluation
-                                                                    && atom_class
-                                                                        == AtomClass::FactBlock;
-                                                                let expected = if excluded {
-                                                                    None
-                                                                } else if irreversible_actions
-                                                                    && provenance
-                                                                        == ProvenanceOrigin::ExternalWeb
-                                                                {
-                                                                    Some(IfcDecision::AdmitRedactedProjection {
+                                                            let elide = blind_evaluation
+                                                                && atom_class
+                                                                    == AtomClass::FactBlock;
+                                                            let expected = if excluded {
+                                                                None
+                                                            } else if irreversible_actions
+                                                                && provenance
+                                                                    == ProvenanceOrigin::ExternalWeb
+                                                            {
+                                                                Some(IfcDecision::AdmitRedactedProjection {
                                                                         reason: RedactionReason::IrreversibleWebTaint,
                                                                         elide_standing: elide,
                                                                     })
-                                                                } else {
-                                                                    Some(IfcDecision::AdmitFull {
-                                                                        elide_standing: elide,
-                                                                    })
-                                                                };
-                                                                match (expected, retention, decision) {
+                                                            } else {
+                                                                Some(IfcDecision::AdmitFull {
+                                                                    elide_standing: elide,
+                                                                })
+                                                            };
+                                                            match (expected, retention, decision) {
                                                                     (Some(e), _, d) => assert_eq!(
                                                                         e, d,
                                                                         "{policy:?} {label:?} {atom_class:?}"
@@ -906,7 +900,6 @@ mod tests {
                                                                         "expected exclusion, got {d:?} for {policy:?} {label:?} {atom_class:?} {retention:?}"
                                                                     ),
                                                                 }
-                                                            }
                                                         }
                                                     }
                                                 }
@@ -921,7 +914,7 @@ mod tests {
             }
         }
 
-        assert_eq!(total_states, 2 * 2 * 16 * 6 * 6 * 4 * 5 * 5 * 2 * 6 * 2);
+        assert_eq!(total_states, 2 * 16 * 6 * 6 * 4 * 5 * 5 * 2 * 6 * 2);
     }
 
     #[test]

@@ -33,7 +33,7 @@ pub enum CompileError {
     HeadroomExceedsWindow {
         effective_window: u32,
         output_headroom: u32,
-        thinking_budget: u32,
+        reasoning_reserve: u32,
     },
     RequiredRefusedByPolicy {
         unit_id: String,
@@ -64,10 +64,10 @@ impl fmt::Display for CompileError {
             Self::HeadroomExceedsWindow {
                 effective_window,
                 output_headroom,
-                thinking_budget,
+                reasoning_reserve,
             } => write!(
                 f,
-                "output_headroom ({output_headroom}) + thinking_budget ({thinking_budget}) >= effective_window ({effective_window})"
+                "output_headroom ({output_headroom}) + reasoning reserve ({reasoning_reserve}) >= effective_window ({effective_window})"
             ),
             Self::RequiredRefusedByPolicy { unit_id, reason } => {
                 write!(f, "required unit '{unit_id}' refused by IFC policy: {reason:?}")
@@ -651,9 +651,9 @@ pub fn compile_l0_to_l1(
 mod tests {
     use super::*;
     use crate::l0::{
-        canonical_atom_digest, AlternateForm, AuthorityTier, ConsumerProfile, DisclosureScope,
-        EncryptionScope, FactBlock, FactStatus, ProvenanceOrigin, ProviderTarget, RequiredReason,
-        RiskTier, SourceUnit, ToolDefinition, TurnPartNode,
+        canonical_atom_digest, AlternateForm, AuthorityTier, DisclosureScope, EncryptionScope,
+        FactBlock, FactStatus, ProvenanceOrigin, ProviderTarget, RequiredReason, SourceUnit,
+        ToolDefinition, TurnPartNode,
     };
     use std::collections::BTreeSet;
 
@@ -665,8 +665,7 @@ mod tests {
             context_window: 100_000,
             requested_budget,
             output_headroom: 4_000,
-            thinking_budget: 2_000,
-            durable_zone_quantum: 4_096,
+            reasoning: crate::reasoning::Reasoning::Budget(2_000),
             instruction_role: Default::default(),
         }
     }
@@ -714,7 +713,7 @@ mod tests {
     fn headroom_reservation_and_zero_requested_budget_fail_closed() {
         let mut model = sample_model(Some(5_000));
         model.output_headroom = 4_000;
-        model.thinking_budget = 1_000;
+        model.reasoning = crate::reasoning::Reasoning::Budget(1_000);
         assert!(matches!(
             compute_usable_budget(&model),
             Err(CompileError::HeadroomExceedsWindow { .. })
@@ -740,10 +739,8 @@ mod tests {
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
             target_model: sample_model(Some(6_100)),
-            consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {
                 irreversible_actions: false,
-                risk_level: RiskTier::Low,
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
@@ -778,10 +775,8 @@ mod tests {
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
             target_model: sample_model(Some(32_000)),
-            consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {
                 irreversible_actions: true,
-                risk_level: RiskTier::High,
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
@@ -927,10 +922,8 @@ mod tests {
                 tenant_id: "t1".into(),
                 execution_id: "e1".into(),
                 target_model: sample_model(Some(6_000 + extra)),
-                consumer: ConsumerProfile::AgentExecution,
                 policy: AttemptPolicy {
                     irreversible_actions: false,
-                    risk_level: RiskTier::Low,
                     disclosure_caveats: vec![],
                     blind_evaluation: false,
                     hired_delegation: false,
@@ -1006,10 +999,8 @@ mod tests {
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
             target_model: sample_model(Some(16_000)),
-            consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {
                 irreversible_actions: false,
-                risk_level: RiskTier::Low,
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,

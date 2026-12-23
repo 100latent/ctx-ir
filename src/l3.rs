@@ -133,6 +133,11 @@ pub enum L3Error {
         detail: String,
     },
     ValidationFailed(String),
+    /// The model does not support the [`Reasoning`](crate::reasoning::Reasoning) setting.
+    UnsupportedReasoning {
+        model_id: String,
+        detail: String,
+    },
     /// The lowered request, as measured by the oracle, exceeds the usable input budget.
     FinalBudgetExceeded {
         measured_tokens: u32,
@@ -183,6 +188,9 @@ impl fmt::Display for L3Error {
             }
             Self::EnvelopeMismatch { detail } => write!(f, "envelope lift mismatch: {detail}"),
             Self::ValidationFailed(msg) => write!(f, "L3 wire validation failed: {msg}"),
+            Self::UnsupportedReasoning { model_id, detail } => {
+                write!(f, "model '{model_id}': {detail}")
+            }
             Self::FinalBudgetExceeded {
                 measured_tokens,
                 usable_budget,
@@ -638,10 +646,9 @@ pub fn validate_wire_artifact(artifact: &L3WireArtifact) -> Result<ValidationRep
 mod tests {
     use super::*;
     use crate::l0::{
-        AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, DisclosureScope,
-        EncryptionScope, FactBlock, FactStatus, L0ContextInput, OptionalZone, PriorityTier,
-        RequiredReason, Retention, RiskTier, SourceUnit, TargetModelSpec, ToolDefinition,
-        TurnGroup, TurnPartNode, TurnPartRole,
+        AttemptPolicy, AuthorityTier, ContentAtom, DisclosureScope, EncryptionScope, FactBlock,
+        FactStatus, L0ContextInput, OptionalZone, PriorityTier, RequiredReason, Retention,
+        SourceUnit, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
     };
     use crate::l1::{compile_l0_to_l1, FramingAwareOracle};
     use crate::l2::compile_l1_to_l2;
@@ -667,14 +674,11 @@ mod tests {
                 context_window: 128_000,
                 requested_budget: Some(64_000),
                 output_headroom: 4_096,
-                thinking_budget: 1_024,
-                durable_zone_quantum: 4_096,
+                reasoning: crate::reasoning::Reasoning::Budget(1_024),
                 instruction_role: Default::default(),
             },
-            consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {
                 irreversible_actions: false,
-                risk_level: RiskTier::Medium,
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,

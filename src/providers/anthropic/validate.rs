@@ -103,6 +103,7 @@ pub(crate) fn validate(
                     ));
                 }
             }
+            Some("disabled") => {}
             Some("enabled") => {
                 let budget = thinking
                     .get("budget_tokens")
@@ -122,12 +123,15 @@ pub(crate) fn validate(
             }
             other => {
                 return Err(L3Error::ValidationFailed(format!(
-                    "Anthropic thinking.type {other:?} is not `adaptive` or `enabled`"
+                    "Anthropic thinking.type {other:?} is not `adaptive`, `enabled` or `disabled`"
                 )));
             }
         }
     }
-    if obj.contains_key("thinking")
+    let thinks = obj
+        .get("thinking")
+        .is_some_and(|t| t["type"].as_str() != Some("disabled"));
+    if thinks
         && obj
             .get("temperature")
             .is_some_and(|t| t.as_f64() != Some(1.0))

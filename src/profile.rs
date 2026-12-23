@@ -50,6 +50,16 @@ pub struct TargetCapabilities {
     /// Signed reasoning from earlier turns is replayed to this provider.
     pub replays_reasoning: bool,
     pub thinking: ThinkingMode,
+    /// Reasoning effort levels the model takes. Empty when it takes only a token budget.
+    #[serde(default)]
+    pub effort_levels: Vec<crate::reasoning::ReasoningEffort>,
+    /// Reasoning can be turned off.
+    #[serde(default = "enabled")]
+    pub can_disable_reasoning: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl TargetCapabilities {

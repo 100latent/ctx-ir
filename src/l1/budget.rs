@@ -76,7 +76,7 @@ pub(super) fn allocate(
     })
 }
 
-/// Computes usable input budget after deducting `output_headroom + thinking_budget`.
+/// Computes usable input budget after deducting `output_headroom` and the reasoning reserve.
 /// Fails closed if headroom leaves zero or negative usable budget.
 ///
 /// # Examples
@@ -84,18 +84,12 @@ pub(super) fn allocate(
 /// ```rust
 /// use ctx_ir::l0::{ProviderTarget, TargetModelSpec};
 /// use ctx_ir::l1::compute_usable_budget;
+/// use ctx_ir::reasoning::Reasoning;
 ///
-/// let spec = TargetModelSpec {
-///     provider: ProviderTarget::OpenAI,
-///     model_id: "gpt-6.2-sol".into(),
-///     capabilities: None,
-///     context_window: 128_000,
-///     requested_budget: Some(32_000),
-///     output_headroom: 4_096,
-///     thinking_budget: 1_024,
-///     durable_zone_quantum: 4_096,
-///     instruction_role: Default::default(),
-/// };
+/// let mut spec = TargetModelSpec::new(ProviderTarget::OpenAI, "gpt-6.2-sol");
+/// spec.requested_budget = Some(32_000);
+/// spec.output_headroom = 4_096;
+/// spec.reasoning = Reasoning::Budget(1_024);
 /// assert_eq!(compute_usable_budget(&spec)?, 26_880);
 /// # Ok::<(), ctx_ir::l1::CompileError>(())
 /// ```
@@ -104,12 +98,13 @@ pub fn compute_usable_budget(spec: &TargetModelSpec) -> Result<u32, CompileError
         Some(cap) => cap.min(spec.context_window),
         None => spec.context_window,
     };
-    let reserved = u64::from(spec.output_headroom) + u64::from(spec.thinking_budget);
+    let reasoning_reserve = spec.reasoning_reserve();
+    let reserved = u64::from(spec.output_headroom) + u64::from(reasoning_reserve);
     if reserved >= u64::from(effective_window) {
         return Err(CompileError::HeadroomExceedsWindow {
             effective_window,
             output_headroom: spec.output_headroom,
-            thinking_budget: spec.thinking_budget,
+            reasoning_reserve,
         });
     }
     Ok(effective_window - (reserved as u32))

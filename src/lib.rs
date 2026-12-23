@@ -7,8 +7,8 @@
 //! use ctx_ir::{
 //!     compile_to_l3,
 //!     l0::{
-//!         AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, L0ContextInput,
-//!         ProviderTarget, RequiredReason, Retention, RiskTier, SecurityLabel, SourceUnit,
+//!         AttemptPolicy, AuthorityTier, ContentAtom, L0ContextInput,
+//!         ProviderTarget, RequiredReason, Retention, SecurityLabel, SourceUnit,
 //!         TargetModelSpec, TurnGroup, TurnPartNode, TurnPartRole,
 //!     },
 //!     l1::FramingAwareOracle,
@@ -29,14 +29,11 @@
 //!         context_window: 128_000,
 //!         requested_budget: Some(32_000),
 //!         output_headroom: 4_096,
-//!         thinking_budget: 1_024,
-//!         durable_zone_quantum: 4_096,
+//!         reasoning: ctx_ir::reasoning::Reasoning::Budget(1_024),
 //!         instruction_role: Default::default(),
 //!     },
-//!     consumer: ConsumerProfile::AgentExecution,
 //!     policy: AttemptPolicy {
 //!         irreversible_actions: true,
-//!         risk_level: RiskTier::High,
 //!         disclosure_caveats: vec![],
 //!         blind_evaluation: false,
 //!         hired_delegation: false,
@@ -88,6 +85,7 @@ pub mod l3;
 pub mod media;
 pub mod profile;
 mod providers;
+pub mod reasoning;
 pub mod receipt;
 mod render;
 pub mod tokens;

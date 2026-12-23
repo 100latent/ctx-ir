@@ -15,6 +15,7 @@ use crate::l0::{
 use crate::l1::{BudgetAllocation, CompileError, L1Plan, OmissionRecord};
 use crate::l2::{L2Layout, TailEntry};
 use crate::l3::L3WireArtifact;
+use crate::reasoning::Reasoning;
 use serde::{Deserialize, Serialize};
 
 /// Everything [`crate::compile`] produces for one request.
@@ -231,11 +232,17 @@ impl CacheFingerprint {
         let spec = layout.target_model();
         let mut settings = serde_json::json!({
             "output_headroom": spec.output_headroom,
-            "thinking_budget": spec.thinking_budget,
+            "thinking_budget": match spec.reasoning {
+                Reasoning::Budget(tokens) => tokens,
+                _ => 0,
+            },
             "request_params": layout.request_params(),
         });
         // Added only when set, so fingerprints of requests that use neither keep their
         // earlier value.
+        if matches!(spec.reasoning, Reasoning::Off | Reasoning::Effort(_)) {
+            settings["reasoning"] = serde_json::json!(spec.reasoning);
+        }
         if !spec.instruction_role.is_default() {
             settings["instruction_role"] = serde_json::json!(spec.instruction_role);
         }
