@@ -5,7 +5,7 @@
 `ctx-ir` is a pure, zero-I/O compiler library enforcing:
 
 - Finite-lattice information-flow control (`evaluate_ifc`) and deterministic redaction (`project_atom`).
-- Strict `ProvenanceOrigin::TrustedDeterministic` restriction for Zones 0–3 (`ToolCatalog`, `TenantPolicy`, `RolePlaybook`, `FrozenFacts`), keeping `SenderSupplied`, `ToolSupplied`, and `ExternalWeb` content out of provider `system`, `developer`, and `systemInstruction` slots.
+- Strict `ProvenanceOrigin::TrustedDeterministic` restriction for Zones 0–3 (`ToolCatalog`, `TenantPolicy`, `RolePlaybook`, `FrozenFacts`), keeping `SenderSupplied`, `ToolSupplied`, and `ExternalWeb` content out of provider `system`, `developer`, and `systemInstruction` slots (with `InstructionRole::System`, out of the single OpenAI `system` message). The optional opening turn is caller-configured trusted text sent in the user role, never in an instruction slot.
 - Cryptographic slot-digest and structural envelope verification (`materialize`, `lift_envelope`, `validate_wire_artifact`).
 
 Out of scope for this library:

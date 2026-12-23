@@ -12,6 +12,7 @@ fn build_demo_input(provider: ProviderTarget) -> L0ContextInput {
     L0ContextInput {
         request_params: Default::default(),
         context_profile: Default::default(),
+        opening_turn: None,
         schema_version: 1,
         tenant_id: "acme-corp".into(),
         execution_id: "exec-demo-001".into(),
@@ -27,6 +28,7 @@ fn build_demo_input(provider: ProviderTarget) -> L0ContextInput {
             output_headroom: 4_096,
             thinking_budget: 1_024,
             durable_zone_quantum: 4_096,
+            instruction_role: Default::default(),
         },
         consumer: ConsumerProfile::AgentExecution,
         policy: AttemptPolicy {

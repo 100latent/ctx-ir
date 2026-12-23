@@ -17,6 +17,7 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
     L0ContextInput {
         request_params: Default::default(),
         context_profile: Default::default(),
+        opening_turn: None,
         schema_version: 1,
         tenant_id: "tenant-bluebird".into(),
         execution_id: "exec-2026-11-28".into(),
@@ -32,6 +33,7 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
             output_headroom: 4_096,
             thinking_budget: 2_048,
             durable_zone_quantum: 4_096,
+            instruction_role: Default::default(),
         },
         consumer: ConsumerProfile::AgentExecution,
         policy: AttemptPolicy {

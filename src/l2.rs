@@ -195,6 +195,8 @@ pub struct L2Layout {
         skip_serializing_if = "crate::profile::ContextProfile::is_standard"
     )]
     pub(crate) context_profile: crate::profile::ContextProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) opening_turn: Option<String>,
     pub(crate) usable_input_budget: u32,
     pub(crate) prefix_tokens_used: u32,
     pub(crate) tail_tokens_used: u32,
@@ -227,6 +229,13 @@ impl L2Layout {
             ));
         }
         self.context_profile.validate()?;
+        if self
+            .opening_turn
+            .as_deref()
+            .is_some_and(|t| t.trim().is_empty())
+        {
+            return bad("opening_turn is empty or whitespace");
+        }
         let trusted = |l: &SecurityLabel| l.provenance == ProvenanceOrigin::TrustedDeterministic;
         if !self.zone0_tool_catalog.iter().all(|t| trusted(&t.label))
             || !self.zone1_tenant_policy.iter().all(|p| trusted(&p.label))
@@ -334,6 +343,12 @@ impl L2Layout {
 
     pub fn context_profile(&self) -> &crate::profile::ContextProfile {
         &self.context_profile
+    }
+
+    /// The trusted user message sent when the request holds no conversation (see
+    /// [`crate::l0::L0ContextInput::opening_turn`]).
+    pub fn opening_turn(&self) -> Option<&str> {
+        self.opening_turn.as_deref()
     }
 
     pub fn request_params(&self) -> &RequestParams {
@@ -879,6 +894,7 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         policy_digest: policy_digest(&plan.policy).map_err(CompileError::from)?,
         request_params: plan.request_params.clone(),
         context_profile: plan.context_profile.clone(),
+        opening_turn: plan.opening_turn.clone(),
         usable_input_budget: plan.budget.usable_input_budget,
         prefix_tokens_used: u32::try_from(prefix_units_cost).unwrap_or(u32::MAX),
         tail_tokens_used: u32::try_from(tail_tokens_sum).unwrap_or(u32::MAX),
@@ -1270,6 +1286,7 @@ mod tests {
         let make_input = |exec_id: &str| L0ContextInput {
             request_params: Default::default(),
             context_profile: Default::default(),
+            opening_turn: None,
             schema_version: 1,
             tenant_id: "tenant-alpha".into(),
             execution_id: exec_id.into(),
@@ -1281,6 +1298,7 @@ mod tests {
                 output_headroom: 4_000,
                 thinking_budget: 0,
                 durable_zone_quantum: 4_096,
+                instruction_role: Default::default(),
             },
             consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {
@@ -1328,6 +1346,7 @@ mod tests {
         let input = L0ContextInput {
             request_params: Default::default(),
             context_profile: Default::default(),
+            opening_turn: None,
             schema_version: 1,
             tenant_id: "tenant-alpha".into(),
             execution_id: "exec-1".into(),
@@ -1339,6 +1358,7 @@ mod tests {
                 output_headroom: 4_000,
                 thinking_budget: 0,
                 durable_zone_quantum: 4_096,
+                instruction_role: Default::default(),
             },
             consumer: ConsumerProfile::AgentExecution,
             policy: policy.clone(),
