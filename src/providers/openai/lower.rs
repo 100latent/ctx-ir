@@ -1,12 +1,13 @@
 //! Lowers an `L2Layout` to an OpenAI Chat Completions or Responses request.
 
 use crate::l0::{
-    canonicalize_json_value, InstructionRole, ProvenanceOrigin, ProviderTarget, SecurityLabel,
-    TurnPartRole,
+    canonicalize_json_value, ContentAtom, InstructionRole, ProvenanceOrigin, ProviderTarget,
+    SecurityLabel, TurnPartRole,
 };
-use crate::l2::{L2Layout, TailEntry};
+use crate::l2::{L2Layout, LoweredTurnGroup, LoweredTurnPart, TailEntry};
 use crate::l3::{L3Error, L3WireArtifact};
 use crate::providers::wire::*;
+use crate::replay::bound_state;
 
 /// Top-level request keys the Chat Completions lowering writes itself; `RequestParams::extra` may
 /// not set them.
@@ -153,6 +154,44 @@ fn joined_instruction_slot(blocks: Vec<TrustedSystemBlock>) -> Option<JoinedInst
     })
 }
 
+/// The parts of a turn in the order they go out. Reasoning that is not sent back is left
+/// out. Chat Completions wants tool results right after the message with the calls, and
+/// has text and calls in one message, so there text the model wrote after a call moves in
+/// front of the calls.
+fn parts_to_send(
+    turn: &LoweredTurnGroup,
+    mode: OpenAiWireMode,
+    replays_reasoning: bool,
+) -> Vec<&LoweredTurnPart> {
+    let replays = replays_reasoning && mode == OpenAiWireMode::Responses;
+    let mut out: Vec<&LoweredTurnPart> = Vec::with_capacity(turn.parts.len());
+    // Where the current run of calls starts in `out`.
+    let mut calls_at: Option<usize> = None;
+    for (i, part) in turn.parts.iter().enumerate() {
+        match &part.role {
+            TurnPartRole::AssistantReasoning { .. } => {
+                if replays && sends_reasoning(part, turn.parts.get(i + 1)) {
+                    out.push(part);
+                }
+                continue;
+            }
+            TurnPartRole::AssistantToolUse { .. } => {
+                calls_at.get_or_insert(out.len());
+            }
+            TurnPartRole::AssistantText => {
+                if let (OpenAiWireMode::ChatCompletions, Some(at)) = (mode, calls_at.as_mut()) {
+                    out.insert(*at, part);
+                    *at += 1;
+                    continue;
+                }
+            }
+            _ => calls_at = None,
+        }
+        out.push(part);
+    }
+    out
+}
+
 pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArtifact, L3Error> {
     if layout.target_model.output_headroom == 0 {
         return Err(L3Error::InvalidGenerationBudget(
@@ -254,28 +293,47 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
         b.push_literal(",\"role\":\"user\"}");
     }
 
+    let caps = layout.target_model.effective_capabilities();
     // Zone 5 chronological entries
     for entry in &layout.zone5_history_and_deltas.entries {
         match entry {
             TailEntry::Turn(turn) => {
+                let parts = parts_to_send(turn, mode, caps.replays_reasoning);
+                // State that belongs on the next part: a message phase, or a call's
+                // arguments as the model wrote them.
+                let mut state: Option<&str> = None;
                 let mut idx = 0;
-                while idx < turn.parts.len() {
-                    let part = &turn.parts[idx];
-                    // OpenAI reasoning items are not replayed yet.
-                    if matches!(part.role, TurnPartRole::AssistantReasoning { .. }) {
+                while idx < parts.len() {
+                    let part = parts[idx];
+                    if let Some(s) = bound_state(&part.role) {
+                        state = Some(s);
                         idx += 1;
                         continue;
                     }
+                    let state = state.take();
                     if msg_emitted {
                         b.push_literal(",");
                     }
                     msg_emitted = true;
 
                     match &part.role {
+                        // A reasoning item goes back whole.
                         TurnPartRole::AssistantReasoning { .. } => {
-                            return Err(L3Error::ValidationFailed(
-                                "reasoning parts are not replayed to OpenAI".into(),
-                            ));
+                            let ContentAtom::TypedJson(item) = &part.atom else {
+                                return Err(L3Error::ValidationFailed(format!(
+                                    "reasoning part '{}' has no OpenAI item to replay",
+                                    part.part_id
+                                )));
+                            };
+                            b.push_raw_json_slot(
+                                item,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: part.part_id.clone(),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            idx += 1;
                         }
                         TurnPartRole::UserText => {
                             let meta = SlotMeta {
@@ -304,6 +362,10 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
                                     security_label: part.label.clone(),
                                 },
                             )?;
+                            if let Some(phase) = state {
+                                b.push_literal(",\"phase\":");
+                                b.push_json_literal(phase)?;
+                            }
                             b.push_literal(",\"role\":\"assistant\"}");
                             idx += 1;
                         }
@@ -315,12 +377,12 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
                             OpenAiWireMode::ChatCompletions => {
                                 b.push_literal("{\"role\":\"assistant\",\"tool_calls\":[");
                                 let mut first_tc = true;
-                                while idx < turn.parts.len() {
+                                while idx < parts.len() {
                                     if let TurnPartRole::AssistantToolUse {
                                         call_id,
                                         tool_name,
                                         arguments,
-                                    } = &turn.parts[idx].role
+                                    } = &parts[idx].role
                                     {
                                         if !first_tc {
                                             b.push_literal(",");
@@ -334,33 +396,33 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
                                         b.push_json_string_slot(
                                             &args_json,
                                             SlotMeta {
-                                                origin: turn.parts[idx].label.provenance,
-                                                producer_ref: turn.parts[idx].part_id.clone(),
-                                                security_label: turn.parts[idx].label.clone(),
+                                                origin: parts[idx].label.provenance,
+                                                producer_ref: parts[idx].part_id.clone(),
+                                                security_label: parts[idx].label.clone(),
                                             },
                                         )?;
                                         b.push_literal(",\"name\":");
                                         b.push_json_string_slot(
                                             tool_name,
                                             SlotMeta {
-                                                origin: turn.parts[idx].label.provenance,
+                                                origin: parts[idx].label.provenance,
                                                 producer_ref: format!(
                                                     "{}:tool_name",
-                                                    turn.parts[idx].part_id
+                                                    parts[idx].part_id
                                                 ),
-                                                security_label: turn.parts[idx].label.clone(),
+                                                security_label: parts[idx].label.clone(),
                                             },
                                         )?;
                                         b.push_literal("},\"id\":");
                                         b.push_json_string_slot(
                                             call_id,
                                             SlotMeta {
-                                                origin: turn.parts[idx].label.provenance,
+                                                origin: parts[idx].label.provenance,
                                                 producer_ref: format!(
                                                     "{}:call_id",
-                                                    turn.parts[idx].part_id
+                                                    parts[idx].part_id
                                                 ),
-                                                security_label: turn.parts[idx].label.clone(),
+                                                security_label: parts[idx].label.clone(),
                                             },
                                         )?;
                                         b.push_literal(",\"type\":\"function\"}");
@@ -372,8 +434,18 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
                                 b.push_literal("]}");
                             }
                             OpenAiWireMode::Responses => {
-                                let args_json = canonicalize_json_value(arguments)
-                                    .map_err(|e| L3Error::SerializationError(e.to_string()))?;
+                                // The model's own spelling when it means the same: OpenAI drops
+                                // later reasoning when earlier items change.
+                                let args_json = match state {
+                                    Some(raw)
+                                        if serde_json::from_str::<serde_json::Value>(raw)
+                                            .is_ok_and(|v| v == *arguments) =>
+                                    {
+                                        raw.to_string()
+                                    }
+                                    _ => canonicalize_json_value(arguments)
+                                        .map_err(|e| L3Error::SerializationError(e.to_string()))?,
+                                };
                                 b.push_literal("{\"arguments\":");
                                 b.push_json_string_slot(
                                     &args_json,
@@ -506,7 +578,6 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
     // The cache plan's reuse key: tenant, model and the stable segments (tools and
     // instructions by default), not the full prefix digest, so related requests keep
     // routing to the same cache when their facts or data differ.
-    let caps = layout.target_model.effective_capabilities();
     let plan = crate::cache::plan_cache(layout, &caps)
         .map_err(|e| L3Error::ValidationFailed(format!("cache plan: {e}")))?;
     // No key when the target's capabilities say it takes none.

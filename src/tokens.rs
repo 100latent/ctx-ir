@@ -598,6 +598,12 @@ fn count_value(
             .iter()
             .filter(|(k, _)| caller_json || !UNBILLED_NESTED.contains(&k.as_str()))
             .map(|(k, v)| {
+                // Encrypted reasoning is billed for the reasoning inside it, which its
+                // length tracks; tokenizing base64 as text would count several times that.
+                if let ("encrypted_content", false, Some(s)) = (k.as_str(), caller_json, v.as_str())
+                {
+                    return (s.len() as u64).div_ceil(4);
+                }
                 counter.count_text(k)
                     + u64::from(framing.per_key)
                     + count_value(

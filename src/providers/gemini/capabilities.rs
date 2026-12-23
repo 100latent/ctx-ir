@@ -16,7 +16,7 @@ pub(crate) fn capabilities(model: &str) -> TargetCapabilities {
             4_096
         },
         cache_key_param: false,
-        replays_reasoning: false,
+        replays_reasoning: true,
         thinking: ThinkingMode::GenerationConfig,
     }
 }

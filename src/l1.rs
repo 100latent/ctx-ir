@@ -310,10 +310,20 @@ impl MeasureOracle for FramingAwareOracle {
             // Render the part the way L2 lowers it: tool results and web/tool-supplied
             // text are escaped into a `<retrieved-data>` wrapper, the rest goes as is.
             let content_tokens = match render_atom_payload(&part.atom) {
+                // An encrypted reasoning item: opaque bytes, not text.
+                Ok((payload, _))
+                    if matches!(
+                        (&part.role, &part.atom),
+                        (
+                            TurnPartRole::AssistantReasoning { .. },
+                            ContentAtom::TypedJson(_)
+                        )
+                    ) =>
+                {
+                    (payload.len() as u64).div_ceil(4)
+                }
                 Ok((payload, _)) => {
-                    let wrapped = matches!(part.role, TurnPartRole::ToolResult { .. })
-                        || (!matches!(part.role, TurnPartRole::AssistantReasoning { .. })
-                            && part.label.provenance.is_wrapped_data());
+                    let wrapped = part.role.wraps_as_data(part.label.provenance, &part.atom);
                     if wrapped {
                         self.count(&escape_marked_data(
                             &part.id,

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Provider replies
+- **`response`** (new): `ResponseContext::from_layout` parses Anthropic, OpenAI Chat Completions, OpenAI Responses and Gemini replies, whole or streamed, into turn parts, a `StopReason` and `TokenUsage`. `ModelResponse::into_turn` adds the tool outputs and gives a `TurnGroup` for `append_delta`. Tool calls in a reply that was cut short or refused are discarded. Content ctx-ir does not model is refused.
+- **`response`**: replies are labelled with `output_label`, the join of everything the model could read, so a summary of a web page can no longer pass as user input in a later request. `label_model_output` does the same for imported or hand-built history. `Calibration` scales the token estimate from billed usage.
+- **`replay`** (new) / **`ifc`** (wire change): reasoning is sent back to OpenAI Responses (encrypted reasoning items, message phases, arguments as the model spelled them) and Gemini (thought signatures), not only Anthropic. `TargetCapabilities::replays_reasoning` is now true for both.
+- **`providers::gemini`** (wire change): for Gemini 3 and later, function calls and responses carry `id`, and the first call of a step that has no thought signature carries `skip_thought_signature_validator`. Google documents a 400 for calls without one. Gemini 2.5 and earlier are unchanged.
+- **`l2`** (wire change): the assistant's own text is never wrapped in `<retrieved-data>`, whatever its label. It is still redacted where policy says so.
+- **`l0`**: a turn may hold assistant text or reasoning between and after parallel tool calls. Text between tool results is still refused. Chat Completions requests put such text in front of the calls.
+- **`tokens`** / **`l1`**: encrypted reasoning is counted by its length, not as text.
+
 ### Provider modules
 - **`providers`** (new, private): each provider's capability defaults, lowering, request checks and importer now live together in `src/providers/{anthropic,openai,gemini}/`, moved out of `l3.rs`, `profile.rs` and `import.rs`. Requests are byte-identical and every public path is unchanged.
 

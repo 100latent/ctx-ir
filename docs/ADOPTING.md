@@ -128,14 +128,56 @@ with an assistant message is refused for Claude 4.6 and later.
 
 See `examples/agent_loop.rs`.
 
+### Reading the reply
+
+`response::ResponseContext::from_layout(&layout)` parses the reply to the request that
+layout was lowered into. Use that exact layout, because the reply is labelled with what the
+model could read in it.
+
+- `parse(&body)` takes a whole JSON body. `stream()` takes server-sent event bytes in pieces
+  of any size and returns text to show as it arrives; `finish()` gives the same result as
+  `parse`, or `IncompleteStream` if the connection closed early.
+- Run the calls in `tool_calls()`, then pass one `ToolOutput` per call to `into_turn` and the
+  turn to `append_delta`. Label the output of a fetch or search tool with
+  `SecurityLabel::external_web()`.
+- Calls in a reply that was cut short or refused are not returned
+  (`discarded_tool_calls` counts them). Check `stop_reason`.
+- Everything the model wrote gets `output_label`: a summary of a web page is itself web
+  content, so it is redacted wherever the page would be. Content that was already redacted
+  in the request does not count. For imported or hand-built history, call
+  `label_model_output`, since those paths label assistant text as user input.
+- `usage` has the same meaning for every provider: `input_tokens` includes cached tokens and
+  `output_tokens` includes reasoning. `Calibration::observe` turns it into a scale for
+  `FramingAwareOracle::scaled`.
+
+Server-side tool results, generated media and audio are refused with `UnsupportedContent`.
+Only one choice or candidate per reply is supported.
+
 ### Reasoning replay
 
-Anthropic requires the thinking blocks of the current tool loop to be sent back
-unchanged. Reasoning parts (`TurnPartRole::AssistantReasoning`) are replayed byte-for-byte
-to the provider that produced them, never wrapped or escaped, and never given a cache
-breakpoint. They are dropped, not refused, when the target is a different provider or
-when IFC would have to redact them (a signed block cannot be rewritten). OpenAI reasoning
-items and Gemini thought signatures are not replayed yet.
+Providers want their own reasoning state back, unchanged, in the next request. Reasoning
+parts (`TurnPartRole::AssistantReasoning`) hold it, and the `replay` module lists their
+shapes. The response parser creates them; you do not need to build them by hand.
+
+- **Anthropic**: `thinking` and `redacted_thinking` blocks.
+- **OpenAI Responses**: whole reasoning items, when they carry `encrypted_content`. Current
+  models return it by default; for a server that does not, set
+  `extra_param("include", json!(["reasoning.encrypted_content"]))`. Message phases and the
+  model's own spelling of tool arguments go back too. Requests do not set `store`, which
+  OpenAI defaults to true; set `extra_param("store", json!(false))` if it should not keep them.
+- **Gemini**: thought signatures, on the part they came with. Gemini 3 and later answer a
+  tool loop without them with a 400. A call that has none (imported from another model, built
+  by hand, or redacted) carries Google's documented stand-in,
+  `skip_thought_signature_validator`. Gemini 3 calls and responses also carry their `id`.
+- **OpenAI Chat Completions** has no field for reasoning, so none is sent.
+
+Reasoning is dropped, not refused, when the target is a different provider or when IFC would
+have to redact it. A readable summary with no provider state is kept for you but never sent.
+
+Claude and newer OpenAI models tie reasoning to everything before it. OpenAI drops reasoning
+after history that changed. Recent Claude models (Opus 5.6 and Sonnet 5.6 among them) can
+answer with a 400 instead, so `compact_turns` with thinking blocks left in the kept turns can
+fail there. ctx-ir does not handle that case yet.
 
 ## Budgets and tokenizers
 

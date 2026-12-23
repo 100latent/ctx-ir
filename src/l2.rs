@@ -688,18 +688,12 @@ fn lower_turn_group(
     let mut parts = Vec::with_capacity(group.parts.len());
     for part in &group.parts {
         let (raw_payload, _) = render_atom_payload(&part.atom)?;
-        let rendered_content = match (&part.role, part.label.provenance) {
-            // Signed reasoning is replayed byte-for-byte; wrapping it would break the
-            // provider's signature check. IFC only admits it unredacted (see
-            // `project_turn_group`).
-            (TurnPartRole::AssistantReasoning { .. }, _) => raw_payload,
-            (TurnPartRole::ToolResult { .. }, _) => {
-                escape_marked_data(&part.id, part.label.provenance, &raw_payload)
-            }
-            (_, provenance) if provenance.is_wrapped_data() => {
-                escape_marked_data(&part.id, provenance, &raw_payload)
-            }
-            _ => raw_payload,
+        // IFC admits reasoning only unredacted (see `project_turn_group`), so it is never
+        // rewritten here.
+        let rendered_content = if part.role.wraps_as_data(part.label.provenance, &part.atom) {
+            escape_marked_data(&part.id, part.label.provenance, &raw_payload)
+        } else {
+            raw_payload
         };
         parts.push(LoweredTurnPart {
             part_id: part.id.clone(),
