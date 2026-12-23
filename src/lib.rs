@@ -5,66 +5,20 @@
 //!
 //! ```rust
 //! use ctx_ir::{
+//!     builder::ContextBuilder,
 //!     compile_to_l3,
-//!     l0::{
-//!         AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, L0ContextInput,
-//!         ProviderTarget, RequiredReason, Retention, RiskTier, SecurityLabel, SourceUnit,
-//!         TargetModelSpec, TurnGroup, TurnPartNode, TurnPartRole,
-//!     },
+//!     l0::ProviderTarget,
 //!     l1::FramingAwareOracle,
 //!     l3::{lift_envelope, materialize, validate_wire_artifact},
 //! };
 //!
-//! let input = L0ContextInput {
-//!     request_params: Default::default(),
-//!     context_profile: Default::default(),
-//!     opening_turn: None,
-//!     lineage: Default::default(),
-//!     schema_version: 1,
-//!     tenant_id: "tenant-acme".into(),
-//!     execution_id: "exec-1".into(),
-//!     target_model: TargetModelSpec {
-//!         provider: ProviderTarget::Anthropic,
-//!         model_id: "claude-sonnet-5-5".into(),
-//!         capabilities: None,
-//!         context_window: 128_000,
-//!         requested_budget: Some(32_000),
-//!         output_headroom: 4_096,
-//!         thinking_budget: 1_024,
-//!         durable_zone_quantum: 4_096,
-//!         instruction_role: Default::default(),
-//!     },
-//!     consumer: ConsumerProfile::AgentExecution,
-//!     policy: AttemptPolicy {
-//!         irreversible_actions: true,
-//!         risk_level: RiskTier::High,
-//!         disclosure_caveats: vec![],
-//!         blind_evaluation: false,
-//!         hired_delegation: false,
-//!     },
-//!     state_revision: 1,
-//!     units: vec![SourceUnit {
-//!         id: "sys".into(),
-//!         display_name: "System".into(),
-//!         authority: AuthorityTier::SystemInstruction,
-//!         label: SecurityLabel::bottom(),
-//!         retention: Retention::Required(RequiredReason::SystemLayer),
-//!         verifiable_claim: true,
-//!         atom: ContentAtom::Text("Follow policy strictly.".into()),
-//!         alternates: vec![],
-//!         tool_definition: None,
-//!     }],
-//!     history: vec![TurnGroup {
-//!         turn_index: 0,
-//!         parts: vec![TurnPartNode {
-//!             id: "u0".into(),
-//!             role: TurnPartRole::UserText,
-//!             label: SecurityLabel::bottom(),
-//!             atom: ContentAtom::Text("Summarize status.".into()),
-//!         }],
-//!         aggregated_label: SecurityLabel::bottom(),
-//!     }],
-//! };
+//! let input = ContextBuilder::new(ProviderTarget::Anthropic, "claude-sonnet-5-5")
+//!     .tenant("tenant-acme")
+//!     .execution("exec-1")
+//!     .irreversible_actions(true)
+//!     .system("sys", "Follow policy strictly.")
+//!     .user("Summarize status.")
+//!     .build()?;
 //!
 //! let oracle = FramingAwareOracle::default();
 //! let artifact = compile_to_l3(&input, &oracle)?;
@@ -77,6 +31,8 @@
 //! assert_eq!(lifted.spans, artifact.segment_map);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! For a multi-turn agent loop, use [`session::Session`].
 
 pub mod builder;
 pub mod cache;
@@ -89,7 +45,12 @@ pub mod l3;
 pub mod lineage;
 pub mod media;
 pub mod profile;
+mod providers;
+pub mod reasoning;
 pub mod receipt;
+mod render;
+pub mod session;
+mod text_bytes;
 pub mod tokens;
 
 use l0::L0ContextInput;
@@ -101,9 +62,57 @@ use std::fmt;
 
 /// Unified error type for end-to-end compilation helpers.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CompilePipelineError {
     Compile(CompileError),
     Lower(L3Error),
+}
+
+/// How far a request is over budget (see [`CompilePipelineError::budget_shortfall`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BudgetShortfall {
+    pub required_tokens: u32,
+    pub usable_budget: u32,
+}
+
+impl CompileError {
+    /// The shortfall, when this error means the content does not fit the budget.
+    pub fn budget_shortfall(&self) -> Option<BudgetShortfall> {
+        match *self {
+            Self::MandatoryBudgetExceeded {
+                required_tokens,
+                usable_budget,
+            }
+            | Self::TailBudgetExceeded {
+                required_tokens,
+                usable_budget,
+            } => Some(BudgetShortfall {
+                required_tokens,
+                usable_budget,
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl CompilePipelineError {
+    /// The shortfall, when this error means the request does not fit the budget, at
+    /// whichever stage it was found. An agent loop compacts on `Some` and treats every
+    /// other error as a failure.
+    pub fn budget_shortfall(&self) -> Option<BudgetShortfall> {
+        match self {
+            Self::Compile(e) => e.budget_shortfall(),
+            Self::Lower(L3Error::FinalBudgetExceeded {
+                measured_tokens,
+                usable_budget,
+            }) => Some(BudgetShortfall {
+                required_tokens: *measured_tokens,
+                usable_budget: *usable_budget,
+            }),
+            Self::Lower(_) => None,
+        }
+    }
 }
 
 impl fmt::Display for CompilePipelineError {

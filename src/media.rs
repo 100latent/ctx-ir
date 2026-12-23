@@ -30,6 +30,7 @@ use std::fmt;
 
 /// Where an image's pixels come from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum MediaSource {
     /// The image bytes, standard base64 with padding (RFC 4648 section 4), no data-URL prefix.
     Base64 { data: String },
@@ -62,6 +63,7 @@ pub const IMAGE_TOKEN_CEILING: u32 = 4_784;
 
 /// Why an image could not be attached or failed its checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MediaError {
     /// The MIME type cannot carry pixels on the wire.
     UnsupportedMimeType(String),

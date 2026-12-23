@@ -47,14 +47,17 @@
 //! Every label above is `Internal` unless [`ContextBuilder::disclosure`] sets another tier.
 
 use crate::l0::{
-    validate_l0_input, AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, DisclosureScope,
-    FactBlock, FactStatus, InstructionRole, L0ContextInput, L0Error, OptionalZone, PriorityTier,
-    ProvenanceOrigin, ProviderTarget, RequestParams, RequiredReason, Retention, SecurityLabel,
-    SourceUnit, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
+    validate_l0_input, AttemptPolicy, AuthorityTier, ContentAtom, DisclosureScope, FactBlock,
+    FactStatus, InstructionRole, L0ContextInput, L0Error, OptionalZone, PriorityTier,
+    ProvenanceOrigin, ProviderTarget, RequiredReason, Retention, SecurityLabel, SourceUnit,
+    TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
 };
+
+use crate::reasoning::{Reasoning, ReasoningEffort};
 
 /// Builds an [`L0ContextInput`]. See the [module docs](self).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ContextBuilder {
     input: L0ContextInput,
     current: Option<TurnGroup>,
@@ -72,21 +75,7 @@ impl ContextBuilder {
     /// `"default"`.
     pub fn new(provider: ProviderTarget, model_id: impl Into<String>) -> Self {
         Self {
-            input: L0ContextInput {
-                schema_version: 1,
-                tenant_id: "default".into(),
-                execution_id: "default".into(),
-                target_model: TargetModelSpec::new(provider, model_id),
-                consumer: ConsumerProfile::AgentExecution,
-                policy: AttemptPolicy::default(),
-                state_revision: 0,
-                units: Vec::new(),
-                history: Vec::new(),
-                request_params: RequestParams::default(),
-                context_profile: Default::default(),
-                opening_turn: None,
-                lineage: Default::default(),
-            },
+            input: L0ContextInput::new(TargetModelSpec::new(provider, model_id)),
             current: None,
             next_turn_index: 0,
             part_seq: 0,
@@ -143,10 +132,21 @@ impl ContextBuilder {
         self
     }
 
-    /// Thinking or reasoning budget, reserved on top of the output tokens.
-    pub fn thinking_budget(mut self, tokens: u32) -> Self {
-        self.input.target_model.thinking_budget = tokens;
+    /// How much the model reasons: the provider's default, off, an effort level or a token
+    /// budget. The room it needs is reserved on top of the output tokens.
+    pub fn reasoning_mode(mut self, reasoning: Reasoning) -> Self {
+        self.input.target_model.reasoning = reasoning;
         self
+    }
+
+    /// Shorthand for [`Reasoning::Effort`].
+    pub fn reasoning_effort(self, effort: ReasoningEffort) -> Self {
+        self.reasoning_mode(Reasoning::Effort(effort))
+    }
+
+    /// Shorthand for [`Reasoning::Budget`].
+    pub fn thinking_budget(self, tokens: u32) -> Self {
+        self.reasoning_mode(Reasoning::Budget(tokens))
     }
 
     /// Replaces the whole target model spec.
@@ -223,12 +223,6 @@ impl ContextBuilder {
     /// fail with `L3Error::EmptyConversation`. See [`L0ContextInput::opening_turn`].
     pub fn opening_turn(mut self, text: impl Into<String>) -> Self {
         self.input.opening_turn = Some(text.into());
-        self
-    }
-
-    /// Sets the consumer profile.
-    pub fn consumer(mut self, consumer: ConsumerProfile) -> Self {
-        self.input.consumer = consumer;
         self
     }
 
@@ -679,5 +673,149 @@ impl ContextBuilder {
         }
         validate_l0_input(&self.input)?;
         Ok(self.input)
+    }
+}
+
+/// Builds one [`TurnGroup`] to append to a running conversation. Get one from
+/// [`crate::session::Session::next_turn`], which sets the turn index.
+///
+/// Parts get the same labels as in [`ContextBuilder`] (see the [module docs](self)).
+#[derive(Clone, Debug)]
+pub struct TurnBuilder {
+    turn_index: u32,
+    parts: Vec<TurnPartNode>,
+    assistant_label: SecurityLabel,
+    disclosure: DisclosureScope,
+}
+
+impl TurnBuilder {
+    /// Starts turn `turn_index`. Its parts are numbered `t<turn_index>-p1`, `-p2`, ...
+    pub fn new(turn_index: u32) -> Self {
+        Self {
+            turn_index,
+            parts: Vec::new(),
+            assistant_label: SecurityLabel {
+                disclosure: DisclosureScope::Internal,
+                ..SecurityLabel::sender_supplied(AuthorityTier::UserInput)
+            },
+            disclosure: DisclosureScope::Internal,
+        }
+    }
+
+    /// Disclosure tier for later user text and tool results that are not given a label.
+    pub fn disclosure(mut self, scope: DisclosureScope) -> Self {
+        self.disclosure = scope;
+        self
+    }
+
+    /// Label for later `assistant`, `tool_call` and `reasoning` parts. Raise it when the
+    /// model had read less trusted content, so its reply does not count as cleaner than
+    /// what it was written from.
+    pub fn assistant_label(mut self, label: SecurityLabel) -> Self {
+        self.assistant_label = label;
+        self
+    }
+
+    /// Adds user text.
+    pub fn user(self, text: impl Into<String>) -> Self {
+        let label = self.labelled(SecurityLabel::sender_supplied(AuthorityTier::UserInput));
+        self.user_with_label(ContentAtom::Text(text.into()), label)
+    }
+
+    /// Adds user content, such as an image, under `label`.
+    pub fn user_with_label(self, content: impl Into<ContentAtom>, label: SecurityLabel) -> Self {
+        self.part(TurnPartRole::UserText, label, content.into())
+    }
+
+    /// Adds assistant text.
+    pub fn assistant(self, text: impl Into<String>) -> Self {
+        let label = self.assistant_label.clone();
+        self.part(
+            TurnPartRole::AssistantText,
+            label,
+            ContentAtom::Text(text.into()),
+        )
+    }
+
+    /// Adds an assistant tool call.
+    pub fn tool_call(
+        self,
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        arguments: serde_json::Value,
+    ) -> Self {
+        let label = self.assistant_label.clone();
+        let role = TurnPartRole::AssistantToolUse {
+            call_id: call_id.into(),
+            tool_name: tool_name.into(),
+            arguments,
+        };
+        self.part(role, label, ContentAtom::Text(String::new()))
+    }
+
+    /// Adds a tool result, labelled as tool output.
+    pub fn tool_result(
+        self,
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        content: impl Into<ContentAtom>,
+        is_error: bool,
+    ) -> Self {
+        let label = self.labelled(SecurityLabel::tool_output());
+        self.tool_result_with_label(call_id, tool_name, content, is_error, label)
+    }
+
+    /// Adds a tool result under `label` (for example [`SecurityLabel::external_web`] for a
+    /// fetch tool).
+    pub fn tool_result_with_label(
+        self,
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        content: impl Into<ContentAtom>,
+        is_error: bool,
+        label: SecurityLabel,
+    ) -> Self {
+        let role = TurnPartRole::ToolResult {
+            call_id: call_id.into(),
+            tool_name: tool_name.into(),
+            is_error,
+        };
+        self.part(role, label, content.into())
+    }
+
+    /// Adds signed model reasoning (see [`TurnPartRole::AssistantReasoning`]). It goes
+    /// before the text or tool call it led to.
+    pub fn reasoning(
+        self,
+        origin: ProviderTarget,
+        text: impl Into<String>,
+        signature: Option<String>,
+        redacted: bool,
+    ) -> Self {
+        let label = self.assistant_label.clone();
+        let role = TurnPartRole::AssistantReasoning {
+            origin,
+            signature,
+            redacted,
+        };
+        self.part(role, label, ContentAtom::Text(text.into()))
+    }
+
+    /// Finishes the turn. It is checked when it is appended.
+    pub fn build(self) -> TurnGroup {
+        TurnGroup::new(self.turn_index, self.parts)
+    }
+
+    fn labelled(&self, label: SecurityLabel) -> SecurityLabel {
+        SecurityLabel {
+            disclosure: self.disclosure,
+            ..label
+        }
+    }
+
+    fn part(mut self, role: TurnPartRole, label: SecurityLabel, atom: ContentAtom) -> Self {
+        let id = format!("t{}-p{}", self.turn_index, self.parts.len() + 1);
+        self.parts.push(TurnPartNode::new(id, role, label, atom));
+        self
     }
 }

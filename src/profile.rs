@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 /// How a target takes extended thinking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ThinkingMode {
     /// A fixed `budget_tokens` (Anthropic models before Claude 4.6).
     Budgeted,
@@ -35,6 +36,7 @@ pub enum ThinkingMode {
 
 /// What a provider and model support, as far as context layout is concerned.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TargetCapabilities {
     pub provider: ProviderTarget,
     /// Explicit cache breakpoints allowed per request (0 when caching is implicit).
@@ -50,53 +52,23 @@ pub struct TargetCapabilities {
     /// Signed reasoning from earlier turns is replayed to this provider.
     pub replays_reasoning: bool,
     pub thinking: ThinkingMode,
+    /// Reasoning effort levels the model takes. Empty when it takes only a token budget.
+    #[serde(default)]
+    pub effort_levels: Vec<crate::reasoning::ReasoningEffort>,
+    /// Reasoning can be turned off.
+    #[serde(default = "enabled")]
+    pub can_disable_reasoning: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl TargetCapabilities {
     /// Defaults for `target`, from the providers' published limits (checked 2026-12-04).
     /// Unknown model IDs get the provider's most common value.
     pub fn for_target(target: &TargetModelSpec) -> Self {
-        let model = target.model_id.to_ascii_lowercase();
-        match target.provider {
-            ProviderTarget::Anthropic => Self {
-                provider: target.provider,
-                max_cache_breakpoints: 4,
-                reserved_tail_breakpoints: 1,
-                cache_lookback_blocks: 20,
-                min_cacheable_tokens: anthropic_min_cacheable(&model),
-                cache_key_param: false,
-                replays_reasoning: true,
-                thinking: if crate::l3::anthropic_model_uses_budget_thinking(&model) {
-                    ThinkingMode::Budgeted
-                } else {
-                    ThinkingMode::Adaptive
-                },
-            },
-            ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => Self {
-                provider: target.provider,
-                max_cache_breakpoints: 0,
-                reserved_tail_breakpoints: 0,
-                cache_lookback_blocks: 0,
-                min_cacheable_tokens: 1_024,
-                cache_key_param: true,
-                replays_reasoning: false,
-                thinking: ThinkingMode::Effort,
-            },
-            ProviderTarget::Gemini => Self {
-                provider: target.provider,
-                max_cache_breakpoints: 0,
-                reserved_tail_breakpoints: 0,
-                cache_lookback_blocks: 0,
-                min_cacheable_tokens: if model.contains("2.5") || model.contains("2-5") {
-                    2_048
-                } else {
-                    4_096
-                },
-                cache_key_param: false,
-                replays_reasoning: false,
-                thinking: ThinkingMode::GenerationConfig,
-            },
-        }
+        crate::providers::capabilities(target)
     }
 
     /// Breakpoints available for the static prefix.
@@ -108,29 +80,9 @@ impl TargetCapabilities {
     }
 }
 
-/// Anthropic's minimum cacheable prompt length by model family.
-fn anthropic_min_cacheable(model: &str) -> u32 {
-    let has = |s: &str| model.contains(s);
-    // Most specific first: "sonnet-5-5" before "sonnet-5", "opus-4-8" before "opus-4".
-    if has("opus-4-5") || has("opus-4-6") || has("haiku-4-5") {
-        4_096
-    } else if has("opus-4-7") || has("mythos-preview") {
-        2_048
-    } else if has("sonnet-5-5")
-        || has("haiku-5")
-        || has("opus-5")
-        || has("fable-5")
-        || has("mythos-5")
-    {
-        512
-    } else {
-        // Sonnet 5, Opus 4.8, Sonnet 4.6, Opus 4.1, Opus 4, Sonnet 4, and unknown models.
-        1_024
-    }
-}
-
 /// One cache segment: a run of consecutive zones that is cached, or not, as a unit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CacheSegment {
     pub name: String,
     pub first_zone: u8,
@@ -145,6 +97,7 @@ pub struct CacheSegment {
 
 /// How the six layout zones group into cache segments.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ContextProfile {
     pub name: String,
     pub segments: Vec<CacheSegment>,
@@ -156,17 +109,36 @@ impl Default for ContextProfile {
     }
 }
 
+impl CacheSegment {
+    /// Zones `first_zone` to `last_zone`, without a breakpoint and not stable.
+    pub fn new(name: impl Into<String>, first_zone: u8, last_zone: u8) -> Self {
+        Self {
+            name: name.into(),
+            first_zone,
+            last_zone,
+            breakpoint_rank: None,
+            stable: false,
+        }
+    }
+}
+
 fn seg(name: &str, first: u8, last: u8, rank: Option<u8>, stable: bool) -> CacheSegment {
     CacheSegment {
-        name: name.into(),
-        first_zone: first,
-        last_zone: last,
         breakpoint_rank: rank,
         stable,
+        ..CacheSegment::new(name, first, last)
     }
 }
 
 impl ContextProfile {
+    /// A profile of your own; [`ContextProfile::validate`] says what the segments must meet.
+    pub fn new(name: impl Into<String>, segments: Vec<CacheSegment>) -> Self {
+        Self {
+            name: name.into(),
+            segments,
+        }
+    }
+
     /// The default: breakpoints at the end of the system prompt (facts when present,
     /// otherwise instructions), then the end of the instructions (so a facts change
     /// keeps them cached), then the end of the data zone, then the tools. Tools and

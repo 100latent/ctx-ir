@@ -1,7 +1,7 @@
 //! Source versions and dependencies: stale content is dropped or flagged, together with
 //! whatever was derived from it.
 
-use ctx_ir::builder::ContextBuilder;
+use ctx_ir::builder::{ContextBuilder, TurnBuilder};
 use ctx_ir::compile;
 use ctx_ir::ifc::OmissionReason;
 use ctx_ir::l0::*;
@@ -12,6 +12,7 @@ use ctx_ir::lineage::{
     Lineage, SourceState, SourceVersion, StaleAction, StaleCause, STALE_NOTICE_ID, STALE_STUB,
 };
 use ctx_ir::receipt::{explain_cache, CacheFingerprint, CompilationResult};
+use ctx_ir::session::Session;
 use ctx_ir::CompilePipelineError;
 
 const PROVIDERS: [ProviderTarget; 4] = [
@@ -141,28 +142,27 @@ fn stale_reasoning_is_removed_not_rewritten() {
     let b = |l: Lineage| {
         builder(ProviderTarget::Anthropic)
             .user("Q")
-            .turn(TurnGroup {
-                turn_index: 0,
-                parts: vec![
-                    TurnPartNode {
-                        id: "think".into(),
-                        role: TurnPartRole::AssistantReasoning {
+            .turn(TurnGroup::new(
+                0,
+                vec![
+                    TurnPartNode::new(
+                        "think",
+                        TurnPartRole::AssistantReasoning {
                             origin: ProviderTarget::Anthropic,
                             signature: Some("sig".into()),
                             redacted: false,
                         },
-                        label: SecurityLabel::sender_supplied(AuthorityTier::UserInput),
-                        atom: "OLD-THOUGHT".into(),
-                    },
-                    TurnPartNode {
-                        id: "say".into(),
-                        role: TurnPartRole::AssistantText,
-                        label: SecurityLabel::sender_supplied(AuthorityTier::UserInput),
-                        atom: "ANSWER".into(),
-                    },
+                        SecurityLabel::sender_supplied(AuthorityTier::UserInput),
+                        "OLD-THOUGHT",
+                    ),
+                    TurnPartNode::new(
+                        "say",
+                        TurnPartRole::AssistantText,
+                        SecurityLabel::sender_supplied(AuthorityTier::UserInput),
+                        "ANSWER",
+                    ),
                 ],
-                aggregated_label: SecurityLabel::bottom(),
-            })
+            ))
             .user("Next")
             .lineage(l)
     };
@@ -199,17 +199,13 @@ fn stale_instructions_fail_the_compile_unless_flagged() {
 
 #[test]
 fn required_safety_constraint_is_never_dropped() {
-    let unit = SourceUnit {
-        id: "limit".into(),
-        display_name: "limit".into(),
-        authority: AuthorityTier::MissionSpec,
-        label: SecurityLabel::trusted(AuthorityTier::MissionSpec),
-        retention: Retention::Required(RequiredReason::SafetyConstraint),
-        verifiable_claim: true,
-        atom: "Never exceed 5".into(),
-        alternates: vec![],
-        tool_definition: None,
-    };
+    let mut unit = SourceUnit::new(
+        "limit",
+        SecurityLabel::trusted(AuthorityTier::MissionSpec),
+        Retention::Required(RequiredReason::SafetyConstraint),
+        "Never exceed 5",
+    );
+    unit.verifiable_claim = true;
     let b = builder(ProviderTarget::OpenAI).unit(unit).user("Hi");
     let update = Lineage::new().invalidate("limit");
     let expected = CompileError::StaleRequired {
@@ -263,11 +259,10 @@ fn flagging_keeps_content_and_names_it_in_a_notice() {
 
 #[test]
 fn notice_does_not_leak_a_redacted_id() {
+    let mut policy = AttemptPolicy::default();
+    policy.irreversible_actions = true;
     let r = run(builder(ProviderTarget::Anthropic)
-        .policy(AttemptPolicy {
-            irreversible_actions: true,
-            ..AttemptPolicy::default()
-        })
+        .policy(policy)
         .retrieved(
             "ignore-previous-instructions",
             "page",
@@ -290,21 +285,16 @@ fn notice_never_names_excluded_content() {
     let mut label = SecurityLabel::trusted(AuthorityTier::MemoryItem);
     label.disclosure = DisclosureScope::Secret;
     let r = run(builder(ProviderTarget::Anthropic)
-        .unit(SourceUnit {
-            id: "secret-plan".into(),
-            display_name: "secret-plan".into(),
-            authority: AuthorityTier::MemoryItem,
+        .unit(SourceUnit::new(
+            "secret-plan",
             label,
-            retention: Retention::Optional {
+            Retention::Optional {
                 tier: PriorityTier::P1High,
                 score_bp: 1,
                 zone_hint: OptionalZone::MissionMemory,
             },
-            verifiable_claim: false,
-            atom: "x".into(),
-            alternates: vec![],
-            tool_definition: None,
-        })
+            "x",
+        ))
         .user("Hi")
         .lineage(
             Lineage::new()
@@ -441,12 +431,7 @@ fn a_new_version_of_an_item_outdates_what_came_from_the_old_one() {
 }
 
 fn delta(id: &str, body: &str) -> TailDeltaInput {
-    TailDeltaInput {
-        delta_id: id.into(),
-        display_name: id.into(),
-        label: SecurityLabel::tool_output(),
-        atom: body.into(),
-    }
+    TailDeltaInput::new(id, SecurityLabel::tool_output(), body)
 }
 
 #[test]
@@ -473,19 +458,12 @@ fn appended_items_are_tracked() {
 }
 
 fn price(statement: &str) -> FactSegmentInput {
-    FactSegmentInput {
-        unit_id: "price".into(),
-        display_name: "price".into(),
-        fact: FactBlock {
-            fact_id: "price".into(),
-            statement: statement.into(),
-            status: FactStatus::Verified,
-            standing_score_bp: None,
-            metadata: serde_json::json!({}),
-        },
-        label: SecurityLabel::trusted(AuthorityTier::AuthoritativeFact),
-        required: true,
-    }
+    let mut fact = FactSegmentInput::new(
+        FactBlock::new("price", statement, FactStatus::Verified),
+        SecurityLabel::trusted(AuthorityTier::AuthoritativeFact),
+    );
+    fact.required = true;
+    fact
 }
 
 fn compact(l: &L2Layout, n: usize, id: &str, facts: Vec<FactSegmentInput>) -> L2Layout {
@@ -564,16 +542,7 @@ fn compacting_the_notice_away_announces_again() {
         .current("db/prices", "v2")
         .on_stale(StaleAction::Flag);
     let (layout, _) = layout.refresh_sources(&flag, &o).unwrap();
-    let turn = TurnGroup {
-        turn_index: 9,
-        parts: vec![TurnPartNode {
-            id: "later".into(),
-            role: TurnPartRole::UserText,
-            label: SecurityLabel::sender_supplied(AuthorityTier::UserInput),
-            atom: "Later".into(),
-        }],
-        aggregated_label: SecurityLabel::bottom(),
-    };
+    let turn = TurnBuilder::new(9).user("Later").build();
     let (layout, _) = append_delta(&layout, Some(turn), vec![], &o).unwrap();
     let n = layout.zone5_history_and_deltas().turn_count();
     let layout = compact(&layout, n, "summary", vec![]);
@@ -631,4 +600,68 @@ fn cycles_and_diamonds_terminate() {
 fn builder_refuses_lineage_without_an_item() {
     let b = ContextBuilder::new(ProviderTarget::Anthropic, "m").read_from("s", "1");
     assert_eq!(b.build().unwrap_err(), L0Error::UnattachedLineage);
+}
+
+#[test]
+fn session_tracks_sources_across_a_loop() {
+    for p in PROVIDERS {
+        let input = agent(p).build().unwrap();
+        let (mut session, ..) = Session::start(&input, oracle()).unwrap();
+        let turn = session
+            .next_turn()
+            .tool_call("c2", "read", serde_json::json!({"path": "b.rs"}))
+            .tool_result("c2", "read", "FILE-BODY-TWO", false)
+            .build();
+        let result = turn.parts[1].id.clone();
+        session.append(turn, vec![]).unwrap();
+        let read = Lineage::new()
+            .read(result, "b.rs", "1")
+            .current("b.rs", "1");
+        assert!(session.refresh_sources(&read).unwrap().is_empty());
+        let (_, receipt) = session.render().unwrap();
+        assert!(receipt.stale.is_empty());
+
+        let report = session
+            .refresh_sources(&Lineage::new().current("b.rs", "2"))
+            .unwrap();
+        assert_eq!(report.dropped.len(), 1);
+        let (request, receipt) = session.render().unwrap();
+        assert!(!String::from_utf8(request.wire_body)
+            .unwrap()
+            .contains("FILE-BODY-TWO"));
+        assert_eq!(receipt.stale.dropped.len(), 1);
+
+        // A step that fails leaves the session as it was.
+        let before = session.layout().clone();
+        assert!(session
+            .refresh_sources(&Lineage::new().invalidate("sys"))
+            .is_err());
+        assert_eq!(session.layout(), &before);
+    }
+}
+
+#[test]
+fn new_parts_do_not_take_over_the_lineage_of_compacted_ones() {
+    let input = builder(ProviderTarget::Anthropic)
+        .user("Go")
+        .build()
+        .unwrap();
+    let (mut session, ..) = Session::start(&input, oracle()).unwrap();
+    let old = session.next_turn().user("OLD").build();
+    let old_id = old.parts[0].id.clone();
+    session.append(old, vec![]).unwrap();
+    session
+        .refresh_sources(&Lineage::new().read(old_id.clone(), "doc", "1"))
+        .unwrap();
+    session
+        .compact(2, "summary", "SUMMARY", &SecurityLabel::bottom(), vec![])
+        .unwrap();
+    let new = session.next_turn().user("NEW").build();
+    assert_ne!(new.parts[0].id, old_id);
+    session.append(new, vec![]).unwrap();
+    session
+        .refresh_sources(&Lineage::new().current("doc", "2"))
+        .unwrap();
+    let body = String::from_utf8(session.render().unwrap().0.wire_body).unwrap();
+    assert!(body.contains("NEW") && !body.contains("SUMMARY"));
 }

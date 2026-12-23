@@ -41,7 +41,8 @@ use crate::l0::{
     RequiredReason, Retention, SecurityLabel, SourceUnit, TurnGroup, TurnPartNode, TurnPartRole,
 };
 use crate::l1::{CompileError, MeasureOracle, OmissionRecord};
-use crate::l2::{escape_marked_data, render_atom_payload, L2Layout, TailDelta, TailEntry};
+use crate::l2::{L2Layout, TailDelta, TailEntry};
+use crate::render::{escape_marked_data, render_atom_payload};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::borrow::Cow;
@@ -342,6 +343,25 @@ pub(crate) struct LineageState {
 impl LineageState {
     pub(crate) fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// The first turn index from `index` on whose generated part IDs (`t<index>-p1`, ...)
+    /// are not in use here. Compaction removes turns from the layout but not from lineage,
+    /// so a new part that took over an old ID would take over its sources too.
+    pub(crate) fn unused_turn_index(&self, index: u32) -> u32 {
+        let l = &self.declared;
+        let known = l
+            .items
+            .iter()
+            .flat_map(|(id, item)| std::iter::once(id).chain(&item.derived_from))
+            .chain(&l.invalidated)
+            .chain(&self.dropped);
+        known
+            .filter_map(|id| id.strip_prefix('t')?.split_once("-p"))
+            .filter(|(_, part)| part.parse::<u32>().is_ok())
+            .filter_map(|(turn, _)| turn.parse::<u32>().ok())
+            .map(|turn| turn.saturating_add(1))
+            .fold(index, u32::max)
     }
 
     fn describe<'a>(&self, ids: impl IntoIterator<Item = &'a String>) -> Vec<StaleItem> {
