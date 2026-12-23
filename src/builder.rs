@@ -43,10 +43,12 @@
 //! | `user` | `UserInput` | sender-supplied | history |
 //! | `assistant`, `tool_call`, `reasoning` | `UserInput` | sender-supplied | history |
 //! | `tool_result` | `ToolOutput` | tool-supplied | history |
+//!
+//! Every label above is `Internal` unless [`ContextBuilder::disclosure`] sets another tier.
 
 use crate::l0::{
-    validate_l0_input, AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, FactBlock,
-    FactStatus, InstructionRole, L0ContextInput, L0Error, OptionalZone, PriorityTier,
+    validate_l0_input, AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, DisclosureScope,
+    FactBlock, FactStatus, InstructionRole, L0ContextInput, L0Error, OptionalZone, PriorityTier,
     ProvenanceOrigin, ProviderTarget, RequestParams, RequiredReason, Retention, SecurityLabel,
     SourceUnit, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
 };
@@ -59,6 +61,7 @@ pub struct ContextBuilder {
     next_turn_index: u32,
     part_seq: u32,
     assistant_label: SecurityLabel,
+    disclosure: DisclosureScope,
 }
 
 impl ContextBuilder {
@@ -85,6 +88,15 @@ impl ContextBuilder {
             next_turn_index: 0,
             part_seq: 0,
             assistant_label: SecurityLabel::sender_supplied(AuthorityTier::UserInput),
+            disclosure: DisclosureScope::Internal,
+        }
+    }
+
+    /// The label the builder gives content it labels itself, with its disclosure tier.
+    fn labelled(&self, label: SecurityLabel) -> SecurityLabel {
+        SecurityLabel {
+            disclosure: self.disclosure,
+            ..label
         }
     }
 
@@ -148,6 +160,34 @@ impl ContextBuilder {
     /// the web.
     pub fn irreversible_actions(mut self, on: bool) -> Self {
         self.input.policy.irreversible_actions = on;
+        self
+    }
+
+    /// Adds a disclosure or provenance caveat (see [`crate::l0::Caveat`]).
+    pub fn caveat(mut self, caveat: crate::l0::Caveat) -> Self {
+        if !self.input.policy.disclosure_caveats.contains(&caveat) {
+            self.input.policy.disclosure_caveats.push(caveat);
+        }
+        self
+    }
+
+    /// Marks the recipient as a hired delegate outside the trust boundary. Pair it with
+    /// `Caveat::NoExternalContent` (private side) or `Caveat::DisclosableOnly` (outside
+    /// side); see [`AttemptPolicy::hired_delegation`].
+    pub fn hired_delegation(mut self, on: bool) -> Self {
+        self.input.policy.hired_delegation = on;
+        self
+    }
+
+    /// Disclosure tier of every unit and turn part the builder labels itself (default
+    /// `Internal`): `system`, `org_policy`, `playbook`, `fact`, `tool`, `memory`,
+    /// `retrieved`, `user`, `tool_result`, and assistant parts unless
+    /// [`Self::assistant_label`] is set later. Content given an explicit label keeps it.
+    /// Set `Public` for content that may go to a recipient outside the organization, for
+    /// example under `Caveat::DisclosableOnly`.
+    pub fn disclosure(mut self, scope: DisclosureScope) -> Self {
+        self.disclosure = scope;
+        self.assistant_label.disclosure = scope;
         self
     }
 
@@ -224,11 +264,12 @@ impl ContextBuilder {
         atom: ContentAtom,
     ) -> Self {
         let id = id.into();
+        let label = self.labelled(SecurityLabel::trusted(authority));
         self.unit(SourceUnit {
             display_name: id.clone(),
             id,
             authority,
-            label: SecurityLabel::trusted(authority),
+            label,
             retention: Retention::Required(reason),
             verifiable_claim: true,
             atom,
@@ -303,11 +344,12 @@ impl ContextBuilder {
         input_schema: serde_json::Value,
     ) -> Self {
         let name = name.into();
+        let label = self.labelled(SecurityLabel::trusted(AuthorityTier::SystemInstruction));
         self.unit(SourceUnit {
             id: format!("tool:{name}"),
             display_name: name.clone(),
             authority: AuthorityTier::SystemInstruction,
-            label: SecurityLabel::trusted(AuthorityTier::SystemInstruction),
+            label,
             retention: Retention::Required(RequiredReason::ToolCatalog),
             verifiable_claim: true,
             atom: ContentAtom::Text(String::new()),
@@ -362,6 +404,7 @@ impl ContextBuilder {
         priority: PriorityTier,
     ) -> Self {
         let id = id.into();
+        let label = self.labelled(label);
         let score_bp = match priority {
             PriorityTier::P0Critical => 9_000,
             PriorityTier::P1High => 7_000,
@@ -417,10 +460,8 @@ impl ContextBuilder {
 
     /// Starts a new turn with user text.
     pub fn user(self, text: impl Into<String>) -> Self {
-        self.user_with_label(
-            text,
-            SecurityLabel::sender_supplied(AuthorityTier::UserInput),
-        )
+        let label = self.labelled(SecurityLabel::sender_supplied(AuthorityTier::UserInput));
+        self.user_with_label(text, label)
     }
 
     /// Starts a new turn with user text under `label`.
@@ -498,13 +539,8 @@ impl ContextBuilder {
         content: impl Into<ContentAtom>,
         is_error: bool,
     ) -> Self {
-        self.tool_result_with_label(
-            call_id,
-            tool_name,
-            content,
-            is_error,
-            SecurityLabel::tool_output(),
-        )
+        let label = self.labelled(SecurityLabel::tool_output());
+        self.tool_result_with_label(call_id, tool_name, content, is_error, label)
     }
 
     /// Adds a tool result under `label` (for example [`SecurityLabel::external_web`] for a

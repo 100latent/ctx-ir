@@ -60,6 +60,31 @@ Rules of thumb:
   that tainted. The builder and importers leave it at bottom. Raise it only when a whole
   turn should be treated as tainted.
 
+## Sensitivity and privacy caveats
+
+Each label also carries a disclosure tier (`DisclosureScope`): `Public`, `Internal` (the
+builder's default), `TenantRestricted`, `Confidential` and `Secret`. Map your own
+classification onto it, and add caveats to the policy for who will read the request:
+
+| Need | Policy |
+|---|---|
+| Credentials, keys, anything whose digest matters | label it `Secret`; no policy ever admits it |
+| The recipient may only see what could be published | `Caveat::DisclosableOnly` (`Public` only) |
+| Cap sensitivity at some tier | `Caveat::MaxDisclosure(tier)` |
+| No content from outside your trust boundary | `Caveat::NoExternalContent` (excludes `OutsideSupplied` and `ExternalWeb`) |
+| Cap provenance at some origin | `Caveat::MaxProvenance(origin)` |
+| A hired model, vendor or contractor agent | `hired_delegation: true` plus one side: `NoExternalContent` (it gets private content) or `DisclosableOnly` (it gets outside content). Never `Confidential`, never both |
+
+Label content from a vendor, partner or hired agent `SecurityLabel::outside_supplied()`
+(provenance `OutsideSupplied`), and web content `external_web()`. With the builder, set
+`disclosure(DisclosureScope::Public)` when the content it labels itself may go outside
+the organization, and use `caveat(..)` and `hired_delegation(..)` for the policy.
+
+The rules hold for the whole attempt, not just at first compile: alternate forms,
+`append_delta`, `compact_turns` and every stored plan or layout are checked against them
+before lowering. If a compaction summary was written from more than the compacted turns,
+pass the label of what else it read to `compact_turns_with_sources`.
+
 ## Importing existing conversations
 
 `import::import_anthropic_messages` and `import::import_openai_chat` turn a stored message

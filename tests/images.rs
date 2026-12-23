@@ -193,6 +193,27 @@ fn web_images_are_admitted_when_no_irreversible_action_is_possible() {
     assert_eq!(content[2]["source"]["url"], WEB_URL);
 }
 
+/// An outside-supplied image is marked as data on every provider, like outside text.
+#[test]
+fn outside_supplied_images_keep_their_data_wrapper() {
+    for provider in PROVIDERS {
+        let input = base(provider)
+            .user("Check this.")
+            .user_image_with_label(
+                ContentAtom::image_base64("image/png", PNG_1X1).unwrap(),
+                SecurityLabel::outside_supplied(),
+            )
+            .build()
+            .unwrap();
+        let (v, body) = wire_of(&input).unwrap();
+        assert_eq!(images(provider, &v).len(), 1, "{provider:?}: {body}");
+        assert!(
+            body.contains("<retrieved-data") && body.contains("OutsideSupplied"),
+            "{provider:?}: image sent without its wrapper: {body}"
+        );
+    }
+}
+
 /// A stored layout whose history was edited to put pixels back into a redacted part is
 /// refused before lowering.
 #[test]
