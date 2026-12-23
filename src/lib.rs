@@ -18,6 +18,7 @@
 //! let input = L0ContextInput {
 //!     request_params: Default::default(),
 //!     context_profile: Default::default(),
+//!     opening_turn: None,
 //!     schema_version: 1,
 //!     tenant_id: "tenant-acme".into(),
 //!     execution_id: "exec-1".into(),
@@ -29,6 +30,7 @@
 //!         output_headroom: 4_096,
 //!         thinking_budget: 1_024,
 //!         durable_zone_quantum: 4_096,
+//!         instruction_role: Default::default(),
 //!     },
 //!     consumer: ConsumerProfile::AgentExecution,
 //!     policy: AttemptPolicy {

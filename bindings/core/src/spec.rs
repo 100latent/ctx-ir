@@ -5,8 +5,9 @@ use ctx_ir::{
     builder::ContextBuilder,
     import::{import_anthropic_messages, import_openai_chat, ImportLabels},
     l0::{
-        AttemptPolicy, AuthorityTier, ContentAtom, FactBlock, FactStatus, L0ContextInput,
-        PriorityTier, ProvenanceOrigin, ProviderTarget, SecurityLabel, TurnGroup,
+        AttemptPolicy, AuthorityTier, ContentAtom, DisclosureScope, FactBlock, FactStatus,
+        InstructionRole, L0ContextInput, PriorityTier, ProvenanceOrigin, ProviderTarget,
+        SecurityLabel, TurnGroup,
     },
     l2::TailDeltaInput,
     profile::ContextProfile,
@@ -37,6 +38,13 @@ pub(crate) struct ContextSpec {
     thinking_budget: Option<u32>,
     #[serde(default)]
     irreversible_actions: Option<bool>,
+    /// Disclosure tier of everything added without an explicit label.
+    #[serde(default)]
+    pub(crate) disclosure: Option<DisclosureScope>,
+    #[serde(default)]
+    instruction_role: Option<InstructionRole>,
+    #[serde(default)]
+    opening_turn: Option<String>,
     /// Fields of [`AttemptPolicy`] to change from its default.
     #[serde(default)]
     policy: Option<Value>,
@@ -236,15 +244,16 @@ impl Content {
 
 /// A preset name, or an object with `authority`, `provenance` and any other
 /// [`SecurityLabel`] fields to change from the preset constructor's defaults.
-fn label(spec: Value) -> Result<SecurityLabel, BindingError> {
+pub(crate) fn label(spec: Value) -> Result<SecurityLabel, BindingError> {
     if let Value::String(name) = &spec {
         return match name.as_str() {
             "external_web" => Ok(SecurityLabel::external_web()),
+            "outside_supplied" => Ok(SecurityLabel::outside_supplied()),
             "tool_output" => Ok(SecurityLabel::tool_output()),
             "user_input" => Ok(SecurityLabel::sender_supplied(AuthorityTier::UserInput)),
             "app_state" => Ok(SecurityLabel::trusted(AuthorityTier::MemoryItem)),
             _ => Err(BindingError::request(format!(
-                "unknown label `{name}`; use external_web, tool_output, user_input, app_state or a label object"
+                "unknown label `{name}`; use external_web, outside_supplied, tool_output, user_input, app_state or a label object"
             ))),
         };
     }
@@ -372,6 +381,9 @@ impl ContextSpec {
             max_output_tokens => max_output_tokens,
             thinking_budget => thinking_budget,
             irreversible_actions => irreversible_actions,
+            disclosure => disclosure,
+            instruction_role => instruction_role,
+            opening_turn => opening_turn,
             temperature => temperature,
             top_p => top_p,
             stop_sequences => stop_sequences,
@@ -398,9 +410,16 @@ impl ContextSpec {
 }
 
 /// Builds history turns with the builder's labels, numbered from `first_index`.
-pub(crate) fn turns(ops: Vec<HistoryOp>, first_index: u32) -> Result<Vec<TurnGroup>, BindingError> {
+pub(crate) fn turns(
+    ops: Vec<HistoryOp>,
+    first_index: u32,
+    disclosure: Option<DisclosureScope>,
+) -> Result<Vec<TurnGroup>, BindingError> {
     // The provider and model are unused: only the history is taken from this builder.
     let mut b = ContextBuilder::new(ProviderTarget::Anthropic, "");
+    if let Some(scope) = disclosure {
+        b = b.disclosure(scope);
+    }
     for op in ops {
         b = op.apply(b)?;
     }

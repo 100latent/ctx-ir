@@ -154,6 +154,31 @@ test("token scale carries through the loop", () => {
   const [plain, scaled] = [agent().compile(), agent().compile({ tokenScale })];
   const next = (c: typeof plain) => c.layout.append(new Turn().user("ok")).measuredTokens;
   assert.ok(next(scaled) > next(plain));
+  const rescaled = plain.layout.withTokenScale(tokenScale).append(new Turn().user("ok"));
+  assert.equal(rescaled.measuredTokens, next(scaled));
+});
+
+test("disclosure holds for the whole conversation", () => {
+  const policy = { hired_delegation: true, disclosure_caveats: ["DisclosableOnly"] };
+  const refused = (run: () => unknown) =>
+    assert.throws(run, (e) => e instanceof CtxIrError && e.kind === "policy");
+  refused(() => agent({ policy }).compile());
+  const second = agent({ policy, disclosure: "Public" })
+    .compile()
+    .layout.append(new Turn().assistant("Shipped.").user("Thanks"));
+  assert.match(second.layout.compact(1, "s", "Asked.").body, /Asked\./);
+  refused(() => second.layout.compact(1, "s", "Asked.", { sources: ["app_state"] }));
+});
+
+test("open model settings", () => {
+  const { body } = new ContextBuilder("OpenAI", "qwen-3.5", {
+    instructionRole: "System",
+    openingTurn: "Begin.",
+  })
+    .system("sys", "Write a haiku.")
+    .compile();
+  const roles = JSON.parse(body).messages.map((m: { role: string }) => m.role);
+  assert.deepEqual(roles, ["system", "user"]);
 });
 
 test("the web entry point loads from bytes, a module or a response", async () => {

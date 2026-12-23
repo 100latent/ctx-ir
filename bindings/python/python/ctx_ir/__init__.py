@@ -46,14 +46,17 @@ __all__ = [
 
 Provider = Literal["Anthropic", "OpenAI", "OpenAiResponses", "Gemini"]
 Priority = Literal["P0Critical", "P1High", "P2Normal", "P3Low"]
-Provenance = Literal["TrustedDeterministic", "SenderSupplied", "ToolSupplied", "ExternalWeb"]
+Provenance = Literal["TrustedDeterministic", "SenderSupplied", "ToolSupplied", "OutsideSupplied", "ExternalWeb"]
+Disclosure = Literal["Public", "Internal", "TenantRestricted", "Confidential", "Secret"]
 FactStatus = Literal["Verified", "Disputed", "Provisional"]
 
 Label = Union[
-    Literal["external_web", "tool_output", "user_input", "app_state"], Mapping[str, Any]
+    Literal["external_web", "outside_supplied", "tool_output", "user_input", "app_state"],
+    Mapping[str, Any],
 ]
 """Where content came from: a preset, or a mapping with at least ``authority`` and
-``provenance`` (fields of the Rust ``SecurityLabel``)."""
+``provenance`` (fields of the Rust ``SecurityLabel``). Both forms are ``Internal`` unless
+the mapping sets ``disclosure``."""
 
 ImageMime = Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
 
@@ -220,6 +223,9 @@ class ContextBuilder(Turn):
         thinking_budget: int | None = None,
         irreversible_actions: bool | None = None,
         policy: Mapping[str, Any] | None = None,
+        disclosure: Disclosure | None = None,
+        instruction_role: Literal["Developer", "System"] | None = None,
+        opening_turn: str | None = None,
         context_profile: Literal["standard", "two_segment"] | Mapping[str, Any] | None = None,
         temperature: float | None = None,
         top_p: float | None = None,
@@ -228,7 +234,11 @@ class ContextBuilder(Turn):
     ) -> None:
         """``irreversible_actions=True`` redacts web content. Set it for any run that can
         spend money, send messages or change data. ``policy`` changes other fields of the
-        Rust ``AttemptPolicy``; a field it does not have is an error."""
+        Rust ``AttemptPolicy``; a field it does not have is an error. ``disclosure`` is the
+        sensitivity of everything added without a label (``Internal`` by default), here and
+        in later turns; imported messages keep ``Internal``. Use ``instruction_role="System"``
+        for OpenAI-compatible servers that run open models. ``opening_turn`` is sent as the
+        user message when there is no conversation."""
         super().__init__()
         self._units: list[dict[str, Any]] = []
         self._settings: dict[str, Any] = {
@@ -243,6 +253,9 @@ class ContextBuilder(Turn):
             "thinking_budget": thinking_budget,
             "irreversible_actions": irreversible_actions,
             "policy": policy,
+            "disclosure": disclosure,
+            "instruction_role": instruction_role,
+            "opening_turn": opening_turn,
             "context_profile": context_profile,
             "temperature": temperature,
             "top_p": top_p,
@@ -299,9 +312,7 @@ class ContextBuilder(Turn):
         """Compiles the request. ``token_scale`` corrects the token estimate, in
         thousandths; see :func:`calibration_permille`. The layout keeps using it."""
         context = {**self._settings, "units": self._units, "history": self._history}
-        return Compiled._from(
-            _call("compile", context=context, token_scale=token_scale), token_scale
-        )
+        return Compiled._from(_call("compile", context=context, token_scale=token_scale))
 
 
 @dataclass(frozen=True)
@@ -310,16 +321,20 @@ class Layout:
     you can write: ctx-ir detects damage, not forgery."""
 
     _json: str
-    token_scale: int | None = None
 
     def to_json(self) -> str:
         """The layout as JSON text. Store the text itself; do not parse and re-write it."""
         return self._json
 
     @classmethod
-    def from_json(cls, text: str, *, token_scale: int | None = None) -> Layout:
+    def from_json(cls, text: str) -> Layout:
         """A layout from :meth:`to_json`. It is checked when it is next used."""
-        return cls(text, token_scale)
+        return cls(text)
+
+    def with_token_scale(self, token_scale: int) -> Layout:
+        """This layout with a new token scale, once billing shows the estimate is off. See
+        :func:`calibration_permille`."""
+        return Layout(_call("set_token_scale", layout=self._json, token_scale=token_scale))
 
     def append(self, turn: Turn | None = None, *, deltas: Sequence[Delta] = ()) -> Compiled:
         """Adds turns, then deltas, leaving the cached prefix untouched. Raises a
@@ -335,15 +350,23 @@ class Layout:
         )
 
     def compact(
-        self, turns: int, summary_id: str, summary: str, *, facts: Sequence[Fact] = ()
+        self,
+        turns: int,
+        summary_id: str,
+        summary: str,
+        *,
+        facts: Sequence[Fact] = (),
+        sources: Sequence[Label] = (),
     ) -> Compiled:
         """Replaces the oldest ``turns`` turns with a summary you wrote. The summary
-        inherits the taint of what it replaces."""
+        inherits the taint of what it replaces. If its author also read anything else, such as
+        dropped content, pass the labels of that as ``sources``."""
         return self._next(
             "compact",
             turns=turns,
             summary_id=summary_id,
             summary=summary,
+            sources=sources,
             facts=[{"id": f.id, "statement": f.statement, "status": f.status} for f in facts],
         )
 
@@ -352,8 +375,7 @@ class Layout:
         return self._next("lower")
 
     def _next(self, name: str, **arguments: Any) -> Compiled:
-        result = _call(name, layout=self._json, token_scale=self.token_scale, **arguments)
-        return Compiled._from(result, self.token_scale)
+        return Compiled._from(_call(name, layout=self._json, **arguments))
 
 
 @dataclass(frozen=True)
@@ -377,12 +399,12 @@ class Compiled:
     """IDs of deltas the policy left out."""
 
     @classmethod
-    def _from(cls, result: dict[str, Any], token_scale: int | None) -> Compiled:
+    def _from(cls, result: dict[str, Any]) -> Compiled:
         return cls(
             body=result["body"].encode("utf-8"),
             digest=result["digest"],
             measured_tokens=result["measured_tokens"],
-            layout=Layout(result["layout"], token_scale),
+            layout=Layout(result["layout"]),
             cache=result["cache"],
             receipt=result["receipt"],
             omitted_deltas=result["omitted_deltas"],

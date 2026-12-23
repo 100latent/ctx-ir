@@ -1,8 +1,8 @@
 //! JSON facade over `ctx-ir`, shared by the Python and TypeScript bindings.
 //!
 //! [`handle`] takes one JSON request and returns one JSON response. It holds no state: a
-//! layout leaves as an opaque JSON string and is passed back to add the next turn, and
-//! ctx-ir verifies it each time. The host languages only record what the caller asked for;
+//! layout leaves as an opaque JSON string ([`StoredLayout`]) and is passed back to add the
+//! next turn, and ctx-ir verifies it each time. The host languages only record what the caller asked for;
 //! every default label, limit and check comes from the Rust [`ContextBuilder`], so the
 //! bindings cannot drift from the library.
 //!
@@ -14,9 +14,9 @@ mod spec;
 use ctx_ir::{
     compile,
     import::ImportError,
-    l0::{AuthorityTier, L0Error, SecurityLabel, TargetModelSpec},
+    l0::{AuthorityTier, DisclosureScope, L0Error, SecurityLabel, TargetModelSpec},
     l1::{CompileError, FramingAwareOracle},
-    l2::{append_delta, compact_turns, FactSegmentInput, L2Layout},
+    l2::{append_delta, compact_turns_with_sources, FactSegmentInput, L2Layout},
     l3::{compile_l2_to_l3_checked, measure_artifact, L3Error, L3WireArtifact},
     media::MediaError,
     receipt::{explain_cache, CacheFingerprint, CompilationReceipt},
@@ -80,7 +80,8 @@ impl From<CompileError> for BindingError {
     fn from(e: CompileError) -> Self {
         let kind = match &e {
             CompileError::InvalidL0(_) | CompileError::InvalidAlternateForm { .. } => "input",
-            CompileError::RequiredRefusedByPolicy { .. } => "policy",
+            CompileError::RequiredRefusedByPolicy { .. }
+            | CompileError::AttemptRefusedByPolicy(_) => "policy",
             // Layouts are verified before use, which leaves an over-budget tail as the only
             // way `append_delta` raises DeltaError.
             CompileError::HeadroomExceedsWindow { .. }
@@ -128,8 +129,6 @@ enum Request {
         ops: Vec<HistoryOp>,
         #[serde(default)]
         deltas: Vec<DeltaSpec>,
-        #[serde(default)]
-        token_scale: Option<u32>,
     },
     /// Replace the oldest turns with a summary.
     Compact {
@@ -137,16 +136,20 @@ enum Request {
         turns: usize,
         summary_id: String,
         summary: String,
+        /// Labels of whatever the summarizer read beyond the compacted turns.
+        #[serde(default)]
+        sources: Vec<Value>,
         #[serde(default)]
         facts: Vec<FactSpec>,
-        #[serde(default)]
-        token_scale: Option<u32>,
     },
     /// Lower a stored layout again.
     Lower {
         layout: String,
-        #[serde(default)]
-        token_scale: Option<u32>,
+    },
+    /// Change the token scale a layout carries.
+    SetTokenScale {
+        layout: String,
+        token_scale: u32,
     },
     ExplainCache {
         previous: CacheFingerprint,
@@ -158,6 +161,48 @@ enum Request {
     },
 }
 
+/// A layout with the caller's settings that later calls need and `L2Layout` does not hold.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredLayout {
+    layout: L2Layout,
+    /// Correction to token estimates, in thousandths.
+    token_scale: Option<u32>,
+    /// Disclosure tier of content added without an explicit label.
+    disclosure: Option<DisclosureScope>,
+}
+
+impl StoredLayout {
+    fn parse(text: &str) -> Result<Self, BindingError> {
+        let stored: Self = serde_json::from_str(text)
+            .map_err(|e| BindingError::new("state", format!("not a ctx-ir layout: {e}")))?;
+        // Checked here as well as in ctx-ir, so a damaged layout always reports `state`.
+        stored
+            .layout
+            .verify()
+            .map_err(|e| BindingError::new("state", e))?;
+        Ok(stored)
+    }
+
+    fn oracle(&self) -> Result<FramingAwareOracle, BindingError> {
+        oracle(self.layout.target_model(), self.token_scale)
+    }
+
+    fn lower(self, omitted_deltas: Vec<String>) -> Result<String, BindingError> {
+        let oracle = self.oracle()?;
+        let artifact = compile_l2_to_l3_checked(&self.layout, &oracle)?;
+        to_json(&Compiled {
+            measured_tokens: measure_artifact(&artifact, &oracle),
+            digest: artifact.whole_request_digest.clone(),
+            body: body_text(artifact)?,
+            layout: to_json(&self)?,
+            cache: CacheFingerprint::of(&self.layout)?,
+            receipt: None,
+            omitted_deltas,
+        })
+    }
+}
+
 /// A provider request and what is needed to continue from it.
 #[derive(Serialize)]
 struct Compiled {
@@ -165,7 +210,7 @@ struct Compiled {
     body: String,
     digest: String,
     measured_tokens: u32,
-    /// `L2Layout` JSON, kept as a string so no host JSON parser rewrites its numbers.
+    /// [`StoredLayout`] JSON, kept as a string so no host JSON parser rewrites its numbers.
     layout: String,
     cache: CacheFingerprint,
     /// Only a full compile has a receipt.
@@ -181,14 +226,20 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             context,
             token_scale,
         } => {
+            let disclosure = context.disclosure;
             let input = context.into_input()?;
             let oracle = oracle(&input.target_model, token_scale)?;
             let result = compile(&input, &oracle)?;
+            let stored = StoredLayout {
+                layout: result.layout,
+                token_scale,
+                disclosure,
+            };
             to_json(&Compiled {
                 body: body_text(result.artifact)?,
                 digest: result.receipt.whole_request_digest.clone(),
                 measured_tokens: result.receipt.measured_wire_tokens,
-                layout: to_json(&result.layout)?,
+                layout: to_json(&stored)?,
                 cache: result.receipt.cache.clone(),
                 receipt: Some(result.receipt),
                 omitted_deltas: Vec::new(),
@@ -198,17 +249,17 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             layout,
             ops,
             deltas,
-            token_scale,
         } => {
-            let mut layout = parse_layout(&layout)?;
-            let oracle = oracle(layout.target_model(), token_scale)?;
-            let first_index = layout
+            let mut stored = StoredLayout::parse(&layout)?;
+            let oracle = stored.oracle()?;
+            let first_index = stored
+                .layout
                 .zone5_history_and_deltas()
                 .turns()
                 .map(|t| t.turn_index + 1)
                 .max()
                 .unwrap_or(0);
-            let mut turns = spec::turns(ops, first_index)?;
+            let mut turns = spec::turns(ops, first_index, stored.disclosure)?;
             let deltas = deltas
                 .into_iter()
                 .map(DeltaSpec::into_input)
@@ -218,32 +269,50 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             }
             let last = turns.pop();
             for turn in turns {
-                layout = append_delta(&layout, Some(turn), Vec::new(), &oracle)?.0;
+                stored.layout = append_delta(&stored.layout, Some(turn), Vec::new(), &oracle)?.0;
             }
-            let (layout, report) = append_delta(&layout, last, deltas, &oracle)?;
-            lower(&layout, &oracle, report.omitted_deltas)
+            let (layout, report) = append_delta(&stored.layout, last, deltas, &oracle)?;
+            stored.layout = layout;
+            stored.lower(report.omitted_deltas)
         }
         Request::Compact {
             layout,
             turns,
             summary_id,
             summary,
+            sources,
             facts,
-            token_scale,
         } => {
-            let layout = parse_layout(&layout)?;
-            let oracle = oracle(layout.target_model(), token_scale)?;
-            let facts = facts.into_iter().map(fact_segment).collect();
-            let layout = compact_turns(&layout, turns, summary_id, summary, facts, &oracle)?;
-            lower(&layout, &oracle, Vec::new())
+            let mut stored = StoredLayout::parse(&layout)?;
+            let oracle = stored.oracle()?;
+            let mut read = SecurityLabel::bottom();
+            for source in sources {
+                read = read.join(&spec::label(source)?);
+            }
+            let facts = facts
+                .into_iter()
+                .map(|f| fact_segment(f, stored.disclosure))
+                .collect();
+            stored.layout = compact_turns_with_sources(
+                &stored.layout,
+                turns,
+                summary_id,
+                summary,
+                &read,
+                facts,
+                &oracle,
+            )?;
+            stored.lower(Vec::new())
         }
-        Request::Lower {
+        Request::Lower { layout } => StoredLayout::parse(&layout)?.lower(Vec::new()),
+        Request::SetTokenScale {
             layout,
             token_scale,
         } => {
-            let layout = parse_layout(&layout)?;
-            let oracle = oracle(layout.target_model(), token_scale)?;
-            lower(&layout, &oracle, Vec::new())
+            let mut stored = StoredLayout::parse(&layout)?;
+            stored.token_scale = Some(token_scale);
+            stored.oracle()?; // refuses an invalid scale
+            to_json(&to_json(&stored)?)
         }
         Request::ExplainCache { previous, next } => {
             let explanation = explain_cache(&previous, &next);
@@ -283,39 +352,18 @@ fn oracle(
     }
 }
 
-fn lower(
-    layout: &L2Layout,
-    oracle: &FramingAwareOracle,
-    omitted_deltas: Vec<String>,
-) -> Result<String, BindingError> {
-    let artifact = compile_l2_to_l3_checked(layout, oracle)?;
-    to_json(&Compiled {
-        measured_tokens: measure_artifact(&artifact, oracle),
-        digest: artifact.whole_request_digest.clone(),
-        body: body_text(artifact)?,
-        layout: to_json(layout)?,
-        cache: CacheFingerprint::of(layout)?,
-        receipt: None,
-        omitted_deltas,
-    })
-}
-
-fn fact_segment(fact: FactSpec) -> FactSegmentInput {
+fn fact_segment(fact: FactSpec, disclosure: Option<DisclosureScope>) -> FactSegmentInput {
+    let mut label = SecurityLabel::trusted(AuthorityTier::AuthoritativeFact);
+    if let Some(scope) = disclosure {
+        label.disclosure = scope;
+    }
     FactSegmentInput {
         unit_id: fact.id.clone(),
         display_name: fact.id.clone(),
         fact: fact.into_block(),
-        label: SecurityLabel::trusted(AuthorityTier::AuthoritativeFact),
+        label,
         required: true,
     }
-}
-
-fn parse_layout(layout: &str) -> Result<L2Layout, BindingError> {
-    let layout: L2Layout = serde_json::from_str(layout)
-        .map_err(|e| BindingError::new("state", format!("not a ctx-ir layout: {e}")))?;
-    // Checked here as well as in ctx-ir, so a damaged layout always reports `state`.
-    layout.verify().map_err(|e| BindingError::new("state", e))?;
-    Ok(layout)
 }
 
 fn body_text(artifact: L3WireArtifact) -> Result<String, BindingError> {

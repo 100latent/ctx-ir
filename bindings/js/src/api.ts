@@ -10,17 +10,27 @@ export { CtxIrError, type ErrorKind } from "./core.js";
 
 export type Provider = "Anthropic" | "OpenAI" | "OpenAiResponses" | "Gemini";
 export type Priority = "P0Critical" | "P1High" | "P2Normal" | "P3Low";
-export type Provenance = "TrustedDeterministic" | "SenderSupplied" | "ToolSupplied" | "ExternalWeb";
+export type Provenance =
+  | "TrustedDeterministic"
+  | "SenderSupplied"
+  | "ToolSupplied"
+  | "OutsideSupplied"
+  | "ExternalWeb";
+export type Disclosure = "Public" | "Internal" | "TenantRestricted" | "Confidential" | "Secret";
 export type FactStatus = "Verified" | "Disputed" | "Provisional";
 export type ImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
 
-/** Where content came from: a preset, or fields of the Rust `SecurityLabel`. */
+/**
+ * Where content came from: a preset, or fields of the Rust `SecurityLabel`. Both forms are
+ * `Internal` unless the object sets `disclosure`.
+ */
 export type Label =
   | "external_web"
+  | "outside_supplied"
   | "tool_output"
   | "user_input"
   | "app_state"
-  | { authority: string; provenance: Provenance; [field: string]: unknown };
+  | { authority: string; provenance: Provenance; disclosure?: Disclosure; [field: string]: unknown };
 
 /** An image. Build one with `Image.fromBytes`, `Image.fromBase64` or `Image.fromUrl`. */
 export class Image {
@@ -177,6 +187,15 @@ export interface Settings {
   irreversibleActions?: boolean;
   /** Other fields of the Rust `AttemptPolicy`. A field it does not have is an error. */
   policy?: Record<string, unknown>;
+  /**
+   * Sensitivity of everything added without a label (`Internal` by default), here and in
+   * later turns. Imported messages keep `Internal`.
+   */
+  disclosure?: Disclosure;
+  /** Use `"System"` for OpenAI-compatible servers that run open models. */
+  instructionRole?: "Developer" | "System";
+  /** Sent as the user message when there is no conversation. */
+  openingTurn?: string;
   contextProfile?: "standard" | "two_segment" | Record<string, unknown>;
   temperature?: number;
   topP?: number;
@@ -250,10 +269,7 @@ export class ContextBuilder extends Turn {
    */
   compile(options: { tokenScale?: number } = {}): Compiled {
     const context = { ...this.settings, units: this.units, history: this.history };
-    return toCompiled(
-      call("compile", { context, token_scale: options.tokenScale }),
-      options.tokenScale,
-    );
+    return toCompiled(call("compile", { context, token_scale: options.tokenScale }));
   }
 }
 
@@ -263,11 +279,9 @@ export class ContextBuilder extends Turn {
  */
 export class Layout {
   readonly #json: string;
-  readonly tokenScale: number | undefined;
 
-  private constructor(json: string, tokenScale?: number) {
+  private constructor(json: string) {
     this.#json = json;
-    this.tokenScale = tokenScale;
   }
 
   /** The layout as JSON text. Store the text itself; do not parse and re-write it. */
@@ -276,8 +290,16 @@ export class Layout {
   }
 
   /** A layout from `toJson`. It is checked when it is next used. */
-  static fromJson(json: string, options: { tokenScale?: number | undefined } = {}): Layout {
-    return new Layout(json, options.tokenScale);
+  static fromJson(json: string): Layout {
+    return new Layout(json);
+  }
+
+  /**
+   * This layout with a new token scale, once billing shows the estimate is off. See
+   * `calibrationPermille`.
+   */
+  withTokenScale(tokenScale: number): Layout {
+    return new Layout(call("set_token_scale", { layout: this.#json, token_scale: tokenScale }));
   }
 
   /**
@@ -296,18 +318,20 @@ export class Layout {
 
   /**
    * Replaces the oldest `turns` turns with a summary you wrote. The summary inherits the
-   * taint of what it replaces.
+   * taint of what it replaces. If its author also read anything else, such as dropped
+   * content, pass the labels of that as `sources`.
    */
   compact(
     turns: number,
     summaryId: string,
     summary: string,
-    options: { facts?: readonly Fact[] } = {},
+    options: { facts?: readonly Fact[]; sources?: readonly Label[] } = {},
   ): Compiled {
     return this.#next("compact", {
       turns,
       summary_id: summaryId,
       summary,
+      sources: options.sources,
       facts: options.facts?.map((f) => ({ status: "Verified", ...f })),
     });
   }
@@ -318,8 +342,7 @@ export class Layout {
   }
 
   #next(name: string, args: object): Compiled {
-    const request = { layout: this.#json, token_scale: this.tokenScale, ...args };
-    return toCompiled(call(name, request), this.tokenScale);
+    return toCompiled(call(name, { layout: this.#json, ...args }));
   }
 }
 
@@ -373,12 +396,12 @@ interface WireCompiled {
   omitted_deltas: string[];
 }
 
-function toCompiled(result: WireCompiled, tokenScale: number | undefined): Compiled {
+function toCompiled(result: WireCompiled): Compiled {
   return {
     body: result.body,
     digest: result.digest,
     measuredTokens: result.measured_tokens,
-    layout: Layout.fromJson(result.layout, { tokenScale }),
+    layout: Layout.fromJson(result.layout),
     cache: result.cache,
     receipt: result.receipt,
     omittedDeltas: result.omitted_deltas,

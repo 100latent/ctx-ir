@@ -14,6 +14,35 @@ pub enum ProviderTarget {
     Gemini,
 }
 
+/// The message role that carries trusted instructions (Zones 1-3) on the OpenAI wire
+/// formats (Chat Completions and Responses). Anthropic and Gemini have one dedicated
+/// instruction field each, so this setting does not apply to them.
+///
+/// OpenAI's own API takes either role. Servers that speak the OpenAI format for other
+/// models (vLLM, SGLang, llama.cpp, gateways in front of them) render the messages
+/// through the model's chat template, and most templates know only `system`: Qwen and
+/// GLM templates skip a `developer` message without an error, and Gemma, Mistral and
+/// Qwen 3.5+ templates accept `system` only as the first message. Choose
+/// [`InstructionRole::System`] for those servers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum InstructionRole {
+    /// One `developer` message per trusted block, each its own envelope slot. OpenAI's
+    /// recommended role for its own models; the default.
+    #[default]
+    Developer,
+    /// A single leading `system` message holding every trusted block, separated by a
+    /// blank line, as one envelope slot. Works with chat templates that require the
+    /// system message to come first and to appear at most once.
+    System,
+}
+
+impl InstructionRole {
+    /// True for the default, [`InstructionRole::Developer`].
+    pub fn is_default(&self) -> bool {
+        *self == Self::Developer
+    }
+}
+
 /// Target model capacity and token-headroom configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetModelSpec {
@@ -24,6 +53,10 @@ pub struct TargetModelSpec {
     pub output_headroom: u32,
     pub thinking_budget: u32,
     pub durable_zone_quantum: u32,
+    /// Role of the trusted instruction messages on the OpenAI wire formats
+    /// (default [`InstructionRole::Developer`]). Ignored for Anthropic and Gemini.
+    #[serde(default, skip_serializing_if = "InstructionRole::is_default")]
+    pub instruction_role: InstructionRole,
 }
 
 /// Trust/authority tier of a source unit.
@@ -56,24 +89,87 @@ impl AuthorityTier {
     ];
 }
 
-/// Confidentiality / disclosure tier.
-/// Ordered from least restrictive (`Public`) to most restrictive (`Confidential`).
+/// Confidentiality / disclosure tier (sensitivity).
+/// Ordered from least restrictive (`Public`) to most restrictive (`Secret`).
+///
+/// - `Public`: may be shown to anyone, outside the organization included. The only tier
+///   [`Caveat::DisclosableOnly`] admits.
+/// - `Internal`: private to the organization.
+/// - `TenantRestricted`: limited to some people or teams inside the tenant.
+/// - `Confidential`: the most sensitive content a model may still see, such as personal
+///   data. Never given to a hired delegate (see [`AttemptPolicy::hired_delegation`]).
+/// - `Secret`: never reaches any model under any policy, in any form: not in full, not
+///   as a redacted projection, a digest or an alternate form, and not through compaction
+///   or an incremental delta. Use it for credentials, keys and anything else whose mere
+///   digest could matter. An optional `Secret` unit or delta is omitted; a required unit,
+///   a history part or a compaction summary carrying `Secret` refuses the compile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum DisclosureScope {
     Public,
     Internal,
     TenantRestricted,
     Confidential,
+    Secret,
+}
+
+impl DisclosureScope {
+    /// Every tier, in lattice order.
+    pub const ALL: [DisclosureScope; 5] = [
+        DisclosureScope::Public,
+        DisclosureScope::Internal,
+        DisclosureScope::TenantRestricted,
+        DisclosureScope::Confidential,
+        DisclosureScope::Secret,
+    ];
+
+    /// True above `Public`: content that must not leave the organization.
+    pub fn is_private(self) -> bool {
+        self > DisclosureScope::Public
+    }
 }
 
 /// Origin class for information-flow provenance tracking.
 /// Ordered from cleanest (`TrustedDeterministic`) to most tainted (`ExternalWeb`).
+///
+/// - `TrustedDeterministic`: produced by the application itself.
+/// - `SenderSupplied`: typed by the person the application serves.
+/// - `ToolSupplied`: output of the application's own tools.
+/// - `OutsideSupplied`: supplied by a party outside the application's trust boundary
+///   that is not the open web, such as a vendor, partner, contractor or hired agent, or a
+///   document one of them uploaded.
+/// - `ExternalWeb`: fetched from the open web or another untrusted source.
+///
+/// `OutsideSupplied` and `ExternalWeb` are *outside* content (see [`Self::is_outside`]):
+/// [`Caveat::NoExternalContent`] excludes both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ProvenanceOrigin {
     TrustedDeterministic,
     SenderSupplied,
     ToolSupplied,
+    OutsideSupplied,
     ExternalWeb,
+}
+
+impl ProvenanceOrigin {
+    /// Every origin, in lattice order.
+    pub const ALL: [ProvenanceOrigin; 5] = [
+        ProvenanceOrigin::TrustedDeterministic,
+        ProvenanceOrigin::SenderSupplied,
+        ProvenanceOrigin::ToolSupplied,
+        ProvenanceOrigin::OutsideSupplied,
+        ProvenanceOrigin::ExternalWeb,
+    ];
+
+    /// True for content from outside the trust boundary (`OutsideSupplied`, `ExternalWeb`).
+    pub fn is_outside(self) -> bool {
+        self >= ProvenanceOrigin::OutsideSupplied
+    }
+
+    /// True for content rendered as data in a `<retrieved-data>` wrapper rather than as
+    /// plain text: tool output and outside content.
+    pub fn is_wrapped_data(self) -> bool {
+        self >= ProvenanceOrigin::ToolSupplied
+    }
 }
 
 /// Key-destruction / cryptographic erasure scope.
@@ -139,6 +235,16 @@ impl SecurityLabel {
     /// A label for tool output.
     pub fn tool_output() -> Self {
         Self::with(AuthorityTier::ToolOutput, ProvenanceOrigin::ToolSupplied)
+    }
+
+    /// A label for content supplied by a party outside the trust boundary that is not the
+    /// open web (a vendor, partner or hired agent). [`Caveat::NoExternalContent`]
+    /// excludes it.
+    pub fn outside_supplied() -> Self {
+        Self::with(
+            AuthorityTier::ExternalObservation,
+            ProvenanceOrigin::OutsideSupplied,
+        )
     }
 
     /// A label for content fetched from the web or another untrusted source. Under
@@ -207,12 +313,25 @@ pub enum RiskTier {
     Critical,
 }
 
-/// Disclosure and content-admission caveats enforced at L0 -> L1.
+/// Disclosure and content-admission caveats.
+///
+/// A caveat holds for the whole attempt: every unit, history part, incremental delta,
+/// alternate form, compaction summary and reconciled fact is judged against it, and
+/// [`crate::l1::L1Plan::verify`] and [`crate::l2::L2Layout::verify`] judge stored plans
+/// and layouts again before they are lowered. A refused required item fails the
+/// compile; a refused optional item is omitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Caveat {
+    /// Admit only content that may leave the organization: `Public` only. Same as
+    /// `MaxDisclosure(Public)`.
     DisclosableOnly,
+    /// Admit no outside content: excludes `OutsideSupplied` and `ExternalWeb`
+    /// provenance. Same as `MaxProvenance(ToolSupplied)`.
     NoExternalContent,
+    /// Admit only content at or below this disclosure tier.
     MaxDisclosure(DisclosureScope),
+    /// Admit only content at or below this provenance origin.
+    MaxProvenance(ProvenanceOrigin),
 }
 
 /// Security and evaluation policy governing a compilation attempt.
@@ -222,7 +341,60 @@ pub struct AttemptPolicy {
     pub risk_level: RiskTier,
     pub disclosure_caveats: Vec<Caveat>,
     pub blind_evaluation: bool,
+    /// The request goes to a recipient outside the trust boundary (a hired model, vendor
+    /// or contractor agent). Such a recipient is never given `Confidential` content, and
+    /// may be given private content (above `Public`) or outside content, never both: an
+    /// outside party's text must not steer a model that also holds private data. The
+    /// policy must choose the side up front with a caveat: `NoExternalContent` (or a
+    /// `MaxProvenance` below `OutsideSupplied`) for the private side, or
+    /// `DisclosableOnly` (or `MaxDisclosure(Public)`) for the outside side. A hired
+    /// policy that chooses neither is rejected by [`validate_policy`].
     pub hired_delegation: bool,
+}
+
+impl AttemptPolicy {
+    /// The highest disclosure tier any caveat admits (`Confidential` when uncapped;
+    /// `Secret` is never admitted).
+    pub fn disclosure_ceiling(&self) -> DisclosureScope {
+        let mut ceiling = DisclosureScope::Confidential;
+        for c in &self.disclosure_caveats {
+            match c {
+                Caveat::DisclosableOnly => ceiling = ceiling.min(DisclosureScope::Public),
+                Caveat::MaxDisclosure(cap) => ceiling = ceiling.min(*cap),
+                Caveat::NoExternalContent | Caveat::MaxProvenance(_) => {}
+            }
+        }
+        if self.hired_delegation {
+            ceiling = ceiling.min(DisclosureScope::TenantRestricted);
+        }
+        ceiling
+    }
+
+    /// The most tainted provenance any caveat admits (`ExternalWeb` when uncapped).
+    pub fn provenance_ceiling(&self) -> ProvenanceOrigin {
+        let mut ceiling = ProvenanceOrigin::ExternalWeb;
+        for c in &self.disclosure_caveats {
+            match c {
+                Caveat::NoExternalContent => ceiling = ceiling.min(ProvenanceOrigin::ToolSupplied),
+                Caveat::MaxProvenance(cap) => ceiling = ceiling.min(*cap),
+                Caveat::DisclosableOnly | Caveat::MaxDisclosure(_) => {}
+            }
+        }
+        ceiling
+    }
+}
+
+/// Checks that a policy is coherent. Today that means a hired delegation chooses a side:
+/// its caveats must exclude either all private content (above `Public`) or all outside
+/// content (see [`AttemptPolicy::hired_delegation`]). [`validate_l0_input`] runs this.
+pub fn validate_policy(policy: &AttemptPolicy) -> Result<(), L0Error> {
+    if policy.hired_delegation
+        && policy.disclosure_ceiling().is_private()
+        && policy.provenance_ceiling().is_outside()
+    {
+        return Err(L0Error::HiredDelegationSideUnchosen);
+    }
+    Ok(())
 }
 
 /// Consumer profile for compilation.
@@ -470,6 +642,15 @@ pub struct L0ContextInput {
         skip_serializing_if = "crate::profile::ContextProfile::is_standard"
     )]
     pub context_profile: crate::profile::ContextProfile,
+    /// A trusted user message to send when the request would otherwise hold no
+    /// conversation: no Zone 4 data and no Zone 5 history, only instructions, facts and
+    /// tools. Every provider needs a user turn to answer (Anthropic and Gemini reject a
+    /// request without one; many open-model chat templates raise an error or drop the
+    /// system prompt), so without this such a request fails with
+    /// `L3Error::EmptyConversation`. Not sent when the request holds any conversation.
+    /// Counted in the fixed overhead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_turn: Option<String>,
 }
 
 impl TargetModelSpec {
@@ -485,6 +666,7 @@ impl TargetModelSpec {
             output_headroom: 4_096,
             thinking_budget: 0,
             durable_zone_quantum: 4_096,
+            instruction_role: InstructionRole::Developer,
         }
     }
 }
@@ -579,6 +761,12 @@ pub enum L0Error {
         id: String,
         detail: String,
     },
+    /// `opening_turn` is set but empty or whitespace, which providers reject as a user
+    /// message.
+    BlankOpeningTurn,
+    /// A hired-delegation policy admits both private and outside content; it must
+    /// exclude one of them (see [`AttemptPolicy::hired_delegation`]).
+    HiredDelegationSideUnchosen,
 }
 
 impl fmt::Display for L0Error {
@@ -609,6 +797,13 @@ impl fmt::Display for L0Error {
                 write!(f, "turn {turn_index} has no parts")
             }
             Self::InvalidMedia { id, detail } => write!(f, "image in '{id}': {detail}"),
+            Self::BlankOpeningTurn => write!(f, "opening_turn is empty or whitespace"),
+            Self::HiredDelegationSideUnchosen => write!(
+                f,
+                "hired delegation must exclude either private content (DisclosableOnly or \
+                 MaxDisclosure(Public)) or outside content (NoExternalContent or a \
+                 MaxProvenance below OutsideSupplied)"
+            ),
         }
     }
 }
@@ -638,9 +833,19 @@ pub fn canonical_atom_digest(atom: &ContentAtom) -> Result<String, L0Error> {
 
 /// Validates structural L0 invariants:
 /// - unique unit IDs
+/// - a coherent policy ([`validate_policy`])
 /// - consistent `unit.authority == unit.label.authority`
-/// - strict ordered 1:1 tool exchanges with globally unique `call_id`s across `history`.
+/// - strict ordered 1:1 tool exchanges with globally unique `call_id`s across `history`
+/// - a non-blank `opening_turn` when one is set.
 pub fn validate_l0_input(input: &L0ContextInput) -> Result<(), L0Error> {
+    if input
+        .opening_turn
+        .as_deref()
+        .is_some_and(|t| t.trim().is_empty())
+    {
+        return Err(L0Error::BlankOpeningTurn);
+    }
+    validate_policy(&input.policy)?;
     let mut seen_units = HashSet::new();
     for unit in &input.units {
         if !seen_units.insert(unit.id.as_str()) {

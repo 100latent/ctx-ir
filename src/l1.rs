@@ -2,14 +2,14 @@
 //! water-filling across 4 independent slots, and narrow boxes-and-glue for non-verifiable spans.
 
 use crate::ifc::{
-    evaluate_ifc, is_redacted_atom, is_redacted_json, project_atom, project_turn_group, AtomClass,
-    IfcDecision, IfcRefusalReason, OmissionReason, RetentionClass,
+    check_attempt_taint, evaluate_ifc, is_redacted_atom, is_redacted_json, project_atom,
+    project_turn_group, AtomClass, IfcDecision, IfcRefusalReason, OmissionReason, RetentionClass,
 };
 use crate::l0::{
-    canonical_atom_digest, canonicalize_json_value, validate_l0_input, AlternateForm,
-    AttemptPolicy, AuthorityTier, ContentAtom, L0ContextInput, L0Error, OptionalZone, PriorityTier,
-    ProvenanceOrigin, RepresentationForm, Retention, SecurityLabel, SourceUnit, TargetModelSpec,
-    ToolDefinition, TurnGroup, TurnPartRole,
+    canonical_atom_digest, canonicalize_json_value, validate_l0_input, validate_policy,
+    AlternateForm, AttemptPolicy, AuthorityTier, ContentAtom, L0ContextInput, L0Error,
+    OptionalZone, PriorityTier, ProvenanceOrigin, RepresentationForm, Retention, SecurityLabel,
+    SourceUnit, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartRole,
 };
 use crate::l0::{ProviderTarget, RequestParams};
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,9 @@ pub enum CompileError {
     /// A plan or layout (typically one loaded from storage) is not consistent with the
     /// policy and labels it carries.
     InconsistentState(String),
+    /// The attempt as a whole breaks a policy rule that each item met on its own (see
+    /// [`crate::ifc::check_attempt_taint`]).
+    AttemptRefusedByPolicy(IfcRefusalReason),
 }
 
 impl fmt::Display for CompileError {
@@ -79,6 +82,9 @@ impl fmt::Display for CompileError {
             Self::DeltaError(msg) => write!(f, "delta transition error: {msg}"),
             Self::CompactionError(msg) => write!(f, "compaction error: {msg}"),
             Self::InconsistentState(msg) => write!(f, "inconsistent plan or layout: {msg}"),
+            Self::AttemptRefusedByPolicy(reason) => {
+                write!(f, "attempt refused by IFC policy: {reason:?}")
+            }
         }
     }
 }
@@ -240,7 +246,7 @@ impl FramingAwareOracle {
 
     fn wrapper_tokens(&self) -> u64 {
         self.count(&format!(
-            "<retrieved-data id=\"{WRAPPER_ID_PLACEHOLDER}\" provenance=\"ExternalWeb\"></retrieved-data>"
+            "<retrieved-data id=\"{WRAPPER_ID_PLACEHOLDER}\" provenance=\"OutsideSupplied\"></retrieved-data>"
         ))
     }
 }
@@ -307,10 +313,7 @@ impl MeasureOracle for FramingAwareOracle {
                 Ok((payload, _)) => {
                     let wrapped = matches!(part.role, TurnPartRole::ToolResult { .. })
                         || (!matches!(part.role, TurnPartRole::AssistantReasoning { .. })
-                            && matches!(
-                                part.label.provenance,
-                                ProvenanceOrigin::ExternalWeb | ProvenanceOrigin::ToolSupplied
-                            ));
+                            && part.label.provenance.is_wrapped_data());
                     if wrapped {
                         self.count(&escape_marked_data(
                             &part.id,
@@ -424,6 +427,8 @@ pub struct L1Plan {
         skip_serializing_if = "crate::profile::ContextProfile::is_standard"
     )]
     pub(crate) context_profile: crate::profile::ContextProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) opening_turn: Option<String>,
 }
 
 /// Read access. The fields are private so a plan or layout can only come from the
@@ -440,6 +445,13 @@ impl L1Plan {
     /// or recompile from L0.
     pub fn verify(&self) -> Result<(), CompileError> {
         let bad = |msg: String| Err(CompileError::InconsistentState(msg));
+        if self
+            .opening_turn
+            .as_deref()
+            .is_some_and(|t| t.trim().is_empty())
+        {
+            return bad("opening_turn is empty or whitespace".into());
+        }
         let mut taint = SecurityLabel::bottom();
         for u in &self.admitted_units {
             if u.effective_tool.is_some()
@@ -524,6 +536,9 @@ impl L1Plan {
         if taint.join(&self.attempt_taint) != self.attempt_taint.normalized() {
             return bad("attempt_taint does not cover every admitted label".into());
         }
+        validate_policy(&self.policy)?;
+        check_attempt_taint(&self.policy, &self.attempt_taint)
+            .map_err(CompileError::AttemptRefusedByPolicy)?;
         Ok(())
     }
 
@@ -571,6 +586,12 @@ impl L1Plan {
         &self.context_profile
     }
 
+    /// The trusted user message sent when the request holds no conversation (see
+    /// [`crate::l0::L0ContextInput::opening_turn`]).
+    pub fn opening_turn(&self) -> Option<&str> {
+        self.opening_turn.as_deref()
+    }
+
     pub fn request_params(&self) -> &RequestParams {
         &self.request_params
     }
@@ -593,6 +614,7 @@ impl L1Plan {
 ///     output_headroom: 4_096,
 ///     thinking_budget: 1_024,
 ///     durable_zone_quantum: 4_096,
+///     instruction_role: Default::default(),
 /// };
 /// assert_eq!(compute_usable_budget(&spec)?, 26_880);
 /// # Ok::<(), ctx_ir::l1::CompileError>(())
@@ -785,9 +807,20 @@ pub fn compile_l0_to_l1(
         .iter()
         .filter(|u| u.tool_definition.is_some())
         .count();
+    // The opening turn is reserved whether or not it is sent: whether the conversation
+    // ends up empty is only known after budgeting.
+    let opening_turn_cost = input.opening_turn.as_ref().map_or(0, |text| {
+        oracle.measure_unit(
+            &ContentAtom::Text(text.clone()),
+            "opening_turn",
+            None,
+            ProvenanceOrigin::TrustedDeterministic,
+        )
+    });
     let fixed_overhead = oracle
         .measure_fixed_overhead(&input.target_model)
-        .saturating_add(oracle.measure_tool_catalog(&input.target_model, tool_count));
+        .saturating_add(oracle.measure_tool_catalog(&input.target_model, tool_count))
+        .saturating_add(opening_turn_cost);
 
     let mut attempt_taint = SecurityLabel::bottom();
     let mut mandatory_units = Vec::new();
@@ -1158,6 +1191,10 @@ pub fn compile_l0_to_l1(
     dropped_turns.sort_by_key(|o| o.score_bp);
     omissions.extend(dropped_turns);
 
+    // Every item was judged on its own above; judge the attempt as a whole too.
+    check_attempt_taint(&input.policy, &attempt_taint)
+        .map_err(CompileError::AttemptRefusedByPolicy)?;
+
     let optional_total_used =
         checked_sum_u32(optional_used_by_zone.into_iter()).unwrap_or(u32::MAX);
     let total_used = mandatory_total.saturating_add(optional_total_used);
@@ -1170,6 +1207,7 @@ pub fn compile_l0_to_l1(
         policy: input.policy.clone(),
         request_params: input.request_params.clone(),
         context_profile: input.context_profile.clone(),
+        opening_turn: input.opening_turn.clone(),
         attempt_taint,
         admitted_units,
         admitted_turns: kept_rev,
@@ -1200,6 +1238,17 @@ fn select_richest_fitting_alternate(
             AtomClass::from_atom(&alt.atom, cand.effective_tool.is_some()),
             RetentionClass::Optional,
         );
+        // An alternate is a degraded copy of the same content under the same label, so it
+        // gets the same verdict as the unit. Should a rule ever judge it differently, the
+        // alternate is skipped rather than passed through unprojected.
+        let same_verdict = matches!(
+            (decision, cand.redacted),
+            (IfcDecision::AdmitFull { .. }, false)
+                | (IfcDecision::AdmitRedactedProjection { .. }, true)
+        );
+        if !same_verdict {
+            continue;
+        }
         let projected = project_atom(&alt.atom, &cand.unit_id, &cand.display_name, decision);
         let cost = oracle.measure_unit(
             &projected,
@@ -1237,6 +1286,7 @@ mod tests {
             output_headroom: 4_000,
             thinking_budget: 2_000,
             durable_zone_quantum: 4_096,
+            instruction_role: Default::default(),
         }
     }
 
@@ -1304,6 +1354,7 @@ mod tests {
         let input = L0ContextInput {
             request_params: Default::default(),
             context_profile: Default::default(),
+            opening_turn: None,
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -1341,6 +1392,7 @@ mod tests {
         let input = L0ContextInput {
             request_params: Default::default(),
             context_profile: Default::default(),
+            opening_turn: None,
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -1489,6 +1541,7 @@ mod tests {
             let input = L0ContextInput {
                 request_params: Default::default(),
                 context_profile: Default::default(),
+                opening_turn: None,
                 schema_version: 1,
                 tenant_id: "t1".into(),
                 execution_id: "e1".into(),
@@ -1567,6 +1620,7 @@ mod tests {
         let input = L0ContextInput {
             request_params: Default::default(),
             context_profile: Default::default(),
+            opening_turn: None,
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),

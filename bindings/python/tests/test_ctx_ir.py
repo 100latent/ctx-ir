@@ -194,4 +194,33 @@ def test_token_scale_carries_through_the_loop():
     plain, scaled = agent().compile(), agent().compile(token_scale=scale)
     assert scaled.measured_tokens > plain.measured_tokens
     turn = Turn().user("ok")
-    assert scaled.layout.append(turn).measured_tokens > plain.layout.append(turn).measured_tokens
+    stored = Layout.from_json(scaled.layout.to_json())
+    assert stored.append(turn).measured_tokens > plain.layout.append(turn).measured_tokens
+    rescaled = plain.layout.with_token_scale(scale).append(turn)
+    assert rescaled.measured_tokens == stored.append(turn).measured_tokens
+    assert kind(lambda: plain.layout.with_token_scale(0)) == "request"
+
+
+def test_disclosure_holds_for_the_whole_conversation():
+    policy = {"hired_delegation": True, "disclosure_caveats": ["DisclosableOnly"]}
+    assert kind(agent(policy={"hired_delegation": True}).compile) == "input"
+    assert kind(agent(policy=policy).compile) == "policy"
+
+    first = agent(policy=policy, disclosure="Public").compile()
+    stored = Layout.from_json(first.layout.to_json())
+    second = stored.append(Turn().assistant("Shipped.").user("Thanks"))
+    fact = Fact("f", "Order 7 shipped.")
+    assert b"Order 7 shipped." in second.layout.compact(1, "s", "Asked.", facts=[fact]).body
+    private = Turn().user("x", label={"authority": "UserInput", "provenance": "SenderSupplied"})
+    assert kind(lambda: stored.append(private)) == "policy"
+    # A summary written from private material cannot carry it out.
+    sources = ["app_state"]
+    assert kind(lambda: second.layout.compact(1, "s", "Asked.", sources=sources)) == "policy"
+
+
+def test_open_model_settings():
+    brief = ContextBuilder(
+        "OpenAI", "qwen-3.5", instruction_role="System", opening_turn="Begin."
+    ).system("sys", "Write a haiku.")
+    messages = json.loads(brief.compile().body)["messages"]
+    assert [m["role"] for m in messages] == ["system", "user"]
