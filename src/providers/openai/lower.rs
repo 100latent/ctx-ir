@@ -2,11 +2,13 @@
 
 use crate::l0::{
     canonicalize_json_value, InstructionRole, ProvenanceOrigin, ProviderTarget, SecurityLabel,
-    TurnPartRole,
+    TargetModelSpec, TurnPartRole,
 };
 use crate::l2::{L2Layout, TailEntry};
 use crate::l3::{L3Error, L3WireArtifact};
+use crate::profile::TargetCapabilities;
 use crate::providers::wire::*;
+use crate::reasoning::ReasoningPlan;
 
 /// Top-level request keys the Chat Completions lowering writes itself; `RequestParams::extra` may
 /// not set them.
@@ -106,16 +108,22 @@ fn normalize_openai_tool_schema(schema: &serde_json::Value) -> serde_json::Value
     strip_cache_control_from_schema(schema)
 }
 
-fn openai_reasoning_effort(thinking_budget: u32) -> Option<&'static str> {
-    if thinking_budget == 0 {
-        None
-    } else if thinking_budget <= 2048 {
-        Some("low")
-    } else if thinking_budget <= 8192 {
-        Some("medium")
-    } else {
-        Some("high")
-    }
+/// The effort value to send, or `None` for the provider's default.
+fn openai_reasoning_effort(
+    target: &TargetModelSpec,
+    caps: &TargetCapabilities,
+) -> Result<Option<&'static str>, L3Error> {
+    Ok(match target.reasoning_plan() {
+        ReasoningPlan::ProviderDefault => None,
+        ReasoningPlan::Off => {
+            require_reasoning_off(target, caps)?;
+            Some("none")
+        }
+        ReasoningPlan::Effort(level) => Some(level.wire_name()),
+        ReasoningPlan::Budget(0..=2_048) => Some("low"),
+        ReasoningPlan::Budget(2_049..=8_192) => Some("medium"),
+        ReasoningPlan::Budget(_) => Some("high"),
+    })
 }
 
 /// Separator between trusted blocks joined into one `system` message.
@@ -522,7 +530,7 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
         )?;
     }
 
-    if let Some(effort) = openai_reasoning_effort(layout.target_model.thinking_budget) {
+    if let Some(effort) = openai_reasoning_effort(&layout.target_model, &caps)? {
         b.push_literal(&match mode {
             OpenAiWireMode::ChatCompletions => format!(",\"reasoning_effort\":\"{effort}\""),
             OpenAiWireMode::Responses => {

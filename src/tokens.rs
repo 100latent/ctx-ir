@@ -48,6 +48,7 @@ impl<T: TokenCounter + ?Sized> TokenCounter for Arc<T> {
 
 /// The tokenizer family a heuristic is tuned for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum TokenizerProfile {
     /// OpenAI `o200k`-family BPE (GPT-4o and later, the o-series, GPT-5 and later).
     OpenAi,
@@ -171,6 +172,7 @@ pub const OPAQUE_MIN_LEN: usize = 12;
 
 /// Deterministic run-based token estimator. See the [module docs](self).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct HeuristicCounter {
     pub params: HeuristicParams,
     name: &'static str,
@@ -366,6 +368,7 @@ impl TokenCounter for HeuristicCounter {
 /// The old estimate: one token per `bytes_per_token` bytes. Kept for comparison and for
 /// callers that relied on it.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct ByteRatioCounter {
     pub bytes_per_token: u32,
 }
@@ -388,6 +391,7 @@ impl TokenCounter for ByteRatioCounter {
 /// Scales another counter's counts, rounding up. Use it to correct an estimator from the
 /// `usage.input_tokens` a provider reports: see [`calibration_permille`].
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ScaledCounter {
     inner: Arc<dyn TokenCounter>,
     permille: u32,

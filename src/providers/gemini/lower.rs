@@ -5,6 +5,7 @@ use crate::l2::{L2Layout, TailEntry};
 use crate::l3::{L3Error, L3WireArtifact};
 use crate::media::MediaSource;
 use crate::providers::wire::*;
+use crate::reasoning::ReasoningPlan;
 
 /// Top-level request keys this lowering writes itself; `RequestParams::extra` may not set
 /// them.
@@ -262,10 +263,22 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
 
     b.push_literal(",\"generationConfig\":{\"maxOutputTokens\":");
     b.push_literal(&max_tokens.to_string());
-    if layout.target_model.thinking_budget > 0 {
-        b.push_literal(",\"thinkingConfig\":{\"thinkingBudget\":");
-        b.push_literal(&layout.target_model.thinking_budget.to_string());
-        b.push_literal("}");
+    match layout.target_model.reasoning_plan() {
+        ReasoningPlan::ProviderDefault => {}
+        ReasoningPlan::Off => {
+            require_reasoning_off(
+                &layout.target_model,
+                &layout.target_model.effective_capabilities(),
+            )?;
+            b.push_literal(",\"thinkingConfig\":{\"thinkingBudget\":0}");
+        }
+        ReasoningPlan::Effort(level) => b.push_literal(&format!(
+            ",\"thinkingConfig\":{{\"thinkingLevel\":\"{}\"}}",
+            level.wire_name()
+        )),
+        ReasoningPlan::Budget(tokens) => b.push_literal(&format!(
+            ",\"thinkingConfig\":{{\"thinkingBudget\":{tokens}}}"
+        )),
     }
     // Gemini sampling settings live inside `generationConfig`.
     emit_sampling_params(&mut b, &layout.request_params, &SAMPLING_KEYS)?;

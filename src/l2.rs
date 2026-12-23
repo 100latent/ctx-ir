@@ -22,6 +22,7 @@ pub use crate::render::{escape_marked_data, escape_xml_attr, escape_xml_text};
 /// Uses hashed tenant identity and excludes per-execution IDs so prompt-cache prefixes
 /// survive across runs for the same tenant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TenantIsolationHeader {
     pub tenant_hash: String,
     pub scope_digest: String,
@@ -29,6 +30,7 @@ pub struct TenantIsolationHeader {
 
 /// Zone 0: Attempt-frozen tool definition segment (`TrustedDeterministic` only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolSegment {
     pub unit_id: String,
     pub tool: ToolDefinition,
@@ -37,6 +39,7 @@ pub struct ToolSegment {
 
 /// Zone 1: Organization or tenant policy segment (`TrustedDeterministic` only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PolicySegment {
     pub unit_id: String,
     pub display_name: String,
@@ -46,6 +49,7 @@ pub struct PolicySegment {
 
 /// Zone 2: Trusted role identity or playbook instruction segment (`TrustedDeterministic` only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct InstructionSegment {
     pub unit_id: String,
     pub display_name: String,
@@ -55,6 +59,7 @@ pub struct InstructionSegment {
 
 /// Zone 3: Frozen authoritative fact segment (`TrustedDeterministic` only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FactSegment {
     pub unit_id: String,
     pub display_name: String,
@@ -68,6 +73,7 @@ pub struct FactSegment {
 
 /// Input candidate for fact reconciliation during `compact_turns`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FactSegmentInput {
     pub unit_id: String,
     pub display_name: String,
@@ -76,8 +82,22 @@ pub struct FactSegmentInput {
     pub required: bool,
 }
 
+impl FactSegmentInput {
+    /// An optional fact whose unit ID and display name are its fact ID.
+    pub fn new(fact: FactBlock, label: SecurityLabel) -> Self {
+        Self {
+            unit_id: fact.fact_id.clone(),
+            display_name: fact.fact_id.clone(),
+            fact,
+            label,
+            required: false,
+        }
+    }
+}
+
 /// Zone 4: Mission, memory, or untrusted/sender/tool/web data wrapped via injective escaping.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DataSegment {
     pub unit_id: String,
     pub display_name: String,
@@ -91,6 +111,7 @@ pub struct DataSegment {
 
 /// A lowered part inside an atomic `LoweredTurnGroup`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LoweredTurnPart {
     pub part_id: String,
     pub role: TurnPartRole,
@@ -101,6 +122,7 @@ pub struct LoweredTurnPart {
 
 /// Zone 5 atomic conversation turn preserving tool-call/result pairing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LoweredTurnGroup {
     pub turn_index: u32,
     pub parts: Vec<LoweredTurnPart>,
@@ -110,6 +132,7 @@ pub struct LoweredTurnGroup {
 
 /// Input delta item supplied to `append_delta`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TailDeltaInput {
     pub delta_id: String,
     pub display_name: String,
@@ -117,8 +140,26 @@ pub struct TailDeltaInput {
     pub atom: ContentAtom,
 }
 
+impl TailDeltaInput {
+    /// A delta shown under its ID.
+    pub fn new(
+        delta_id: impl Into<String>,
+        label: SecurityLabel,
+        atom: impl Into<ContentAtom>,
+    ) -> Self {
+        let delta_id = delta_id.into();
+        Self {
+            display_name: delta_id.clone(),
+            delta_id,
+            label,
+            atom: atom.into(),
+        }
+    }
+}
+
 /// Zone 5 incremental out-of-band tail state delta.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TailDelta {
     pub delta_id: String,
     pub display_name: String,
@@ -129,6 +170,7 @@ pub struct TailDelta {
 
 /// Chronological entry in Zone 5 preserving exact interleaved order of turns and deltas.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum TailEntry {
     Turn(LoweredTurnGroup),
     Delta(TailDelta),
@@ -136,6 +178,7 @@ pub enum TailEntry {
 
 /// Zone 5: Append-only chronological sequence of turns and tail deltas.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HistoryAndTailZone {
     pub entries: Vec<TailEntry>,
 }
@@ -174,6 +217,7 @@ impl HistoryAndTailZone {
 /// - Zone 4: Mission, memory & all `SenderSupplied`/`ToolSupplied`/`ExternalWeb` data
 /// - Zone 5: Chronological append-only turn history & tail deltas
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct L2Layout {
     pub(crate) target_model: TargetModelSpec,
     pub(crate) tenant_id: String,
@@ -421,6 +465,7 @@ impl L2Layout {
 
 /// Report emitted by `append_delta` proving Zones 0-4 remained byte-identical.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct KeptPrefixReport {
     pub kept_zones: u8,
     pub kept_entries: usize,
@@ -890,10 +935,10 @@ pub fn append_delta(
     let new_tail_tokens = measure_tail_tokens(&next.zone5_history_and_deltas.entries, oracle)?;
     let total_used = u64::from(next.prefix_tokens_used) + u64::from(new_tail_tokens);
     if total_used > u64::from(next.usable_input_budget) {
-        return Err(CompileError::DeltaError(format!(
-            "delta transition requires {total_used} tokens, exceeding usable budget {}",
-            next.usable_input_budget
-        )));
+        return Err(CompileError::TailBudgetExceeded {
+            required_tokens: u32::try_from(total_used).unwrap_or(u32::MAX),
+            usable_budget: next.usable_input_budget,
+        });
     }
     next.tail_tokens_used = new_tail_tokens;
 
@@ -1210,10 +1255,10 @@ pub fn compact_turns_with_sources(
     let tail_tokens = measure_tail_tokens(&next.zone5_history_and_deltas.entries, oracle)?;
     let total_used = u64::from(prefix_tokens) + u64::from(tail_tokens);
     if total_used > u64::from(next.usable_input_budget) {
-        return Err(CompileError::CompactionError(format!(
-            "compacted layout requires {total_used} tokens, exceeding usable budget {}",
-            next.usable_input_budget
-        )));
+        return Err(CompileError::TailBudgetExceeded {
+            required_tokens: u32::try_from(total_used).unwrap_or(u32::MAX),
+            usable_budget: next.usable_input_budget,
+        });
     }
     next.prefix_tokens_used = prefix_tokens;
     next.tail_tokens_used = tail_tokens;
@@ -1234,8 +1279,8 @@ pub fn compact_turns_with_sources(
 mod tests {
     use super::*;
     use crate::l0::{
-        ConsumerProfile, DisclosureScope, EncryptionScope, L0ContextInput, ProviderTarget,
-        RequiredReason, Retention, RiskTier, SourceUnit, TurnPartNode,
+        DisclosureScope, EncryptionScope, L0ContextInput, ProviderTarget, RequiredReason,
+        Retention, SourceUnit, TurnPartNode,
     };
     use crate::l1::{compile_l0_to_l1, FramingAwareOracle};
 
@@ -1267,14 +1312,11 @@ mod tests {
                 context_window: 100_000,
                 requested_budget: Some(50_000),
                 output_headroom: 4_000,
-                thinking_budget: 0,
-                durable_zone_quantum: 4_096,
+                reasoning: Default::default(),
                 instruction_role: Default::default(),
             },
-            consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {
                 irreversible_actions: false,
-                risk_level: RiskTier::Low,
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
@@ -1310,7 +1352,6 @@ mod tests {
         // compiled under irreversible_actions=true.
         let policy = AttemptPolicy {
             irreversible_actions: true,
-            risk_level: RiskTier::Low,
             disclosure_caveats: vec![],
             blind_evaluation: false,
             hired_delegation: false,
@@ -1330,11 +1371,9 @@ mod tests {
                 context_window: 100_000,
                 requested_budget: Some(50_000),
                 output_headroom: 4_000,
-                thinking_budget: 0,
-                durable_zone_quantum: 4_096,
+                reasoning: Default::default(),
                 instruction_role: Default::default(),
             },
-            consumer: ConsumerProfile::AgentExecution,
             policy: policy.clone(),
             state_revision: 1,
             units: vec![SourceUnit {

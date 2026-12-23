@@ -4,7 +4,9 @@ use crate::l0::{ContentAtom, ProvenanceOrigin, ProviderTarget, SecurityLabel, Tu
 use crate::l2::{L2Layout, TailEntry};
 use crate::l3::{L3Error, L3WireArtifact};
 use crate::media::MediaSource;
+use crate::profile::ThinkingMode;
 use crate::providers::wire::*;
+use crate::reasoning::ReasoningPlan;
 use std::collections::HashSet;
 
 /// Top-level request keys this lowering writes itself; `RequestParams::extra` may not set
@@ -464,23 +466,46 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     }
     b.push_literal("]");
 
-    if layout.target_model.thinking_budget > 0 {
-        if caps.thinking == crate::profile::ThinkingMode::Budgeted {
-            if layout.target_model.thinking_budget < 1_024 {
+    let mut params = layout.request_params.clone();
+    match layout.target_model.reasoning_plan() {
+        ReasoningPlan::ProviderDefault => {}
+        ReasoningPlan::Off => {
+            require_reasoning_off(&layout.target_model, &caps)?;
+            b.push_literal(",\"thinking\":{\"type\":\"disabled\"}");
+        }
+        ReasoningPlan::Effort(level) => {
+            // Effort shares `output_config` with settings a caller may pass through, such
+            // as a structured output format.
+            let mut config =
+                match params.extra.remove("output_config") {
+                    None => serde_json::Map::new(),
+                    Some(serde_json::Value::Object(map)) if !map.contains_key("effort") => map,
+                    Some(_) => return Err(L3Error::ValidationFailed(
+                        "request_params.extra may not set `output_config.effort`, which ctx-ir \
+                         writes from the reasoning setting"
+                            .into(),
+                    )),
+                };
+            config.insert("effort".into(), level.wire_name().into());
+            let config = canonical_json(&serde_json::Value::Object(config))?;
+            b.push_literal(&format!(
+                ",\"output_config\":{config},\"thinking\":{{\"type\":\"adaptive\"}}"
+            ));
+        }
+        ReasoningPlan::Budget(tokens) if caps.thinking == ThinkingMode::Budgeted => {
+            if tokens < 1_024 {
                 return Err(L3Error::InvalidGenerationBudget(format!(
-                    "model '{}' needs thinking budget_tokens >= 1024, got {}",
-                    layout.target_model.model_id, layout.target_model.thinking_budget
+                    "model '{}' needs thinking budget_tokens >= 1024, got {tokens}",
+                    layout.target_model.model_id
                 )));
             }
-            b.push_literal(",\"thinking\":{\"budget_tokens\":");
-            b.push_literal(&layout.target_model.thinking_budget.to_string());
-            b.push_literal(",\"type\":\"enabled\"}");
-        } else {
-            // Claude 4.6 and later take adaptive thinking; a fixed `budget_tokens` is
-            // rejected with a 400 on current models. `thinking_budget` still reserves
-            // output room through `max_tokens`.
-            b.push_literal(",\"thinking\":{\"type\":\"adaptive\"}");
+            b.push_literal(&format!(
+                ",\"thinking\":{{\"budget_tokens\":{tokens},\"type\":\"enabled\"}}"
+            ));
         }
+        // Claude 4.6 and later take adaptive thinking; a fixed `budget_tokens` is rejected
+        // with a 400 on current models. The budget still reserves output room.
+        ReasoningPlan::Budget(_) => b.push_literal(",\"thinking\":{\"type\":\"adaptive\"}"),
     }
 
     if !layout.zone0_tool_catalog.is_empty() {
@@ -527,10 +552,10 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         b.push_literal("]");
     }
 
-    emit_sampling_params(&mut b, &layout.request_params, &SAMPLING_KEYS)?;
+    emit_sampling_params(&mut b, &params, &SAMPLING_KEYS)?;
     emit_extra_params(
         &mut b,
-        &layout.request_params,
+        &params,
         ProviderTarget::Anthropic,
         RESERVED_REQUEST_KEYS,
     )?;

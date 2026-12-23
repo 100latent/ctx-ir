@@ -32,6 +32,7 @@ fn model_for(provider: ProviderTarget) -> &'static str {
         ProviderTarget::Anthropic => "claude-sonnet-5-5",
         ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => "gpt-6.2-sol",
         ProviderTarget::Gemini => "gemini-4-neon",
+        _ => unreachable!("no such provider in these tests"),
     }
 }
 
@@ -523,6 +524,7 @@ fn tool_result_images_go_native_where_the_provider_takes_them() {
                 assert_eq!(n, 0);
                 assert!(body.contains("digest_sha256"));
             }
+            _ => unreachable!("no such provider in these tests"),
         }
     }
 }

@@ -28,18 +28,25 @@ pub use budget::{compute_usable_budget, water_fill_integer};
 
 /// Compilation errors across L0 -> L1 -> L2.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CompileError {
     InvalidL0(L0Error),
     HeadroomExceedsWindow {
         effective_window: u32,
         output_headroom: u32,
-        thinking_budget: u32,
+        reasoning_reserve: u32,
     },
     RequiredRefusedByPolicy {
         unit_id: String,
         reason: IfcRefusalReason,
     },
     MandatoryBudgetExceeded {
+        required_tokens: u32,
+        usable_budget: u32,
+    },
+    /// The layout does not fit after adding a turn or compacting: compact more turns, or
+    /// recompile with a larger budget. `required_tokens` covers the prefix and all history.
+    TailBudgetExceeded {
         required_tokens: u32,
         usable_budget: u32,
     },
@@ -64,10 +71,10 @@ impl fmt::Display for CompileError {
             Self::HeadroomExceedsWindow {
                 effective_window,
                 output_headroom,
-                thinking_budget,
+                reasoning_reserve,
             } => write!(
                 f,
-                "output_headroom ({output_headroom}) + thinking_budget ({thinking_budget}) >= effective_window ({effective_window})"
+                "output_headroom ({output_headroom}) + reasoning reserve ({reasoning_reserve}) >= effective_window ({effective_window})"
             ),
             Self::RequiredRefusedByPolicy { unit_id, reason } => {
                 write!(f, "required unit '{unit_id}' refused by IFC policy: {reason:?}")
@@ -82,6 +89,13 @@ impl fmt::Display for CompileError {
             Self::InvalidAlternateForm { unit_id, detail } => {
                 write!(f, "invalid alternate form on unit '{unit_id}': {detail}")
             }
+            Self::TailBudgetExceeded {
+                required_tokens,
+                usable_budget,
+            } => write!(
+                f,
+                "the layout needs {required_tokens} tokens, more than the usable budget of {usable_budget}"
+            ),
             Self::DeltaError(msg) => write!(f, "delta transition error: {msg}"),
             Self::CompactionError(msg) => write!(f, "compaction error: {msg}"),
             Self::InconsistentState(msg) => write!(f, "inconsistent plan or layout: {msg}"),
@@ -129,6 +143,38 @@ pub trait MeasureOracle {
     }
 }
 
+macro_rules! forward_measure_oracle {
+    ($($pointer:ty),*) => {$(
+        impl<T: MeasureOracle + ?Sized> MeasureOracle for $pointer {
+            fn measure_unit(
+                &self,
+                atom: &ContentAtom,
+                display_name: &str,
+                tool: Option<&ToolDefinition>,
+                provenance: ProvenanceOrigin,
+            ) -> u32 {
+                (**self).measure_unit(atom, display_name, tool, provenance)
+            }
+            fn measure_turn(&self, turn: &TurnGroup) -> u32 {
+                (**self).measure_turn(turn)
+            }
+            fn measure_fixed_overhead(&self, target: &TargetModelSpec) -> u32 {
+                (**self).measure_fixed_overhead(target)
+            }
+            fn measure_tool_catalog(&self, target: &TargetModelSpec, tool_count: usize) -> u32 {
+                (**self).measure_tool_catalog(target, tool_count)
+            }
+            fn measure_wire(&self, wire_body: &[u8]) -> u32 {
+                (**self).measure_wire(wire_body)
+            }
+        }
+    )*};
+}
+
+// Every method is forwarded, including those with defaults, so an oracle that overrides
+// one measures the same behind a pointer.
+forward_measure_oracle!(&T, Box<T>, Arc<T>);
+
 /// Default deterministic framing-aware token estimator. It renders each unit the way L2
 /// does (XML escaping, canonical JSON, the `<retrieved-data>` wrapper), counts the text
 /// with a [`TokenCounter`], and adds provider framing from [`WireFraming`].
@@ -138,6 +184,7 @@ pub trait MeasureOracle {
 /// highest rates of every provider). Plug in an exact tokenizer with
 /// [`FramingAwareOracle::with_counter`].
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct FramingAwareOracle {
     pub counter: Arc<dyn TokenCounter>,
     pub framing: WireFraming,
@@ -351,6 +398,7 @@ impl MeasureOracle for FramingAwareOracle {
 /// Note: contains ONLY admitted metadata + projected `effective_atom`/`effective_tool` —
 /// unredacted raw `SourceUnit` payloads and unselected alternates are stripped here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AdmittedUnit {
     pub unit_id: String,
     pub display_name: String,
@@ -369,6 +417,7 @@ pub struct AdmittedUnit {
 
 /// An atomic `TurnGroup` admitted into L1 with IFC projection applied to every part.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AdmittedTurn {
     pub group: TurnGroup,
     pub token_cost: u32,
@@ -377,6 +426,7 @@ pub struct AdmittedTurn {
 
 /// Record of an optional unit or turn omitted during IFC or water-filling budgeting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct OmissionRecord {
     pub unit_id: String,
     pub zone: OptionalZone,
@@ -388,6 +438,7 @@ pub struct OmissionRecord {
 /// Summary of headroom deduction and 4-slot budget allocation
 /// (`[DurableFacts, MissionMemory, SupplementalHistoryUnits, TurnHistory]`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct BudgetAllocation {
     pub usable_input_budget: u32,
     pub fixed_overhead: u32,
@@ -399,6 +450,7 @@ pub struct BudgetAllocation {
 
 /// Policy-admitted and budgeted L1 plan ready for L2 6-zone placement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct L1Plan {
     pub(crate) target_model: TargetModelSpec,
     pub(crate) tenant_id: String,
@@ -658,9 +710,9 @@ pub fn compile_l0_to_l1(
 mod tests {
     use super::*;
     use crate::l0::{
-        canonical_atom_digest, AlternateForm, AuthorityTier, ConsumerProfile, DisclosureScope,
-        EncryptionScope, FactBlock, FactStatus, ProvenanceOrigin, ProviderTarget, RequiredReason,
-        RiskTier, SourceUnit, ToolDefinition, TurnPartNode,
+        canonical_atom_digest, AlternateForm, AuthorityTier, DisclosureScope, EncryptionScope,
+        FactBlock, FactStatus, ProvenanceOrigin, ProviderTarget, RequiredReason, SourceUnit,
+        ToolDefinition, TurnPartNode,
     };
     use std::collections::BTreeSet;
 
@@ -672,8 +724,7 @@ mod tests {
             context_window: 100_000,
             requested_budget,
             output_headroom: 4_000,
-            thinking_budget: 2_000,
-            durable_zone_quantum: 4_096,
+            reasoning: crate::reasoning::Reasoning::Budget(2_000),
             instruction_role: Default::default(),
         }
     }
@@ -721,7 +772,7 @@ mod tests {
     fn headroom_reservation_and_zero_requested_budget_fail_closed() {
         let mut model = sample_model(Some(5_000));
         model.output_headroom = 4_000;
-        model.thinking_budget = 1_000;
+        model.reasoning = crate::reasoning::Reasoning::Budget(1_000);
         assert!(matches!(
             compute_usable_budget(&model),
             Err(CompileError::HeadroomExceedsWindow { .. })
@@ -747,10 +798,8 @@ mod tests {
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
             target_model: sample_model(Some(6_100)),
-            consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {
                 irreversible_actions: false,
-                risk_level: RiskTier::Low,
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
@@ -786,10 +835,8 @@ mod tests {
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
             target_model: sample_model(Some(32_000)),
-            consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {
                 irreversible_actions: true,
-                risk_level: RiskTier::High,
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
@@ -936,10 +983,8 @@ mod tests {
                 tenant_id: "t1".into(),
                 execution_id: "e1".into(),
                 target_model: sample_model(Some(6_000 + extra)),
-                consumer: ConsumerProfile::AgentExecution,
                 policy: AttemptPolicy {
                     irreversible_actions: false,
-                    risk_level: RiskTier::Low,
                     disclosure_caveats: vec![],
                     blind_evaluation: false,
                     hired_delegation: false,
@@ -1016,10 +1061,8 @@ mod tests {
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
             target_model: sample_model(Some(16_000)),
-            consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {
                 irreversible_actions: false,
-                risk_level: RiskTier::Low,
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
