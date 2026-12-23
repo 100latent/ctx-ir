@@ -1,4 +1,4 @@
-//! WebAssembly module behind the TypeScript package. One JSON string goes
+//! WebAssembly module behind the TypeScript, Go, Java and C# packages. One JSON string goes
 //! in and one comes out, so three exported functions are enough and no binding generator is
 //! needed. The JavaScript side is `../src/core.ts`.
 //!

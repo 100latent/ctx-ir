@@ -10,6 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Python and TypeScript bindings
 - **`bindings/`** (new, a separate Cargo workspace, so the crate's dependencies and MSRV do not change): a Python package (PyO3, one `abi3` wheel for Python 3.10 and later) and a TypeScript package (WebAssembly, for Node.js, Bun, Deno, browsers and edge runtimes). Both cover the builder, the Anthropic and OpenAI importers, images, `append_delta`, `compact_turns`, layout persistence, per-tool permissions, receipts, cache explanations and token calibration. They share `bindings/core`, a JSON facade over `ContextBuilder`, so labels and defaults live only in Rust; it refuses unknown fields. Both test suites check their requests against `tests/golden/`. Neither package is published.
 
+### Go, Java, Kotlin, C# and Elixir bindings
+- **`bindings/go`**, **`bindings/java`** (also for Kotlin) and **`bindings/csharp`** (new) run the WebAssembly module that the TypeScript package uses, on wazero, Endive and Wasmtime. **`bindings/elixir`** (new) is a NIF. They cover what the Python and TypeScript packages cover, and their tests check the same `tests/golden/` requests. None is published.
+
+### Per-tool permissions in the bindings
+- Every binding takes `tool_permissions` (tool name to `safe`, `risky` or a provenance) and `mixed_tool_rule`, and has `authorize_tool_call`, which fails with the new error kind `tool_refused`. `reply_label` is `visible_label` with the floor a model reply needs, and `assistant_label` puts it on model output. `tool_permissions` inside `policy` stays refused.
+
+### Stable interface
+- **`STABILITY.md`** (new) says what is stable, how versions are numbered, and what an upgrade can do to saved layouts and prompt caches.
+- **Internals** (breaking): `ifc`, `l1`, `l2` and `l3` are private unless the `unstable-internals` feature is on. The types an application needs from them are now at the crate root, for example `ctx_ir::FramingAwareOracle`, `MeasureOracle`, `CompileError`, `L2Layout`, `L3WireArtifact`, `TailDeltaInput` and `FactSegmentInput`. The wire envelope fields of `L3WireArtifact` and the zone accessors of `L2Layout` are hidden from the documentation without the feature.
+- **`stored`** (new): `to_json` and `from_json` save and load an `L2Layout` with a version. A layout from an unsupported version is `StoredLayoutError::UnsupportedVersion` instead of a confusing decode or digest error. Layouts saved by plain serde need a recompile.
+- **`l0`**: an input whose `schema_version` is not `L0_SCHEMA_VERSION` is refused with `L0Error::UnsupportedSchemaVersion`.
+- **Fixed**: a saved layout could fail its own digest check after loading when a tool schema held certain decimal numbers. `serde_json` now parses floats exactly (`float_roundtrip`).
+- **`scripts/check_compatibility.sh`** (new) fails on a breaking change that the version number does not announce, and on changed provider requests without a `Wire changes` entry.
+
 ### Source versions and dependencies
 - **`lineage`** (new): `Lineage` records which source version each unit, history part or delta was read from and which items were derived from which. An item is stale when a source it was read from has a different current version or is gone, when it is invalidated by hand, or when something it was derived from is stale.
 - **`StaleAction::Drop`** (default) removes stale items: units and deltas are left out (`OmissionReason::StaleSource`) and history parts are replaced with a stub, so tool calls stay paired. A stale fact is dropped even when required; any other stale required unit fails with `CompileError::StaleRequired`. **`StaleAction::Flag`** keeps them and appends a notice naming them, which leaves the cached prefix intact.

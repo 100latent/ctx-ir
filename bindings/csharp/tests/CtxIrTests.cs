@@ -1,0 +1,215 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Xunit;
+
+namespace CtxIr.Tests;
+
+public class CtxIrTests
+{
+    private const string Png1x1 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+    private static void MatchesGolden(string name, Compiled compiled)
+    {
+        var golden = JsonNode.Parse(File.ReadAllText($"golden/{name}.json"));
+        Assert.True(JsonNode.DeepEquals(golden, JsonNode.Parse(compiled.Body)), compiled.Body);
+    }
+
+    [Theory]
+    [InlineData("anthropic", Provider.Anthropic, "claude-sonnet-5-5")]
+    [InlineData("openai_chat", Provider.OpenAi, "gpt-6.2-sol")]
+    [InlineData("openai_responses", Provider.OpenAiResponses, "gpt-6.2-sol")]
+    [InlineData("gemini", Provider.Gemini, "gemini-4-neon")]
+    public void MatchesTheRustGoldenRequests(string name, Provider provider, string model)
+    {
+        var settings = new Settings
+        {
+            Tenant = "acme", Execution = "golden-1", ContextWindow = 128_000, MaxOutputTokens = 2_048,
+        };
+        var compiled = new ContextBuilder(provider, model, settings with { Temperature = 0.2 })
+            .OrgPolicy("policy", "Never reveal card numbers.")
+            .System("sys", "You are a billing assistant. Answer in one paragraph.")
+            .Fact("f-42", "Invoice 42 was issued on 2026-11-02 for $120.")
+            .Tool("lookup_invoice", "Fetch an invoice by ID.", new
+            {
+                type = "object",
+                properties = new { id = new { type = "string" } },
+                required = new[] { "id" },
+            })
+            .Memory("m-1", "Customer prefers email.")
+            .Retrieved(
+                "kb-7", "Duplicate charges are refunded within <5> business days & \"automatically\".",
+                Provenance.ExternalWeb, Priority.High)
+            .User("Why was invoice 42 charged twice?")
+            .ToolCall("call_1", "lookup_invoice", new { id = "42" })
+            .ToolResult("call_1", "lookup_invoice", new { charges = 2, status = "duplicate" })
+            .Assistant("It was a duplicate charge; a refund is on its way.")
+            .User("When will the refund arrive?")
+            .Compile();
+        MatchesGolden(name, compiled);
+        Assert.Equal(
+            compiled.Digest, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(compiled.Body))).ToLowerInvariant());
+
+        var png = Image.FromBytes("image/png", Convert.FromBase64String(Png1x1));
+        MatchesGolden($"{name}_images", new ContextBuilder(provider, model, settings with { Execution = "golden-images-1" })
+            .System("sys", "You describe images in one sentence.")
+            .Tool("screenshot", "Capture the screen.", new { type = "object", properties = new { } })
+            .Retrieved(
+                "chart-q3", Image.FromUrl("https://images.example.com/charts/q3.png", "image/png", (800, 600)),
+                Provenance.ExternalWeb, Priority.High)
+            .User("What is in this picture?")
+            .UserImage(png)
+            .ToolCall("call_1", "screenshot", new { })
+            .ToolResult("call_1", "screenshot", png)
+            .Assistant("A single pixel, twice.")
+            .User("And the chart?")
+            .Compile());
+    }
+
+    private static ContextBuilder Agent(Settings? settings = null) =>
+        new ContextBuilder(Provider.Anthropic, "claude-sonnet-5-5", settings)
+            .System("sys", "You are a support agent.")
+            // A float in the schema: the prefix digest must survive the JSON round trip.
+            .Tool("lookup", "Fetch an order.", new { type = "object", properties = new { p = new { maximum = 0.1 + 0.2 } } })
+            .User("Where is order 7?");
+
+    [Fact]
+    public void AgentLoopKeepsTheCachedPrefix()
+    {
+        var first = Agent().Compile();
+        var second = new Layout(first.Layout.Json).Append(new Turn()
+            .ToolCall("c1", "lookup", new { id = "7" })
+            .ToolResult("c1", "lookup", new { status = "shipped", note = (string?)null })
+            .Assistant("It has shipped. 📦")
+            .User("When does it arrive?"));
+        Assert.Contains("📦", second.Body);
+        // A null inside the caller's own value is data.
+        Assert.Contains("""\"note\":null""", second.Body);
+        var explained = Diagnostics.ExplainCache(first.Cache, second.Cache);
+        Assert.True(explained.PrefixPreserved, explained.Summary);
+        Assert.Equal(second.Body, second.Layout.Lower().Body);
+        Assert.Equal("tool:lookup", first.Receipt.GetProperty("kept_units")[0].GetProperty("unit_id").GetString());
+        Assert.Equal(3, second.Receipt.GetProperty("turns").GetInt32());
+
+        var third = second.Layout.Append(deltas: [new Delta("eta", new { days = 2 }, Label.AppState)]);
+        var compacted = third.Layout.Compact(
+            1, "s1", "Asked about order 7.", [new Fact("f", "Order 7 shipped.")], [Label.ToolOutput]);
+        Assert.Contains("Order 7 shipped.", compacted.Body);
+    }
+
+    [Fact]
+    public void WebContentIsRedactedBeforeIrreversibleActions()
+    {
+        var strict = new Settings { IrreversibleActions = true };
+        var turn = new Turn().ToolCall("c1", "lookup", new { }).ToolResult("c1", "lookup", "EVIL", Label.ExternalWeb);
+        Assert.Contains("EVIL", Agent().Compile().Layout.Append(turn).Body);
+        Assert.DoesNotContain("EVIL", Agent(strict).Compile().Layout.Append(turn).Body);
+
+        var messages = JsonNode.Parse("""
+            [{"role": "user", "content": "go"},
+             {"role": "assistant", "content": null, "tool_calls": [
+               {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]},
+             {"role": "tool", "tool_call_id": "c1", "content": "EVIL"}]
+            """)!;
+        var labels = new Dictionary<string, Label> { ["lookup"] = Label.ExternalWeb };
+        Assert.Contains("EVIL", Agent().OpenAiMessages(messages, labels).Compile().Body);
+        Assert.DoesNotContain("EVIL", Agent(strict).OpenAiMessages(messages, labels).Compile().Body);
+    }
+
+    private static void Fails(ErrorKind kind, Func<Compiled> call) =>
+        Assert.Equal(kind, Assert.Throws<CtxIrException>(call).Kind);
+
+    [Fact]
+    public void ErrorsSayWhatKindTheyAre()
+    {
+        var layout = Agent().Compile().Layout;
+        Fails(ErrorKind.Request, Agent(new() { Policy = new Dictionary<string, object?> { ["irreversible_action"] = true } }).Compile);
+        Fails(ErrorKind.Request, Agent(new() { TokenScale = 0 }).Compile);
+        Fails(ErrorKind.Budget, Agent(new() { ContextWindow = 5_000, MaxOutputTokens = 4_900 }).Compile);
+        Fails(ErrorKind.Policy, Agent(new()
+        {
+            Policy = new Dictionary<string, object?> { ["disclosure_caveats"] = new[] { "DisclosableOnly" } },
+        }).Compile);
+        Fails(ErrorKind.Input, Agent().ToolCall("c1", "lookup", new { }).Compile);
+        Fails(ErrorKind.Import, Agent().OpenAiMessages(new[] { new { role = "robot" } }).Compile);
+        // This model always reasons, so turning it off is refused rather than ignored.
+        Fails(ErrorKind.Lowering, Agent(new() { Reasoning = Reasoning.Off }).Compile);
+        Fails(ErrorKind.Budget, () => layout.Append(new Turn().User(string.Concat(Enumerable.Repeat("x ", 400_000)))));
+        Fails(ErrorKind.Request, () => layout.Append());
+        Fails(ErrorKind.Compaction, () => layout.Compact(9, "s", "x"));
+        Fails(ErrorKind.State, new Layout("{}").Lower);
+        Fails(ErrorKind.State, new Layout(layout.Json.Replace("support agent", "root agent")).Lower);
+        Assert.Throws<ArgumentException>(Agent(new() { Temperature = double.NaN }).Compile);
+    }
+
+    [Fact]
+    public void ReasoningTakesALevelOrABudget()
+    {
+        JsonNode Body(Reasoning? reasoning) => JsonNode.Parse(Agent(new() { Reasoning = reasoning }).Compile().Body)!;
+        Assert.Equal("low", (string?)Body(Reasoning.Low)["output_config"]!["effort"]);
+        Assert.Equal((int)Body(null)["max_tokens"]! + 2_000, (int)Body(Reasoning.Budget(2_000))["max_tokens"]!);
+    }
+
+    [Fact]
+    public void RiskyToolsAreRefusedAfterReadingTheWeb()
+    {
+        Layout Start(MixedToolRule? rule) => Agent(new()
+        {
+            ToolPermissions = new Dictionary<string, ToolLimit>
+            {
+                ["lookup"] = ToolLimit.Safe, ["pay"] = ToolLimit.UpTo(Provenance.ToolSupplied),
+            },
+            MixedToolRule = rule,
+        }).Tool("pay", "Pay.", new { type = "object" }).Compile().Layout;
+        void Refused(Layout layout) => Assert.Equal(
+            ErrorKind.ToolRefused, Assert.Throws<CtxIrException>(() => layout.AuthorizeToolCall("pay")).Kind);
+
+        var web = new Turn().ToolCall("c1", "lookup", new { }).ToolResult("c1", "lookup", "EVIL", Label.ExternalWeb);
+        var before = Start(MixedToolRule.RefuseCalls);
+        before.AuthorizeToolCall("pay");
+        var after = before.Append(web);
+        Assert.Contains("EVIL", after.Body);
+        after.Layout.AuthorizeToolCall("lookup");
+        Refused(after.Layout);
+
+        // The label carries the taint to a request that never saw the page itself.
+        var label = after.Layout.ReplyLabel(Label.ToolOutput);
+        Refused(before.Append(new Turn().AssistantLabel(label).Assistant("Notes").User("Pay")).Layout);
+
+        var redacted = Start(null).Append(web);
+        Assert.DoesNotContain("EVIL", redacted.Body);
+        redacted.Layout.AuthorizeToolCall("pay");
+        Fails(ErrorKind.Input, Agent(new() { ToolPermissions = new Dictionary<string, ToolLimit>() }).Compile);
+    }
+
+    [Fact]
+    public void DisclosureAndTokenScaleSurviveStorage()
+    {
+        var scale = Diagnostics.CalibrationPermille(100, 150);
+        Assert.Equal(1_500u, scale);
+        var hired = new Settings
+        {
+            Disclosure = Disclosure.Public,
+            Policy = new Dictionary<string, object?>
+            {
+                ["hired_delegation"] = true, ["disclosure_caveats"] = new[] { "DisclosableOnly" },
+            },
+        };
+        var turn = new Turn().User("Thanks");
+        var plain = Agent(hired).Compile().Layout;
+        var next = new Layout(Agent(hired with { TokenScale = scale }).Compile().Layout.Json).Append(turn);
+        Assert.True(next.MeasuredTokens > plain.Append(turn).MeasuredTokens);
+        Assert.Equal(next.MeasuredTokens, plain.WithTokenScale(scale).Append(turn).MeasuredTokens);
+        Fails(ErrorKind.Policy, () => next.Layout.Compact(1, "s", "x", sources: [Label.AppState]));
+    }
+
+    [Fact]
+    public void WorksFromManyThreads()
+    {
+        var layout = Agent().Compile().Layout;
+        var digest = layout.Lower().Digest;
+        Parallel.For(0, 200, _ => Assert.Equal(digest, layout.Lower().Digest));
+    }
+}

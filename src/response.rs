@@ -13,7 +13,7 @@
 //!
 //! ```rust
 //! use ctx_ir::{
-//!     builder::ContextBuilder, compile, l0::ProviderTarget, l1::FramingAwareOracle,
+//!     builder::ContextBuilder, compile, l0::ProviderTarget, FramingAwareOracle,
 //!     l2::append_delta, response::{ResponseContext, StopReason, ToolOutput},
 //! };
 //! use serde_json::json;

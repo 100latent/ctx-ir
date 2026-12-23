@@ -76,13 +76,17 @@ pub struct L3WireArtifact {
     #[serde(with = "crate::text_bytes")]
     pub wire_body: Vec<u8>,
     pub whole_request_digest: String,
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub envelope: EnvelopeTemplate,
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     #[serde(with = "crate::text_bytes::list")]
     pub decoded_segments: Vec<Vec<u8>>,
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub segment_map: Vec<SegmentSpan>,
     pub attempt_taint: SecurityLabel,
     pub cache_breakpoints_used: usize,
     /// Slots that carry image pixels, in slot order.
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media_slots: Vec<MediaSlot>,
 }

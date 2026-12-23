@@ -64,7 +64,7 @@ Rules of thumb:
   that tainted. The builder and importers leave it at bottom. Raise it only when a whole
   turn should be treated as tainted.
 
-From Python or TypeScript, the [bindings](../bindings) offer the same methods, and the rest
+From Python, TypeScript, Go, Java, Kotlin, C# or Elixir, the [bindings](../bindings) offer the same methods, and the rest
 of this guide applies except where it plugs in a custom tokenizer.
 
 ## Sensitivity and privacy caveats
@@ -209,8 +209,8 @@ it was, so a turn that failed to append has to be appended again after compactin
 
 `session.layout()` is what to store between turns, and `Session::from_layout` resumes from
 it. The functions underneath (`l2::append_delta`, `l2::compact_turns`,
-`l3::compile_l2_to_l3_checked`) take and return layouts if you would rather manage them
-yourself.
+`l3::compile_l2_to_l3_checked`) take and return layouts. They are internals: they need the
+`unstable-internals` feature and can change in any release.
 
 See `examples/agent_loop.rs`.
 
@@ -390,7 +390,7 @@ profile is held to at least 1.2x `o200k` on every sample. To tighten the estimat
 - or calibrate from billing: `oracle.scaled(tokens::calibration_permille(estimated,
   usage.input_tokens))`, with `estimated = oracle.measure_wire(&artifact.wire_body)` and
   the largest ratio seen over recent requests;
-- or implement `l1::MeasureOracle` yourself, for example over a token-count endpoint.
+- or implement `MeasureOracle` yourself, for example over a token-count endpoint.
 
 `measure_wire` is the one that matters most: it measures the final request, and
 `compile_to_l3` uses it to recompile (up to `MAX_BUDGET_RETRIES` times) when the estimate
@@ -542,15 +542,18 @@ segments and where each one came from. To pass on only what is sent, use
 digest). Bodies and segments serialize as text. Artifacts stored by earlier versions, which
 wrote them as arrays of numbers, still load.
 
-## Persisting plans and layouts
+## Persisting layouts
 
-`L1Plan` and `L2Layout` serialize with serde, so a long-running agent can store its layout
-between turns. Their fields are private: the only ways to get one are the compiler and
-deserialization. Every stage re-checks what it is given (`L1Plan::verify`,
-`L2Layout::verify`): redacted content must still be in redacted form, tool definitions and
-system zones must be trusted, the policy must match its digest, the prefix must match its
-digest, each history entry must match the source it was rendered from, the attempt taint
-must cover every label, and no stale item may be left undealt with.
+A long-running agent can store its layout between turns with `stored::to_json(session.layout())`
+and load it with `stored::from_json`, then resume with `Session::from_layout`. The stored form
+carries a version. A release reads the older versions it still supports, and returns
+`StoredLayoutError::UnsupportedVersion` for any other: compile the context again in that case.
+Layouts saved without a version, by plain serde, also need a recompile.
+
+Every load re-checks the layout: redacted content must still be in redacted form, tool
+definitions and system zones must be trusted, the policy must match its digest, the prefix
+must match its digest, each history entry must match the source it was rendered from, the
+attempt taint must cover every label, and no stale item may be left undealt with.
 
 These checks catch accidental or partial edits. They do not authenticate: someone who can
 rewrite a stored layout wholesale can make it consistent. Keep stored layouts where you
@@ -581,6 +584,10 @@ ctx-ir alongside, and compare:
 Switch when the comparison holds up, starting with one consumer.
 
 ## Stability
+
+Everything public without a cargo feature is the stable interface.
+[STABILITY.md](../STABILITY.md) says what that promises, how versions work, and what an
+upgrade can do to saved layouts and prompt caches.
 
 Most public structs and enums are `#[non_exhaustive]`, so a new field or variant does not
 break you. Build inputs with `ContextBuilder`, or with a constructor (`SourceUnit::new`,

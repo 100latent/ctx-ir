@@ -436,30 +436,37 @@ impl L2Layout {
         &self.attempt_taint
     }
 
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn zone0_tool_catalog(&self) -> &[ToolSegment] {
         &self.zone0_tool_catalog
     }
 
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn zone1_tenant_header(&self) -> &TenantIsolationHeader {
         &self.zone1_tenant_header
     }
 
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn zone1_tenant_policy(&self) -> &[PolicySegment] {
         &self.zone1_tenant_policy
     }
 
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn zone2_role_playbook(&self) -> &[InstructionSegment] {
         &self.zone2_role_playbook
     }
 
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn zone3_frozen_facts(&self) -> &[FactSegment] {
         &self.zone3_frozen_facts
     }
 
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn zone4_mission_memory(&self) -> &[DataSegment] {
         &self.zone4_mission_memory
     }
 
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn zone5_history_and_deltas(&self) -> &HistoryAndTailZone {
         &self.zone5_history_and_deltas
     }

@@ -1,0 +1,91 @@
+# Stability
+
+What you can build on, what may change, and what an upgrade can do to you.
+
+## The stable interface
+
+The path below is the one to use. It covers a whole agent loop:
+
+1. **Build** the input: `builder::ContextBuilder`, with importers in `import` and images in
+   `media`.
+2. **Start** a loop: `Session::start`. For a single request, `compile` or `compile_to_l3`.
+3. **Continue** it: `Session::append`, `Session::compact` and `Session::render`.
+4. **Store** it between turns: `stored::to_json` and `stored::from_json`, with
+   `Session::from_layout`.
+5. **Inspect** it: the `receipt` module, `cache::plan_cache`, and `tokens` for calibration.
+
+Everything reachable without a cargo feature is stable: the modules `builder`, `cache`,
+`compaction`, `import`, `l0`, `lineage`, `media`, `permissions`, `profile`, `reasoning`,
+`receipt`, `replay`, `response`, `session`, `stored` and `tokens`, and the types at the
+crate root. Items hidden from the documentation are not.
+
+Structs and enums that are likely to grow are `#[non_exhaustive]`. Build the structs with
+their constructors, and give a `match` on the enums a wildcard arm. In return, a new field
+or variant does not break you. To ask whether an error means "compact and try again", use
+`CompilePipelineError::budget_shortfall` rather than matching variants.
+
+## Internals
+
+The compiler stages (`ifc`, `l1`, `l2`, `l3`) are private unless you turn on the
+`unstable-internals` feature:
+
+```toml
+ctx-ir = { git = "https://github.com/100latent/ctx-ir", features = ["unstable-internals"] }
+```
+
+They are for auditors, tests and tools that need the zones, the budget plan or the wire
+envelope. They can change in any release, so pin an exact version when you use them. If you
+need one in an application, open an issue: something is missing from the stable interface.
+
+## Versions
+
+ctx-ir follows [semantic versioning](https://semver.org). Before 1.0, a breaking change
+raises the minor version (0.2 to 0.3) and everything else raises the patch version.
+
+| Change | Before 1.0 | From 1.0 |
+|---|---|---|
+| Removing or changing something stable | minor | major |
+| Dropping support for a saved-layout version | minor | major |
+| Different request bytes for the same input | minor | minor |
+| Raising the minimum Rust version | minor | minor |
+| Additions and fixes | patch | minor or patch |
+
+**Request bytes.** `tests/golden/` holds exact provider requests. Different bytes never
+break your build, but they can reset your prompt caches once, so the changelog lists them
+under a `Wire changes` heading.
+
+**Safety fixes.** A fix that makes ctx-ir refuse or redact more than before ships as soon as
+it is ready, even in a patch version, and is called out in the changelog.
+
+**Saved layouts.** Each carries a version. A release reads every version from
+`OLDEST_LAYOUT_VERSION` to `LAYOUT_VERSION`; anything else is
+`StoredLayoutError::UnsupportedVersion`, and the answer is to compile the context again. An
+older release cannot read a layout from a newer one, so upgrade readers before writers.
+
+**Bindings.** The language packages carry the same version as the crate and the same
+promise for their own interfaces.
+
+## How it is checked
+
+`scripts/check_compatibility.sh` compares a change with the last release tag, or with `main`
+before the first one:
+
+- [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks) finds breaking
+  changes in the stable interface that the version number does not announce.
+- A change to an existing file in `tests/golden/` must come with a `Wire changes` entry.
+
+`tests/stored_layout.rs` fails when the saved-layout format changes without a new version,
+or when a supported version stops loading. `bindings/core` builds without
+`unstable-internals`, which shows that the stable interface is enough for a full agent loop.
+
+## Releasing
+
+1. Move the changelog's `Unreleased` entries under the new version, and set the version in
+   `Cargo.toml`, `bindings/Cargo.toml`, `bindings/js/package.json`, `bindings/java/pom.xml`,
+   `bindings/csharp/src/CtxIr.csproj` and `bindings/elixir/mix.exs`.
+2. Run `scripts/check_compatibility.sh`.
+3. Merge, then tag the merge commit `vX.Y.Z`. Go needs its own tag, `bindings/go/vX.Y.Z`, on
+   a commit that includes the built `ctx_ir.wasm`.
+
+Tagging does not publish anything. Depend on a release with
+`ctx-ir = { git = "https://github.com/100latent/ctx-ir", tag = "vX.Y.Z" }`.

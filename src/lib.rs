@@ -4,13 +4,7 @@
 //! # Quickstart
 //!
 //! ```rust
-//! use ctx_ir::{
-//!     builder::ContextBuilder,
-//!     compile_to_l3,
-//!     l0::ProviderTarget,
-//!     l1::FramingAwareOracle,
-//!     l3::{lift_envelope, materialize, validate_wire_artifact},
-//! };
+//! use ctx_ir::{builder::ContextBuilder, l0::ProviderTarget, FramingAwareOracle, Session};
 //!
 //! let input = ContextBuilder::new(ProviderTarget::Anthropic, "claude-sonnet-5-5")
 //!     .tenant("tenant-acme")
@@ -20,47 +14,70 @@
 //!     .user("Summarize status.")
 //!     .build()?;
 //!
-//! let oracle = FramingAwareOracle::default();
-//! let artifact = compile_to_l3(&input, &oracle)?;
-//! let report = validate_wire_artifact(&artifact)?;
-//! assert!(report.byte_exact_rebuild);
+//! let oracle = FramingAwareOracle::for_target(&input.target_model);
+//! let (mut session, first, _receipt) = Session::start(&input, oracle)?;
+//! assert!(!first.request().body.is_empty()); // send it
 //!
-//! let seg_refs: Vec<&[u8]> = artifact.decoded_segments.iter().map(Vec::as_slice).collect();
-//! assert_eq!(materialize(&artifact.envelope, &seg_refs)?, artifact.wire_body);
-//! let lifted = lift_envelope(&artifact.envelope, &artifact.wire_body)?;
-//! assert_eq!(lifted.spans, artifact.segment_map);
+//! let reply = session.next_turn().assistant("All green.").user("And yesterday?").build();
+//! session.append(reply, vec![])?;
+//! let (_second, receipt) = session.render()?;
+//! assert_eq!(receipt.turns, 2);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! # Stability
+//!
+//! Everything public without a cargo feature is the stable interface. The compiler stages
+//! (`ifc`, `l1`, `l2`, `l3`) need the `unstable-internals` feature and can change in any
+//! release. See `STABILITY.md` in the repository.
+//!
 //! For a multi-turn agent loop, use [`session::Session`].
 
+// The stable interface; see STABILITY.md.
 pub mod builder;
 pub mod cache;
 pub mod compaction;
-pub mod ifc;
 pub mod import;
 pub mod l0;
-pub mod l1;
-pub mod l2;
-pub mod l3;
 pub mod lineage;
 pub mod media;
 pub mod permissions;
 pub mod profile;
-mod providers;
 pub mod reasoning;
 pub mod receipt;
-mod render;
 pub mod replay;
 pub mod response;
 pub mod session;
-mod text_bytes;
+pub mod stored;
 pub mod tokens;
 
+pub use ifc::{IfcRefusalReason, OmissionReason};
+pub use l1::{CompileError, FramingAwareOracle, MeasureOracle};
+pub use l2::{FactSegmentInput, KeptPrefixReport, L2Layout, TailDeltaInput};
+pub use l3::{L3Error, L3WireArtifact, WireRequest};
+pub use session::Session;
+
+/// Declares the compiler stages: public with the `unstable-internals` feature, private
+/// without it.
+macro_rules! internals {
+    ($($name:ident),* $(,)?) => {$(
+        #[cfg(feature = "unstable-internals")]
+        pub mod $name;
+        #[cfg(not(feature = "unstable-internals"))]
+        #[allow(dead_code, unused_imports)] // Reached only through the feature.
+        mod $name;
+    )*};
+}
+internals!(ifc, l1, l2, l3);
+
+mod providers;
+mod render;
+mod text_bytes;
+
 use l0::L0ContextInput;
-use l1::{compile_l0_to_l1, CompileError, MeasureOracle};
-use l2::{compile_l1_to_l2, L2Layout};
-use l3::{compile_l2_to_l3_checked, L3Error, L3WireArtifact};
+use l1::compile_l0_to_l1;
+use l2::compile_l1_to_l2;
+use l3::compile_l2_to_l3_checked;
 use receipt::{CompilationReceipt, CompilationResult};
 use response::ResponseError;
 use std::fmt;

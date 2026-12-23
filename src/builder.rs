@@ -6,7 +6,7 @@
 //! validates the result.
 //!
 //! ```rust
-//! use ctx_ir::{builder::ContextBuilder, compile_to_l3, l0::ProviderTarget, l1::FramingAwareOracle};
+//! use ctx_ir::{builder::ContextBuilder, compile_to_l3, l0::ProviderTarget, FramingAwareOracle};
 //! use serde_json::json;
 //!
 //! let input = ContextBuilder::new(ProviderTarget::Anthropic, "claude-sonnet-5-5")

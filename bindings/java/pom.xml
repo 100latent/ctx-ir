@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>io.github.100latent</groupId>
+  <artifactId>ctx-ir</artifactId>
+  <version>0.2.0</version>
+  <name>ctx-ir</name>
+  <description>Context compiler for LLM agents: labelled inputs in, a budgeted, cache-stable provider request out</description>
+  <url>https://github.com/100latent/ctx-ir</url>
+  <licenses>
+    <license><name>MIT</name></license>
+    <license><name>Apache-2.0</name></license>
+  </licenses>
+
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <endive.version>1.3.1</endive.version>
+    <kotlin.version>2.2.20</kotlin.version>
+    <!-- Not published yet: `mvn deploy` does nothing. -->
+    <maven.deploy.skip>true</maven.deploy.skip>
+    <ctxir.wasm>${project.basedir}/../target/wasm32-unknown-unknown/wasm/ctx_ir.wasm</ctxir.wasm>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>run.endive</groupId>
+      <artifactId>runtime</artifactId>
+      <version>${endive.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.fasterxml.jackson.core</groupId>
+      <artifactId>jackson-databind</artifactId>
+      <version>2.19.2</version>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>5.13.4</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.jetbrains.kotlin</groupId>
+      <artifactId>kotlin-stdlib</artifactId>
+      <version>${kotlin.version}</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <!-- Turns the WebAssembly module into JVM bytecode, so nothing native is loaded. -->
+      <plugin>
+        <groupId>run.endive</groupId>
+        <artifactId>endive-compiler-maven-plugin</artifactId>
+        <version>${endive.version}</version>
+        <executions>
+          <execution>
+            <goals><goal>compile</goal></goals>
+            <configuration>
+              <name>ctxir.internal.CtxIrWasm</name>
+              <wasmFile>${ctxir.wasm}</wasmFile>
+              <interpreterFallback>FAIL</interpreterFallback>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <!-- The Kotlin test keeps the API pleasant to call from Kotlin. -->
+      <plugin>
+        <groupId>org.jetbrains.kotlin</groupId>
+        <artifactId>kotlin-maven-plugin</artifactId>
+        <version>${kotlin.version}</version>
+        <executions>
+          <execution>
+            <id>test-compile</id>
+            <phase>test-compile</phase>
+            <goals><goal>test-compile</goal></goals>
+            <configuration>
+              <jvmTarget>17</jvmTarget>
+              <sourceDirs><sourceDir>src/test/kotlin</sourceDir></sourceDirs>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.14.0</version>
+        <configuration>
+          <compilerArgs><arg>-Xlint:all,-processing</arg><arg>-Werror</arg></compilerArgs>
+        </configuration>
+      </plugin>
+      <plugin>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.5.4</version>
+      </plugin>
+    </plugins>
+  </build>
+</project>

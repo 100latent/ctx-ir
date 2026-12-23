@@ -12,7 +12,8 @@
 use crate::l0::{
     canonicalize_json_value, sha256_hex, ProviderTarget, RepresentationForm, SecurityLabel,
 };
-use crate::l1::{BudgetAllocation, CompileError, L1Plan, OmissionRecord};
+pub use crate::l1::{BudgetAllocation, OmissionRecord};
+use crate::l1::{CompileError, L1Plan};
 use crate::l2::{L2Layout, TailEntry};
 use crate::l3::L3WireArtifact;
 use crate::reasoning::Reasoning;

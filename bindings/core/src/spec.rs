@@ -9,10 +9,10 @@ use ctx_ir::{
         InstructionRole, L0ContextInput, PriorityTier, ProvenanceOrigin, ProviderTarget,
         SecurityLabel, TurnGroup,
     },
-    l2::TailDeltaInput,
     permissions::{MixedToolRule, ToolPermissions},
     profile::ContextProfile,
     reasoning::{Reasoning, ReasoningEffort},
+    TailDeltaInput,
 };
 use serde::Deserialize;
 use serde_json::Value;

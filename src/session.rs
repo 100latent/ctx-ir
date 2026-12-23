@@ -7,8 +7,8 @@
 //!
 //! ```rust
 //! use ctx_ir::{
-//!     builder::ContextBuilder, l0::ProviderTarget, l1::FramingAwareOracle,
-//!     response::ToolOutput, session::Session,
+//!     builder::ContextBuilder, l0::ProviderTarget, response::ToolOutput,
+//!     session::Session, FramingAwareOracle,
 //! };
 //! use serde_json::json;
 //!

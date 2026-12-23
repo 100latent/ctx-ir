@@ -28,6 +28,7 @@ flowchart LR
 | `src/permissions.rs` | Per-tool limits on which content each tool may act on, `L2Layout::authorize_tool_call` and `visible_label`, and what they do not protect against. |
 | `src/l1.rs` | Headroom deduction (`min(requested, context_window) - output_headroom - reasoning reserve`), `MeasureOracle` / `FramingAwareOracle`, fail-closed required-unit checks, 4-way strictly monotonic integer water-filling, and narrow digest-verified boxes-and-glue. |
 | `src/reasoning.rs` | `Reasoning`: off, an effort level or a token budget, fitted to what each model accepts. |
+| `src/stored.rs` | Versioned storage form for a layout between turns: `to_json`, `from_json`. |
 | `src/session.rs` | `Session`: one agent loop's context. Append turns, compact, and render the next request with a `StepReceipt`. |
 | `src/tokens.rs` | Pluggable `TokenCounter`, per-provider `HeuristicCounter` (OpenAI, Anthropic, Gemini, conservative) and `WireFraming`, `count_wire_body` for final requests, and usage calibration. |
 | `src/l2.rs` | Explicit 6-zone prefix layout (`ToolCatalog -> TenantPolicy -> RolePlaybook -> FrozenFacts -> MissionMemory -> HistoryAndDeltas`), strict `TrustedDeterministic` gating on Zones 0–3, injective data escaping, chronological `TailEntry` `append_delta`, and IFC-enforced `compact_turns`. |
@@ -55,7 +56,7 @@ use ctx_ir::{
     builder::ContextBuilder,
     compile_to_l3,
     l0::{FactStatus, PriorityTier, ProvenanceOrigin, ProviderTarget},
-    l1::FramingAwareOracle,
+    FramingAwareOracle,
 };
 use serde_json::json;
 
@@ -110,11 +111,12 @@ multi-turn agent loops with `Session`, budgets and tokenizers, persisting layout
 and moving an existing context pipeline onto ctx-ir. The lower-level types
 (`L0ContextInput`, `SourceUnit`, `TurnGroup`) stay available when you need full control.
 
-### Python and TypeScript
+### Other languages
 
-[`bindings/python`](./bindings/python) and [`bindings/js`](./bindings/js) wrap the same
-builder, agent loop and diagnostics. Neither is on PyPI or npm yet; their READMEs show how
-to install them from this repository.
+The bindings for [Python](./bindings/python), [TypeScript](./bindings/js), [Go](./bindings/go),
+[Java and Kotlin](./bindings/java), [C#](./bindings/csharp) and [Elixir](./bindings/elixir)
+wrap the same builder, agent loop and diagnostics. None is on a package registry yet; their
+READMEs show how to install them from this repository.
 
 Run the end-to-end demo across all four provider targets:
 
@@ -129,6 +131,12 @@ cargo run --example compile_demo
 3. **Fail-Closed Headroom & Strict Budget Monotonicity:** Reserves `output_headroom` plus the reasoning reserve up front, fails closed if required units overflow or exceed budget, and guarantees `selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2`.
 4. **Prompt-Cache Prefix Stability & Taint-Safe Compaction:** 6-zone layout prevents volatile tail changes (`append_delta`) or per-execution IDs from invalidating Zones 0–4; Zones 0–3 accept strictly `TrustedDeterministic` units; `compact_turns` enforces IFC on summaries/facts and preserves `SecurityLabel::join` and `content_key_ids`.
 5. **Byte-Exact Invertible Wire Lens:** `materialize()` and `lift_envelope()` verify `slot_index` and `expected_decoded_digest` and account for 100% of `wire_body` bytes across Anthropic, OpenAI Chat Completions, OpenAI Responses, and Gemini (`GenerateContent`).
+
+## Stability
+
+`ContextBuilder`, `Session` and the other modules available without a cargo feature are the
+stable interface. The compiler stages need `unstable-internals` and can change in any release.
+See [STABILITY.md](./STABILITY.md) for the versioning rules.
 
 ## Non-Goals
 

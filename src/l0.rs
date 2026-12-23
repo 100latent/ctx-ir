@@ -661,6 +661,7 @@ impl TurnGroup {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct L0ContextInput {
+    /// Always [`L0_SCHEMA_VERSION`]; any other value is refused.
     pub schema_version: u32,
     pub tenant_id: String,
     pub execution_id: String,
@@ -797,7 +798,7 @@ impl L0ContextInput {
     /// execution `"default"`.
     pub fn new(target_model: TargetModelSpec) -> Self {
         Self {
-            schema_version: 1,
+            schema_version: L0_SCHEMA_VERSION,
             tenant_id: "default".into(),
             execution_id: "default".into(),
             target_model,
@@ -913,10 +914,16 @@ impl RequestParams {
     }
 }
 
+/// The [`L0ContextInput::schema_version`] this release reads. It goes up when a field changes
+/// meaning; adding an optional field does not change it.
+pub const L0_SCHEMA_VERSION: u32 = 1;
+
 /// Errors arising during L0 validation or canonical digest computation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum L0Error {
+    /// `schema_version` is not [`L0_SCHEMA_VERSION`].
+    UnsupportedSchemaVersion(u32),
     DuplicateUnitId(String),
     AuthorityMismatch {
         unit_id: String,
@@ -960,6 +967,10 @@ pub enum L0Error {
 impl fmt::Display for L0Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnsupportedSchemaVersion(v) => write!(
+                f,
+                "L0 schema_version {v} is not supported; this release reads {L0_SCHEMA_VERSION}"
+            ),
             Self::DuplicateUnitId(id) => write!(f, "duplicate L0 unit id: {id}"),
             Self::AuthorityMismatch {
                 unit_id,
@@ -1027,6 +1038,7 @@ pub fn canonical_atom_digest(atom: &ContentAtom) -> Result<String, L0Error> {
 }
 
 /// Validates structural L0 invariants:
+/// - a `schema_version` this release reads
 /// - unique unit IDs
 /// - a coherent policy ([`validate_policy`]) that lists every tool when it sets
 ///   `tool_permissions`
@@ -1034,6 +1046,9 @@ pub fn canonical_atom_digest(atom: &ContentAtom) -> Result<String, L0Error> {
 /// - strict ordered 1:1 tool exchanges with globally unique `call_id`s across `history`
 /// - a non-blank `opening_turn` when one is set.
 pub fn validate_l0_input(input: &L0ContextInput) -> Result<(), L0Error> {
+    if input.schema_version != L0_SCHEMA_VERSION {
+        return Err(L0Error::UnsupportedSchemaVersion(input.schema_version));
+    }
     if input
         .opening_turn
         .as_deref()

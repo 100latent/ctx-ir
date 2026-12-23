@@ -12,7 +12,7 @@
 //!     compaction::{compaction_advice, CompactionSettings, CompactionUrgency},
 //!     compile_to_l2,
 //!     l0::ProviderTarget,
-//!     l1::FramingAwareOracle,
+//!     FramingAwareOracle,
 //! };
 //!
 //! let oracle = FramingAwareOracle::for_provider(ProviderTarget::Anthropic);

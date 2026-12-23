@@ -22,7 +22,7 @@ cargo package --list
 ```
 
 If you change the builder, an L0 type or an error enum, also build the bindings, which are a
-separate workspace: see `bindings/python/README.md` and `bindings/js/README.md`. A new
+separate workspace: each directory in `bindings/` has a README with its test command. A new
 `CompileError` variant needs a `kind` in `bindings/core/src/lib.rs`.
 
 ## Pull Request Process

@@ -7,6 +7,9 @@
 //! [`ContextBuilder`](ctx_ir::builder::ContextBuilder), so the bindings cannot drift from
 //! the library.
 //!
+//! This crate uses only ctx-ir's stable interface (it does not turn on
+//! `unstable-internals`), so building it also checks that the interface is enough.
+//!
 //! Unknown fields are errors everywhere. A misspelled `irreversible_actions` must not
 //! silently turn redaction off.
 
@@ -15,15 +18,14 @@ mod spec;
 use ctx_ir::{
     import::ImportError,
     l0::{AuthorityTier, DisclosureScope, L0Error, SecurityLabel, TargetModelSpec},
-    l1::{CompileError, FramingAwareOracle},
-    l2::{FactSegmentInput, L2Layout},
-    l3::{L3Error, WireRequest},
     media::MediaError,
     permissions::ToolCallRefusal,
     receipt::{explain_cache, CacheFingerprint},
+    response::output_label,
     session::Session,
+    stored,
     tokens::calibration_permille,
-    CompilePipelineError,
+    CompileError, CompilePipelineError, FactSegmentInput, FramingAwareOracle, L3Error, WireRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
@@ -170,7 +172,7 @@ enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredLayoutJson {
-    /// An `L2Layout`.
+    /// Written and read by [`ctx_ir::stored`], which versions it.
     saved: Box<RawValue>,
     token_scale: Option<u32>,
     disclosure: Option<DisclosureScope>,
@@ -190,7 +192,7 @@ impl Stored {
         let state = |e: &dyn fmt::Display| BindingError::new("state", e);
         let json: StoredLayoutJson =
             serde_json::from_str(text).map_err(|e| state(&format!("not a ctx-ir layout: {e}")))?;
-        let layout: L2Layout = serde_json::from_str(json.saved.get()).map_err(|e| state(&e))?;
+        let layout = stored::from_json(json.saved.get()).map_err(|e| state(&e))?;
         let oracle = oracle(layout.target_model(), json.token_scale)?;
         Ok(Self {
             session: Session::from_layout(layout, oracle)?,
@@ -201,7 +203,7 @@ impl Stored {
 
     fn to_text(&self) -> Result<String, BindingError> {
         let state = |e: &dyn fmt::Display| BindingError::new("state", e);
-        let saved = serde_json::to_string(self.session.layout()).map_err(|e| state(&e))?;
+        let saved = stored::to_json(self.session.layout()).map_err(|e| state(&e))?;
         to_json(&StoredLayoutJson {
             saved: RawValue::from_string(saved).map_err(|e| state(&e))?,
             token_scale: self.token_scale,
@@ -333,10 +335,8 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             }
         }
         Request::ReplyLabel { layout, sources } => {
-            // Model output is never trusted, even when everything it read was.
-            let floor = SecurityLabel::sender_supplied(AuthorityTier::UserInput);
-            let read = Stored::parse(&layout)?.session.layout().visible_label();
-            to_json(&join_labels(read.join(&floor), sources)?)
+            let label = output_label(Stored::parse(&layout)?.session.layout());
+            to_json(&join_labels(label, sources)?)
         }
         Request::SetTokenScale {
             layout,
