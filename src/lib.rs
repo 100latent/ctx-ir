@@ -78,6 +78,7 @@
 
 pub mod builder;
 pub mod cache;
+pub mod compaction;
 pub mod ifc;
 pub mod import;
 pub mod l0;

@@ -133,6 +133,8 @@ Pure incremental transitions:
 - `append_delta(prior, new_turn, state_deltas, oracle)` enforces `prior.policy`, global `call_id` uniqueness, and `usable_input_budget`, returning a `KeptPrefixReport` proving `frozen_prefix_digest` is unchanged.
 - `compact_turns(prior, compact_count, summary_id, summary_text, reconciled_facts, oracle)` always runs under `prior.policy` (a policy change requires recompiling from L0), cuts strictly at a `TurnGroup` boundary, folds `SecurityLabel::join` over all compacted turns and interleaved deltas, evaluates `summary_text` and `reconciled_facts` through `evaluate_ifc` + `project_atom`, routes non-`TrustedDeterministic` facts to Zone 4, and re-verifies `usable_input_budget`.
 
+`compaction_advice(layout, settings, incoming_tokens, oracle)` is a read-only query over the same token counts. It returns `Required` exactly when appending `incoming_tokens` would exceed `usable_input_budget`, and `Recommended` from a configurable share of it, with the smallest `compact_count` that reaches the target size.
+
 ### 4.4 `L2 -> L3`: Provider Lowering & Invertible `EnvelopeTemplate` Lens
 
 `L3` lowers `L2Layout` into an `L3WireArtifact` containing:

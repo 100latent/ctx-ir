@@ -964,6 +964,10 @@ pub fn append_delta(
 /// retained turns were admitted under that policy, so a different (for example tighter)
 /// policy requires recompiling from L0 rather than relabelling an existing layout.
 ///
+/// For Claude models with adaptive thinking, the thinking blocks of the kept turns are
+/// dropped: the model binds them to the history the summary replaces and would refuse the
+/// request. They are kept for every other target.
+///
 /// The summary is labelled with the join of every compacted entry's label. If whoever
 /// wrote it read anything else (the uncompiled transcript, omitted units, another
 /// document), use [`compact_turns_with_sources`] and declare that material's label, so
@@ -1175,7 +1179,24 @@ pub fn compact_turns_with_sources(
 
     let mut new_entries = Vec::with_capacity(1 + remaining_slice.len());
     new_entries.push(TailEntry::Turn(summary_group));
-    new_entries.extend(remaining_slice.iter().cloned());
+    let drop_reasoning = crate::compaction::drops_reasoning(&next.target_model);
+    for entry in remaining_slice {
+        let stripped = match entry {
+            TailEntry::Turn(t) if drop_reasoning => {
+                crate::compaction::without_reasoning(&t.original_turn)
+            }
+            _ => None,
+        };
+        match stripped {
+            None => new_entries.push(entry.clone()),
+            // A turn that held nothing but reasoning goes with it.
+            Some(turn) if turn.parts.is_empty() => {}
+            Some(turn) => new_entries.push(TailEntry::Turn(lower_turn_group(
+                &turn,
+                &mut HashSet::new(),
+            )?)),
+        }
+    }
     next.zone5_history_and_deltas = HistoryAndTailZone {
         entries: new_entries,
     };
