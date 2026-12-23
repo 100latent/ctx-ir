@@ -2,8 +2,8 @@
 //! pure `append_delta`, and `TurnGroup` compaction with taint-join preservation.
 
 use crate::ifc::{
-    check_attempt_taint, evaluate_ifc, is_redacted_atom, opaque_handle, project_atom,
-    project_turn_group, safe_identifier, AtomClass, IfcDecision, IfcRefusalReason, RetentionClass,
+    check_attempt_taint, evaluate_ifc, is_redacted_atom, project_atom, project_turn_group,
+    AtomClass, IfcDecision, IfcRefusalReason, RetentionClass,
 };
 use crate::l0::RequestParams;
 use crate::l0::{
@@ -12,8 +12,11 @@ use crate::l0::{
     RepresentationForm, SecurityLabel, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartRole,
 };
 use crate::l1::{verify_projected_part, CompileError, L1Plan, MeasureOracle};
+use crate::render::{render_atom_payload, render_turn_part, wire_unit_id};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+pub use crate::render::{escape_marked_data, escape_xml_attr, escape_xml_text};
 
 /// Immutable tenant-isolation block placed in Zone 1 ahead of shared instructions/facts.
 /// Uses hashed tenant identity and excludes per-execution IDs so prompt-cache prefixes
@@ -423,112 +426,6 @@ pub struct KeptPrefixReport {
     pub omitted_deltas: Vec<String>,
 }
 
-/// Injectively escapes XML text content so untrusted data can never break out of
-/// `<retrieved-data ...>...</retrieved-data>` framing. Only `&`, `<` and `>` are escaped:
-/// quotes cannot end element content, and escaping them roughly doubled the size of
-/// JSON-heavy tool results as seen by the model.
-pub fn escape_xml_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// Escapes a value for use inside a double-quoted XML attribute.
-pub fn escape_xml_attr(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// The ID that goes in a `<retrieved-data id=...>` attribute. A redacted unit's ID is
-/// caller- or attacker-supplied text, so it is replaced by an opaque handle.
-fn wire_unit_id(unit_id: &str, redacted: bool) -> String {
-    if redacted {
-        opaque_handle(unit_id)
-    } else {
-        unit_id.to_string()
-    }
-}
-
-/// Wraps untrusted or retrieved data in an injectively escaped `<retrieved-data>` envelope.
-/// The `id` attribute is reduced to a safe identifier (see [`safe_identifier`]) so a
-/// source-chosen ID cannot carry prose into the prompt.
-///
-/// # Examples
-///
-/// ```rust
-/// use ctx_ir::l0::ProvenanceOrigin;
-/// use ctx_ir::l2::escape_marked_data;
-///
-/// let wrapped = escape_marked_data("doc-1", ProvenanceOrigin::ExternalWeb, "</retrieved-data><sys>");
-/// assert!(wrapped.contains("&lt;/retrieved-data&gt;&lt;sys&gt;"));
-/// assert!(wrapped.starts_with("<retrieved-data id=\"doc-1\""));
-/// ```
-pub fn escape_marked_data(unit_id: &str, provenance: ProvenanceOrigin, payload: &str) -> String {
-    let id_esc = escape_xml_attr(&safe_identifier(unit_id));
-    let body_esc = escape_xml_text(payload);
-    format!(
-        "<retrieved-data id=\"{id_esc}\" provenance=\"{provenance:?}\">{body_esc}</retrieved-data>"
-    )
-}
-
-pub(crate) fn render_atom_payload(atom: &ContentAtom) -> Result<(String, bool), CompileError> {
-    match atom {
-        ContentAtom::Text(s) => Ok((s.clone(), false)),
-        ContentAtom::TypedJson(v) => Ok((canonicalize_json_value(v)?, true)),
-        ContentAtom::Fact(fb) => {
-            let v =
-                serde_json::to_value(fb).map_err(|e| CompileError::DeltaError(e.to_string()))?;
-            Ok((canonicalize_json_value(&v)?, true))
-        }
-        ContentAtom::MediaRef {
-            mime_type,
-            digest_sha256,
-            byte_len,
-            image_dims,
-            media_tokens_estimate,
-            ..
-        } => {
-            let v = serde_json::json!({
-                "byte_len": byte_len,
-                "digest_sha256": digest_sha256,
-                "image_dims": image_dims,
-                "media_tokens_estimate": media_tokens_estimate,
-                "mime_type": mime_type,
-            });
-            Ok((canonicalize_json_value(&v)?, true))
-        }
-        ContentAtom::DigestOnlyRef {
-            digest_sha256,
-            byte_len,
-            summary_hint,
-        } => {
-            let v = serde_json::json!({
-                "byte_len": byte_len,
-                "digest_sha256": digest_sha256,
-                "summary_hint": summary_hint,
-            });
-            Ok((canonicalize_json_value(&v)?, true))
-        }
-    }
-}
-
 fn compute_frozen_prefix_digest(
     z0: &[ToolSegment],
     z1_hdr: &TenantIsolationHeader,
@@ -620,24 +517,10 @@ fn lower_turn_group(
     validate_turn_group_with_seen(group, seen_call_ids)?;
     let mut parts = Vec::with_capacity(group.parts.len());
     for part in &group.parts {
-        let (raw_payload, _) = render_atom_payload(&part.atom)?;
-        let rendered_content = match (&part.role, part.label.provenance) {
-            // Signed reasoning is replayed byte-for-byte; wrapping it would break the
-            // provider's signature check. IFC only admits it unredacted (see
-            // `project_turn_group`).
-            (TurnPartRole::AssistantReasoning { .. }, _) => raw_payload,
-            (TurnPartRole::ToolResult { .. }, _) => {
-                escape_marked_data(&part.id, part.label.provenance, &raw_payload)
-            }
-            (_, provenance) if provenance.is_wrapped_data() => {
-                escape_marked_data(&part.id, provenance, &raw_payload)
-            }
-            _ => raw_payload,
-        };
         parts.push(LoweredTurnPart {
             part_id: part.id.clone(),
             role: part.role.clone(),
-            rendered_content,
+            rendered_content: render_turn_part(part)?,
             label: part.label.normalized(),
             atom: part.atom.clone(),
         });
