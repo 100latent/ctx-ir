@@ -54,6 +54,9 @@ Rules of thumb:
 - If a tool can return text an outsider controls (web fetch, search, email, tickets), label
   its results `external_web`. With `ImportLabels::with_tool_label` you can do this per tool
   when importing.
+- When policy refuses an older history turn (for example web content under
+  `NoExternalContent`), that turn and everything before it are left out and listed in the
+  receipt. If it refuses the newest turn, the compile fails.
 - Turn on `irreversible_actions` for any attempt that can spend money, send messages or
   change data. That is what makes web content get redacted. If the request also has tools
   that need web text, see [Safe and risky tools](#safe-and-risky-tools-in-one-request).
@@ -178,7 +181,10 @@ Compile the full input once, then add each new turn with `l2::append_delta`, and
 with `l3::compile_l2_to_l3_checked`. `append_delta` applies IFC to the new turn, leaves
 Zones 0-4 byte-identical (its `KeptPrefixReport` proves it) and fails if the budget would
 be exceeded. When history gets long, `l2::compact_turns` replaces the oldest turns with a
-summary you supply; the summary inherits the taint of what it replaces.
+summary you supply; the summary inherits the taint of what it replaces. A reconciled fact
+replaces the earlier version with the same fact or unit ID, unless that version is more
+trusted. Lower a layout only when the model should answer next: a conversation that ends
+with an assistant message is refused for Claude 4.6 and later.
 
 See `examples/agent_loop.rs`.
 
@@ -260,6 +266,8 @@ profile is held to at least 1.2x `o200k` on every sample. To tighten the estimat
 was low. `tokens::ByteRatioCounter` keeps the old 4-bytes-per-token estimate.
 
 `max_output_tokens` and `thinking_budget` are reserved before anything else is admitted.
+The request's output limit is their sum on every provider, because providers count
+reasoning against it.
 
 ## Receipts and cache diagnostics
 
@@ -302,7 +310,10 @@ is a useful baseline when measuring cache hit rates. Set one with
 `TargetCapabilities::for_target` holds the provider facts the planner needs: how many
 explicit breakpoints (Anthropic: 4, one kept for the rolling history breakpoint), the
 lookback window, the minimum cacheable prompt length per model, and whether the request
-takes a routing key. Override any field if a provider changes it.
+takes a routing key. If a provider changes a limit, or an OpenAI-compatible server lacks a
+feature, change the field and set the result with `ContextBuilder::capabilities` (stored as
+`TargetModelSpec::capabilities`). Lowering, the cache plan and the receipt then all use it.
+`validate_wire_artifact` still holds Anthropic requests to 4 breakpoints.
 
 `cache::plan_cache` combines the two into a `CachePlan`, which is also in every
 receipt (`receipt.cache_plan`). It keeps two digests apart: `content_digest` changes
@@ -378,7 +389,8 @@ between turns. Their fields are private: the only ways to get one are the compil
 deserialization. Every stage re-checks what it is given (`L1Plan::verify`,
 `L2Layout::verify`): redacted content must still be in redacted form, tool definitions and
 system zones must be trusted, the policy must match its digest, the prefix must match its
-digest, and the attempt taint must cover every label.
+digest, each history entry must match the source it was rendered from, and the attempt
+taint must cover every label.
 
 These checks catch accidental or partial edits. They do not authenticate: someone who can
 rewrite a stored layout wholesale can make it consistent. Keep stored layouts where you

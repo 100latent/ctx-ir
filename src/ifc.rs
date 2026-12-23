@@ -649,8 +649,9 @@ pub struct ProjectedTurnGroup {
 ///   opaque `call_id`, and a `tool_name` not declared in `known_tools` (the trusted tool
 ///   catalog) is replaced the same way on both sides, so pairing still validates.
 ///
-/// Returns the refusing part ID and reason if any part is refused or omitted (history
-/// parts are always required).
+/// Returns the refusing part ID and reason if any part is refused or omitted: a turn is
+/// admitted whole or not at all. The caller decides what that means; `compile_l0_to_l1`
+/// omits an older turn and fails on the newest one.
 pub fn project_turn_group(
     group: &TurnGroup,
     policy: &AttemptPolicy,

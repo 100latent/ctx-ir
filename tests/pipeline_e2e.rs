@@ -28,6 +28,7 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
                 ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => "gpt-6.2-sol".into(),
                 ProviderTarget::Gemini => "gemini-4-neon".into(),
             },
+            capabilities: None,
             context_window: 128_000,
             requested_budget: Some(64_000),
             output_headroom: 4_096,

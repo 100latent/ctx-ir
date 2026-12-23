@@ -654,6 +654,15 @@ pub fn compile_l2_to_l3(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         return Err(L3Error::EmptyConversation);
     }
 
+    if let Some(caps) = &layout.target_model.capabilities {
+        if caps.provider != layout.target_model.provider {
+            return Err(L3Error::ValidationFailed(format!(
+                "target capabilities are for {:?}, but the target is {:?}",
+                caps.provider, layout.target_model.provider
+            )));
+        }
+    }
+
     match layout.target_model.provider {
         ProviderTarget::Anthropic => lower_anthropic(layout),
         ProviderTarget::OpenAI => lower_openai_family(layout, OpenAiWireMode::ChatCompletions),
@@ -740,19 +749,27 @@ fn push_grouped_part<'a>(
     grouped.push((role, vec![item]));
 }
 
+/// The request's output limit: the answer's tokens plus the thinking budget. Every
+/// provider counts reasoning against this limit, so without the thinking budget a long
+/// chain of thought would leave no room for the answer.
+fn max_generated_tokens(layout: &L2Layout) -> Result<u32, L3Error> {
+    layout
+        .target_model
+        .output_headroom
+        .checked_add(layout.target_model.thinking_budget)
+        .ok_or_else(|| {
+            L3Error::InvalidGenerationBudget("output_headroom + thinking_budget overflow".into())
+        })
+}
+
 fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     if layout.target_model.output_headroom == 0 {
         return Err(L3Error::InvalidGenerationBudget(
             "Anthropic output_headroom must be > 0".into(),
         ));
     }
-    let max_tokens = layout
-        .target_model
-        .output_headroom
-        .checked_add(layout.target_model.thinking_budget)
-        .ok_or_else(|| {
-            L3Error::InvalidGenerationBudget("output_headroom + thinking_budget overflow".into())
-        })?;
+    let max_tokens = max_generated_tokens(layout)?;
+    let caps = layout.target_model.effective_capabilities();
 
     let mut b = WireJsonBuilder::new(
         ProviderTarget::Anthropic,
@@ -799,6 +816,11 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         match entry {
             TailEntry::Turn(turn) => {
                 for part in &turn.parts {
+                    if !caps.replays_reasoning
+                        && matches!(part.role, TurnPartRole::AssistantReasoning { .. })
+                    {
+                        continue;
+                    }
                     let role = if part.role.is_assistant() {
                         "assistant"
                     } else {
@@ -860,7 +882,6 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     // growing history is read from cache on the next turn. A cache lookup only walks
     // back `cache_lookback_blocks` blocks, so when the newest entry adds more than that
     // and a slot is spare, the end of the previous entry gets a breakpoint too.
-    let caps = crate::profile::TargetCapabilities::for_target(&layout.target_model);
     let plan = crate::cache::plan_cache(layout, &caps)
         .map_err(|e| L3Error::ValidationFailed(format!("cache plan: {e}")))?;
     let max_anthropic_breakpoints = usize::from(caps.max_cache_breakpoints);
@@ -1155,7 +1176,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     b.push_literal("]");
 
     if layout.target_model.thinking_budget > 0 {
-        if anthropic_model_uses_budget_thinking(&layout.target_model.model_id) {
+        if caps.thinking == crate::profile::ThinkingMode::Budgeted {
             if layout.target_model.thinking_budget < 1_024 {
                 return Err(L3Error::InvalidGenerationBudget(format!(
                     "model '{}' needs thinking budget_tokens >= 1024, got {}",
@@ -1398,7 +1419,7 @@ enum OpenAiWireMode {
     Responses,
 }
 
-fn openai_responses_reasoning_effort(thinking_budget: u32) -> Option<&'static str> {
+fn openai_reasoning_effort(thinking_budget: u32) -> Option<&'static str> {
     if thinking_budget == 0 {
         None
     } else if thinking_budget <= 2048 {
@@ -1463,9 +1484,10 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
         ),
     };
 
+    let max_tokens = max_generated_tokens(layout)?;
     let mut b = WireJsonBuilder::new(provider, layout.target_model.model_id.clone());
     b.push_literal(&format!("{{\"{token_field}\":"));
-    b.push_literal(&layout.target_model.output_headroom.to_string());
+    b.push_literal(&max_tokens.to_string());
     b.push_literal(&format!(",\"{items_field}\":["));
 
     let mut msg_emitted = false;
@@ -1797,25 +1819,29 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
     // The cache plan's reuse key: tenant, model and the stable segments (tools and
     // instructions by default), not the full prefix digest, so related requests keep
     // routing to the same cache when their facts or data differ.
-    let caps = crate::profile::TargetCapabilities::for_target(&layout.target_model);
+    let caps = layout.target_model.effective_capabilities();
     let plan = crate::cache::plan_cache(layout, &caps)
         .map_err(|e| L3Error::ValidationFailed(format!("cache plan: {e}")))?;
-    let cache_key = plan.reuse_key.unwrap_or_default();
-    b.push_literal(",\"prompt_cache_key\":");
-    b.push_json_string_slot(
-        &cache_key,
-        SlotMeta {
-            origin: ProvenanceOrigin::TrustedDeterministic,
-            producer_ref: "openai:prompt_cache_key".into(),
-            security_label: SecurityLabel::bottom(),
-        },
-    )?;
+    // No key when the target's capabilities say it takes none.
+    if let Some(cache_key) = plan.reuse_key {
+        b.push_literal(",\"prompt_cache_key\":");
+        b.push_json_string_slot(
+            &cache_key,
+            SlotMeta {
+                origin: ProvenanceOrigin::TrustedDeterministic,
+                producer_ref: "openai:prompt_cache_key".into(),
+                security_label: SecurityLabel::bottom(),
+            },
+        )?;
+    }
 
-    if mode == OpenAiWireMode::Responses {
-        if let Some(effort) = openai_responses_reasoning_effort(layout.target_model.thinking_budget)
-        {
-            b.push_literal(&format!(",\"reasoning\":{{\"effort\":\"{effort}\"}}"));
-        }
+    if let Some(effort) = openai_reasoning_effort(layout.target_model.thinking_budget) {
+        b.push_literal(&match mode {
+            OpenAiWireMode::ChatCompletions => format!(",\"reasoning_effort\":\"{effort}\""),
+            OpenAiWireMode::Responses => {
+                format!(",\"reasoning\":{{\"effort\":\"{effort}\"}}")
+            }
+        });
     }
 
     if !layout.zone0_tool_catalog.is_empty() {
@@ -1882,6 +1908,7 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         ));
     }
 
+    let max_tokens = max_generated_tokens(layout)?;
     let mut b = WireJsonBuilder::new(ProviderTarget::Gemini, layout.target_model.model_id.clone());
     let opening_label = SecurityLabel::bottom();
     // The opening turn is always text, so it never carries an image.
@@ -2087,7 +2114,7 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     b.push_literal("]");
 
     b.push_literal(",\"generationConfig\":{\"maxOutputTokens\":");
-    b.push_literal(&layout.target_model.output_headroom.to_string());
+    b.push_literal(&max_tokens.to_string());
     if layout.target_model.thinking_budget > 0 {
         b.push_literal(",\"thinkingConfig\":{\"thinkingBudget\":");
         b.push_literal(&layout.target_model.thinking_budget.to_string());
@@ -2895,6 +2922,17 @@ fn validate_provider_json(
                 "assistant",
                 "Anthropic",
             )?;
+            // Claude 4.6 and later reject a prefilled assistant message with a 400.
+            let model = obj["model"].as_str().unwrap_or("");
+            let last_role = obj["messages"]
+                .as_array()
+                .and_then(|m| m.last())
+                .and_then(|m| m["role"].as_str());
+            if last_role == Some("assistant") && !anthropic_model_uses_budget_thinking(model) {
+                return Err(L3Error::ValidationFailed(format!(
+                    "Anthropic conversation must end with a user message: '{model}' does not support assistant prefill"
+                )));
+            }
             let mut image_count = 0usize;
             for msg in obj["messages"].as_array().into_iter().flatten() {
                 let content = msg
@@ -3011,10 +3049,7 @@ fn validate_provider_json(
             } else {
                 "input"
             };
-            if !obj.contains_key("model")
-                || !obj.contains_key(items_key)
-                || !obj.contains_key("prompt_cache_key")
-            {
+            if !obj.contains_key("model") || !obj.contains_key(items_key) {
                 return Err(L3Error::ValidationFailed(
                     "OpenAI payload missing required top-level fields".into(),
                 ));
@@ -3198,6 +3233,7 @@ mod tests {
                     }
                     ProviderTarget::Gemini => "gemini-4-neon".into(),
                 },
+                capabilities: None,
                 context_window: 128_000,
                 requested_budget: Some(64_000),
                 output_headroom: 4_096,
@@ -3617,7 +3653,7 @@ mod tests {
 
         let parsed: serde_json::Value = serde_json::from_slice(&l3_a.wire_body).unwrap();
         assert_eq!(parsed["model"], "gpt-6.2-sol");
-        assert_eq!(parsed["max_output_tokens"], 4096);
+        assert_eq!(parsed["max_output_tokens"], 5_120);
         assert_eq!(parsed["reasoning"]["effort"], "low");
         assert!(parsed.get("messages").is_none());
         assert!(parsed.get("max_completion_tokens").is_none());

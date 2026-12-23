@@ -2,8 +2,8 @@
 //! pure `append_delta`, and `TurnGroup` compaction with taint-join preservation.
 
 use crate::ifc::{
-    check_attempt_taint, evaluate_ifc, opaque_handle, project_atom, project_turn_group,
-    safe_identifier, AtomClass, IfcDecision, IfcRefusalReason, RetentionClass,
+    check_attempt_taint, evaluate_ifc, is_redacted_atom, project_atom, project_turn_group,
+    AtomClass, IfcDecision, IfcRefusalReason, RetentionClass,
 };
 use crate::l0::RequestParams;
 use crate::l0::{
@@ -11,9 +11,12 @@ use crate::l0::{
     AttemptPolicy, AuthorityTier, ContentAtom, FactBlock, FactStatus, ProvenanceOrigin,
     RepresentationForm, SecurityLabel, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartRole,
 };
-use crate::l1::{CompileError, L1Plan, MeasureOracle};
+use crate::l1::{verify_projected_part, CompileError, L1Plan, MeasureOracle};
+use crate::render::{render_atom_payload, render_turn_part, wire_unit_id};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+pub use crate::render::{escape_marked_data, escape_xml_attr, escape_xml_text};
 
 /// Immutable tenant-isolation block placed in Zone 1 ahead of shared instructions/facts.
 /// Uses hashed tenant identity and excludes per-execution IDs so prompt-cache prefixes
@@ -208,11 +211,23 @@ pub struct L2Layout {
 impl L2Layout {
     /// Re-checks a layout, typically one loaded from storage: its policy matches
     /// `policy_digest`, Zones 0-3 hold only trusted content, the frozen-prefix digest
-    /// matches Zones 0-4, and `attempt_taint` covers every label in the layout.
+    /// matches Zones 0-4, every history entry is still admitted by IFC, stored redacted
+    /// where IFC redacts, and rendered from its own source, and `attempt_taint` covers
+    /// every label in the layout.
     /// `append_delta`, `compact_turns` and L3 lowering run this first.
     ///
     /// Like [`L1Plan::verify`] this checks consistency, not authenticity.
     pub fn verify(&self) -> Result<(), CompileError> {
+        self.verify_prefix_and_labels()?;
+        for entry in &self.zone5_history_and_deltas.entries {
+            verify_tail_entry(entry, &self.policy)?;
+        }
+        Ok(())
+    }
+
+    /// The parts of [`L2Layout::verify`] that look at the layout as a whole: policy, zone
+    /// trust, prefix digest, image pixels and taint coverage.
+    fn verify_prefix_and_labels(&self) -> Result<(), CompileError> {
         let bad = |msg: &str| Err(CompileError::InconsistentState(msg.to_string()));
         if policy_digest(&self.policy).map_err(CompileError::from)? != self.policy_digest {
             return Err(CompileError::DeltaError(
@@ -415,112 +430,6 @@ pub struct KeptPrefixReport {
     pub omitted_deltas: Vec<String>,
 }
 
-/// Injectively escapes XML text content so untrusted data can never break out of
-/// `<retrieved-data ...>...</retrieved-data>` framing. Only `&`, `<` and `>` are escaped:
-/// quotes cannot end element content, and escaping them roughly doubled the size of
-/// JSON-heavy tool results as seen by the model.
-pub fn escape_xml_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// Escapes a value for use inside a double-quoted XML attribute.
-pub fn escape_xml_attr(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// The ID that goes in a `<retrieved-data id=...>` attribute. A redacted unit's ID is
-/// caller- or attacker-supplied text, so it is replaced by an opaque handle.
-fn wire_unit_id(unit_id: &str, redacted: bool) -> String {
-    if redacted {
-        opaque_handle(unit_id)
-    } else {
-        unit_id.to_string()
-    }
-}
-
-/// Wraps untrusted or retrieved data in an injectively escaped `<retrieved-data>` envelope.
-/// The `id` attribute is reduced to a safe identifier (see [`safe_identifier`]) so a
-/// source-chosen ID cannot carry prose into the prompt.
-///
-/// # Examples
-///
-/// ```rust
-/// use ctx_ir::l0::ProvenanceOrigin;
-/// use ctx_ir::l2::escape_marked_data;
-///
-/// let wrapped = escape_marked_data("doc-1", ProvenanceOrigin::ExternalWeb, "</retrieved-data><sys>");
-/// assert!(wrapped.contains("&lt;/retrieved-data&gt;&lt;sys&gt;"));
-/// assert!(wrapped.starts_with("<retrieved-data id=\"doc-1\""));
-/// ```
-pub fn escape_marked_data(unit_id: &str, provenance: ProvenanceOrigin, payload: &str) -> String {
-    let id_esc = escape_xml_attr(&safe_identifier(unit_id));
-    let body_esc = escape_xml_text(payload);
-    format!(
-        "<retrieved-data id=\"{id_esc}\" provenance=\"{provenance:?}\">{body_esc}</retrieved-data>"
-    )
-}
-
-pub(crate) fn render_atom_payload(atom: &ContentAtom) -> Result<(String, bool), CompileError> {
-    match atom {
-        ContentAtom::Text(s) => Ok((s.clone(), false)),
-        ContentAtom::TypedJson(v) => Ok((canonicalize_json_value(v)?, true)),
-        ContentAtom::Fact(fb) => {
-            let v =
-                serde_json::to_value(fb).map_err(|e| CompileError::DeltaError(e.to_string()))?;
-            Ok((canonicalize_json_value(&v)?, true))
-        }
-        ContentAtom::MediaRef {
-            mime_type,
-            digest_sha256,
-            byte_len,
-            image_dims,
-            media_tokens_estimate,
-            ..
-        } => {
-            let v = serde_json::json!({
-                "byte_len": byte_len,
-                "digest_sha256": digest_sha256,
-                "image_dims": image_dims,
-                "media_tokens_estimate": media_tokens_estimate,
-                "mime_type": mime_type,
-            });
-            Ok((canonicalize_json_value(&v)?, true))
-        }
-        ContentAtom::DigestOnlyRef {
-            digest_sha256,
-            byte_len,
-            summary_hint,
-        } => {
-            let v = serde_json::json!({
-                "byte_len": byte_len,
-                "digest_sha256": digest_sha256,
-                "summary_hint": summary_hint,
-            });
-            Ok((canonicalize_json_value(&v)?, true))
-        }
-    }
-}
-
 fn compute_frozen_prefix_digest(
     z0: &[ToolSegment],
     z1_hdr: &TenantIsolationHeader,
@@ -541,6 +450,70 @@ fn compute_frozen_prefix_digest(
     Ok(sha256_hex(canonical.as_bytes()))
 }
 
+/// Checks a stored Zone 5 entry: IFC still admits it, content IFC redacts is in redacted
+/// form, and the text that goes on the wire is what its source renders to.
+fn verify_tail_entry(entry: &TailEntry, policy: &AttemptPolicy) -> Result<(), CompileError> {
+    let bad = |id: &str, why: &str| {
+        Err(CompileError::InconsistentState(format!(
+            "history entry '{id}' {why}"
+        )))
+    };
+    match entry {
+        TailEntry::Turn(turn) => {
+            let source = &turn.original_turn;
+            for part in &source.parts {
+                verify_projected_part(policy, part)?;
+            }
+            let mut expected = lower_turn_group(source, &mut HashSet::new())?;
+            // A compaction summary is always wrapped as data, whatever its label.
+            for (want, got) in expected.parts.iter_mut().zip(&turn.parts) {
+                if want.role == TurnPartRole::UserText
+                    && want.rendered_content != got.rendered_content
+                {
+                    want.rendered_content = escape_marked_data(
+                        &want.part_id,
+                        want.label.provenance,
+                        &render_atom_payload(&want.atom)?.0,
+                    );
+                }
+            }
+            if *turn != expected {
+                return bad(
+                    &format!("turn:{}", turn.turn_index),
+                    "does not match its source turn",
+                );
+            }
+        }
+        TailEntry::Delta(delta) => {
+            let decision = evaluate_ifc(
+                policy,
+                &delta.label,
+                AtomClass::from_atom(&delta.atom, false),
+                RetentionClass::Optional,
+            );
+            let redacted = match decision {
+                IfcDecision::AdmitFull { .. } => false,
+                IfcDecision::AdmitRedactedProjection { .. } => true,
+                IfcDecision::Omit(_) | IfcDecision::RefuseRequired(_) => {
+                    return bad(&delta.delta_id, "should have been omitted")
+                }
+            };
+            if redacted && !is_redacted_atom(&delta.atom) {
+                return bad(&delta.delta_id, "is not stored redacted");
+            }
+            let rendered = escape_marked_data(
+                &wire_unit_id(&delta.delta_id, redacted),
+                delta.label.provenance,
+                &render_atom_payload(&delta.atom)?.0,
+            );
+            if delta.rendered_content != rendered {
+                return bad(&delta.delta_id, "does not match its source");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn lower_turn_group(
     group: &TurnGroup,
     seen_call_ids: &mut HashSet<String>,
@@ -548,24 +521,10 @@ fn lower_turn_group(
     validate_turn_group_with_seen(group, seen_call_ids)?;
     let mut parts = Vec::with_capacity(group.parts.len());
     for part in &group.parts {
-        let (raw_payload, _) = render_atom_payload(&part.atom)?;
-        let rendered_content = match (&part.role, part.label.provenance) {
-            // Signed reasoning is replayed byte-for-byte; wrapping it would break the
-            // provider's signature check. IFC only admits it unredacted (see
-            // `project_turn_group`).
-            (TurnPartRole::AssistantReasoning { .. }, _) => raw_payload,
-            (TurnPartRole::ToolResult { .. }, _) => {
-                escape_marked_data(&part.id, part.label.provenance, &raw_payload)
-            }
-            (_, provenance) if provenance.is_wrapped_data() => {
-                escape_marked_data(&part.id, provenance, &raw_payload)
-            }
-            _ => raw_payload,
-        };
         parts.push(LoweredTurnPart {
             part_id: part.id.clone(),
             role: part.role.clone(),
-            rendered_content,
+            rendered_content: render_turn_part(part)?,
             label: part.label.normalized(),
             atom: part.atom.clone(),
         });
@@ -960,9 +919,34 @@ pub fn append_delta(
     Ok((next, report))
 }
 
+/// Drops the versions of a fact that a reconciled one replaces: facts with the same
+/// `fact_id`, or units with the same `unit_id`. A fact only replaces content of equal or
+/// lower trust, so a web-sourced claim cannot displace a verified fact by reusing its ID;
+/// both are then kept, each in its own zone.
+fn remove_superseded_fact(
+    layout: &mut L2Layout,
+    unit_id: &str,
+    fact_id: &str,
+    label: &SecurityLabel,
+) {
+    let outranks = |old: &SecurityLabel| {
+        label.provenance <= old.provenance && label.authority <= old.authority
+    };
+    layout
+        .zone3_frozen_facts
+        .retain(|f| !(outranks(&f.label) && (f.unit_id == unit_id || f.fact_id == fact_id)));
+    layout.zone4_mission_memory.retain(|d| {
+        let same_fact = matches!(&d.atom, ContentAtom::Fact(fb) if fb.fact_id == fact_id);
+        !(outranks(&d.label) && (d.unit_id == unit_id || same_fact))
+    });
+}
+
 /// Compacts `compact_count` leading `TurnGroup`s (and any interleaved deltas up to that
 /// group boundary) into a single taint-preserving summary turn, applying `evaluate_ifc` +
 /// `project_atom` to both the summary text and all `reconciled_facts`, and re-checking budget.
+///
+/// A reconciled fact replaces an earlier version with the same fact or unit ID, provided
+/// it is at least as trusted.
 ///
 /// Compaction always runs under the layout's own `policy`. It cannot change policy: the
 /// retained turns were admitted under that policy, so a different (for example tighter)
@@ -1078,12 +1062,17 @@ pub fn compact_turns_with_sources(
         IfcDecision::AdmitFull { .. } | IfcDecision::AdmitRedactedProjection { .. } => {}
     }
 
+    let summary_redacted = matches!(
+        summary_decision,
+        IfcDecision::AdmitRedactedProjection { .. }
+    );
     let projected_summary_atom = project_atom(
         &ContentAtom::Text(summary_text),
         &summary_id,
         &summary_id,
         summary_decision,
     );
+    let summary_id = wire_unit_id(&summary_id, summary_redacted);
     let (rendered_summary_payload, _) = render_atom_payload(&projected_summary_atom)?;
     let summary_part = LoweredTurnPart {
         part_id: summary_id.clone(),
@@ -1133,11 +1122,15 @@ pub fn compact_turns_with_sources(
             }
             IfcDecision::Omit(_) => continue,
             _ => {
+                let redacted = matches!(decision, IfcDecision::AdmitRedactedProjection { .. });
                 let raw_atom = ContentAtom::Fact(fact_in.fact);
                 let projected =
                     project_atom(&raw_atom, &fact_in.unit_id, &fact_in.display_name, decision);
                 let label = fact_in.label.normalized();
                 next.attempt_taint = next.attempt_taint.join(&label);
+                if let ContentAtom::Fact(fb) = &projected {
+                    remove_superseded_fact(&mut next, &fact_in.unit_id, &fb.fact_id, &label);
+                }
 
                 if label.provenance == ProvenanceOrigin::TrustedDeterministic
                     && label.authority == AuthorityTier::AuthoritativeFact
@@ -1163,7 +1156,7 @@ pub fn compact_turns_with_sources(
                         unit_id: fact_in.unit_id.clone(),
                         display_name: fact_in.display_name,
                         escaped_xml: escape_marked_data(
-                            &fact_in.unit_id,
+                            &wire_unit_id(&fact_in.unit_id, redacted),
                             label.provenance,
                             &payload,
                         ),
@@ -1270,6 +1263,7 @@ mod tests {
             target_model: TargetModelSpec {
                 provider: ProviderTarget::Anthropic,
                 model_id: "claude-sonnet-5-5".into(),
+                capabilities: None,
                 context_window: 100_000,
                 requested_budget: Some(50_000),
                 output_headroom: 4_000,
@@ -1332,6 +1326,7 @@ mod tests {
             target_model: TargetModelSpec {
                 provider: ProviderTarget::Anthropic,
                 model_id: "claude-sonnet-5-5".into(),
+                capabilities: None,
                 context_window: 100_000,
                 requested_budget: Some(50_000),
                 output_headroom: 4_000,

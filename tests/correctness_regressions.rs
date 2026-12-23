@@ -27,6 +27,7 @@ fn model(provider: ProviderTarget, model_id: &str, budget: u32, thinking: u32) -
     TargetModelSpec {
         provider,
         model_id: model_id.into(),
+        capabilities: None,
         context_window: 200_000,
         requested_budget: Some(budget),
         output_headroom: 2_000,

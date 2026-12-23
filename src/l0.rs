@@ -48,6 +48,12 @@ impl InstructionRole {
 pub struct TargetModelSpec {
     pub provider: ProviderTarget,
     pub model_id: String,
+    /// Overrides the built-in capability defaults for this target, for a limit the
+    /// provider has changed or an OpenAI-compatible server that lacks a feature. `None`
+    /// uses [`crate::profile::TargetCapabilities::for_target`]. Lowering, the cache plan
+    /// and the receipt all read it through [`TargetModelSpec::effective_capabilities`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<crate::profile::TargetCapabilities>,
     pub context_window: u32,
     pub requested_budget: Option<u32>,
     pub output_headroom: u32,
@@ -101,8 +107,9 @@ impl AuthorityTier {
 /// - `Secret`: never reaches any model under any policy, in any form: not in full, not
 ///   as a redacted projection, a digest or an alternate form, and not through compaction
 ///   or an incremental delta. Use it for credentials, keys and anything else whose mere
-///   digest could matter. An optional `Secret` unit or delta is omitted; a required unit,
-///   a history part or a compaction summary carrying `Secret` refuses the compile.
+///   digest could matter. An optional `Secret` unit or delta is omitted, and so is an
+///   older history turn, with everything before it. A required unit, the newest history
+///   turn or a compaction summary carrying `Secret` refuses the compile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum DisclosureScope {
     Public,
@@ -666,6 +673,7 @@ impl TargetModelSpec {
         Self {
             provider,
             model_id: model_id.into(),
+            capabilities: None,
             context_window: 200_000,
             requested_budget: None,
             output_headroom: 4_096,
@@ -673,6 +681,16 @@ impl TargetModelSpec {
             durable_zone_quantum: 4_096,
             instruction_role: InstructionRole::Developer,
         }
+    }
+}
+
+impl TargetModelSpec {
+    /// The capabilities requests are planned and lowered with: the caller's override when
+    /// set, otherwise [`crate::profile::TargetCapabilities::for_target`].
+    pub fn effective_capabilities(&self) -> crate::profile::TargetCapabilities {
+        self.capabilities
+            .clone()
+            .unwrap_or_else(|| crate::profile::TargetCapabilities::for_target(self))
     }
 }
 
