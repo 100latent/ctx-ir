@@ -38,6 +38,7 @@ fn build_demo_input(provider: ProviderTarget) -> L0ContextInput {
             disclosure_caveats: vec![],
             blind_evaluation: true,
             hired_delegation: false,
+            tool_permissions: None,
         },
         state_revision: 4,
         units: vec![

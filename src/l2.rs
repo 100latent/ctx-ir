@@ -327,6 +327,10 @@ impl L2Layout {
         // The taint covers every label, so this holds the whole layout (compaction
         // summaries, deltas and reconciled facts included) to the policy's rules.
         crate::l0::validate_policy(&self.policy)?;
+        let tools = self.zone0_tool_catalog.iter().map(|t| t.tool.name.as_str());
+        if let Some(tool) = self.policy.unlisted_tool(tools) {
+            return Err(crate::l0::L0Error::ToolWithoutPermission(tool.to_string()).into());
+        }
         check_attempt_taint(&self.policy, &self.attempt_taint)
             .map_err(CompileError::AttemptRefusedByPolicy)?;
         Ok(())
@@ -948,6 +952,10 @@ fn remove_superseded_fact(
 /// retained turns were admitted under that policy, so a different (for example tighter)
 /// policy requires recompiling from L0 rather than relabelling an existing layout.
 ///
+/// For Claude models with adaptive thinking, the thinking blocks of the kept turns are
+/// dropped: the model binds them to the history the summary replaces and would refuse the
+/// request. They are kept for every other target.
+///
 /// The summary is labelled with the join of every compacted entry's label. If whoever
 /// wrote it read anything else (the uncompiled transcript, omitted units, another
 /// document), use [`compact_turns_with_sources`] and declare that material's label, so
@@ -1168,7 +1176,24 @@ pub fn compact_turns_with_sources(
 
     let mut new_entries = Vec::with_capacity(1 + remaining_slice.len());
     new_entries.push(TailEntry::Turn(summary_group));
-    new_entries.extend(remaining_slice.iter().cloned());
+    let drop_reasoning = crate::compaction::drops_reasoning(&next.target_model);
+    for entry in remaining_slice {
+        let stripped = match entry {
+            TailEntry::Turn(t) if drop_reasoning => {
+                crate::compaction::without_reasoning(&t.original_turn)
+            }
+            _ => None,
+        };
+        match stripped {
+            None => new_entries.push(entry.clone()),
+            // A turn that held nothing but reasoning goes with it.
+            Some(turn) if turn.parts.is_empty() => {}
+            Some(turn) => new_entries.push(TailEntry::Turn(lower_turn_group(
+                &turn,
+                &mut HashSet::new(),
+            )?)),
+        }
+    }
     next.zone5_history_and_deltas = HistoryAndTailZone {
         entries: new_entries,
     };
@@ -1253,6 +1278,7 @@ mod tests {
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
+                tool_permissions: None,
             },
             state_revision: 1,
             units: vec![SourceUnit {
@@ -1288,6 +1314,7 @@ mod tests {
             disclosure_caveats: vec![],
             blind_evaluation: false,
             hired_delegation: false,
+            tool_permissions: None,
         };
         let input = L0ContextInput {
             request_params: Default::default(),
