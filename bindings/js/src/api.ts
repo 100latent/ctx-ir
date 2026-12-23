@@ -32,6 +32,12 @@ export type Label =
   | "app_state"
   | { authority: string; provenance: Provenance; disclosure?: Disclosure; [field: string]: unknown };
 
+/**
+ * `"safe"` tools may act on anything, web content included. `"risky"` tools may not act on
+ * vendor or web content. A provenance is the most tainted content the tool may act on.
+ */
+export type ToolLimit = "safe" | "risky" | Provenance;
+
 /** An image. Build one with `Image.fromBytes`, `Image.fromBase64` or `Image.fromUrl`. */
 export class Image {
   /** @internal */
@@ -113,6 +119,11 @@ export class Turn {
   /** An image from the user, joined to the user text just before it. */
   userImage(image: Image, options: { label?: Label } = {}): this {
     return this.add("user_image", { image: image.spec, label: options.label });
+  }
+
+  /** Labels the model output added after this. See `Layout.replyLabel`. */
+  assistantLabel(label: Label): this {
+    return this.add("assistant_label", { label });
   }
 
   /** Earlier model output. */
@@ -198,6 +209,14 @@ export interface Settings {
   irreversibleActions?: boolean;
   /** Other fields of the Rust `AttemptPolicy`. A field it does not have is an error. */
   policy?: Record<string, unknown>;
+  /** A limit for every tool the request offers. */
+  toolPermissions?: Readonly<Record<string, ToolLimit>>;
+  /**
+   * What gives when the request mixes content with tools that may not act on it.
+   * `"RedactContent"` (the default) redacts the content. `"RefuseCalls"` keeps it, and works
+   * only if you ask `Layout.authorizeToolCall` before you run every tool call.
+   */
+  mixedToolRule?: "RedactContent" | "RefuseCalls";
   /**
    * Sensitivity of everything added without a label (`Internal` by default), here and in
    * later turns. Imported messages keep `Internal`.
@@ -345,6 +364,23 @@ export class Layout {
       sources: options.sources,
       facts: options.facts?.map((f) => ({ status: "Verified", ...f })),
     });
+  }
+
+  /**
+   * Throws a `tool_refused` error unless a call to this tool may run. With
+   * `mixedToolRule: "RefuseCalls"`, ask before you run every tool call, on the layout whose
+   * request the model answered.
+   */
+  authorizeToolCall(toolName: string): void {
+    call("authorize_tool_call", { layout: this.#json, tool: toolName });
+  }
+
+  /**
+   * The label of the model's reply to this request, which says how tainted the content it
+   * read was. For a tool's result, pass the tool's own label too.
+   */
+  replyLabel(...sources: Label[]): Label {
+    return call("reply_label", { layout: this.#json, sources });
   }
 
   /** The request for this layout again, for example after loading it. */

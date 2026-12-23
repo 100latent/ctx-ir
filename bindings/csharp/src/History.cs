@@ -38,6 +38,11 @@ public abstract class History<T> where T : History<T>
     /// <summary>An image from the user, joined to the user text just before it.</summary>
     public T UserImage(Image image, Label? label = null) => Add("user_image", ("image", image), ("label", label));
 
+    /// <summary>
+    /// Labels the model output added after this. See <see cref="Layout.ReplyLabel"/>.
+    /// </summary>
+    public T AssistantLabel(Label label) => Add("assistant_label", ("label", label));
+
     /// <summary>Earlier model output.</summary>
     public T Assistant(string text) => Add("assistant", ("text", text));
 

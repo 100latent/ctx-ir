@@ -72,6 +72,16 @@ public final class ContextBuilder extends History<ContextBuilder> {
         return set("policy", fields);
     }
 
+    /** A limit for every tool the request offers. */
+    public ContextBuilder toolPermissions(Map<String, ToolLimit> limits) {
+        return set("tool_permissions", limits);
+    }
+
+    /** What gives when the request mixes content with tools that may not act on it. */
+    public ContextBuilder mixedToolRule(MixedToolRule rule) {
+        return set("mixed_tool_rule", rule);
+    }
+
     /**
      * The sensitivity of everything added without a label (Internal by default), here and in
      * later turns. Imported messages keep Internal.

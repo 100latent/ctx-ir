@@ -209,3 +209,30 @@ test("the WebAssembly module frees what it allocates", () => {
   for (let i = 0; i < 1_000; i++) run();
   assert.equal(wasm.memory.buffer.byteLength, before);
 });
+
+test("risky tools are refused after reading the web", () => {
+  const start = (settings: Settings) =>
+    agent({ toolPermissions: { lookup: "safe", pay: "risky" }, ...settings })
+      .tool("pay", "Pay.", { type: "object" })
+      .compile().layout;
+  const web = new Turn()
+    .toolCall("c1", "lookup", {})
+    .toolResult("c1", "lookup", "EVIL", { label: "external_web" });
+  const refused = { kind: "tool_refused" };
+
+  const before = start({ mixedToolRule: "RefuseCalls" });
+  before.authorizeToolCall("pay");
+  const after = before.append(web);
+  assert.ok(after.body.includes("EVIL"));
+  after.layout.authorizeToolCall("lookup");
+  assert.throws(() => after.layout.authorizeToolCall("pay"), refused);
+
+  // The label carries the taint to a request that never saw the page itself.
+  const notes = new Turn().assistantLabel(after.layout.replyLabel()).assistant("Notes").user("Pay");
+  assert.throws(() => before.append(notes).layout.authorizeToolCall("pay"), refused);
+
+  const redacted = start({});
+  assert.ok(!redacted.append(web).body.includes("EVIL"));
+  redacted.append(web).layout.authorizeToolCall("pay");
+  assert.throws(() => agent({ toolPermissions: {} }).compile(), { kind: "input" });
+});

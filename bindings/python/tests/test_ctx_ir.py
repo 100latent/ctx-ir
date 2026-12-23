@@ -231,6 +231,40 @@ def test_reasoning_takes_a_level_or_a_budget():
     assert body(2_000)["max_tokens"] == body(None)["max_tokens"] + 2_000
 
 
+def test_risky_tools_are_refused_after_reading_the_web():
+    limits = {"lookup": "safe", "pay": "risky"}
+
+    def start(**settings):
+        pay = agent(tool_permissions=limits, **settings).tool("pay", "Pay.", {"type": "object"})
+        return pay.compile().layout
+
+    web = Turn().tool_call("c1", "lookup", {}).tool_result("c1", "lookup", "EVIL", label="external_web")
+    before = start(mixed_tool_rule="RefuseCalls")
+    before.authorize_tool_call("pay")
+    assert before.reply_label()["provenance"] == "SenderSupplied"
+    assert before.reply_label("external_web")["provenance"] == "ExternalWeb"
+
+    after = before.append(web)
+    assert b"EVIL" in after.body
+    after.layout.authorize_tool_call("lookup")
+    assert kind(lambda: after.layout.authorize_tool_call("pay")) == "tool_refused"
+    assert kind(lambda: after.layout.authorize_tool_call("unknown")) == "tool_refused"
+    assert kind(lambda: Layout.from_json("{}").authorize_tool_call("pay")) == "state"
+
+    # The label carries the taint to a request that never saw the page itself.
+    notes = Turn().assistant_label(after.layout.reply_label()).assistant("EVIL notes").user("Pay")
+    assert kind(lambda: before.append(notes).layout.authorize_tool_call("pay")) == "tool_refused"
+
+    redacted = start().append(web)
+    assert b"EVIL" not in redacted.body
+    redacted.layout.authorize_tool_call("pay")
+
+    assert kind(agent(tool_permissions={}).compile) == "input"
+    assert kind(agent(tool_permissions={"lookup": "sage"}).compile) == "request"
+    assert kind(agent(mixed_tool_rule="RefuseCalls").compile) == "request"
+    assert kind(agent(policy={"tool_permissions": None}).compile) == "request"
+
+
 def test_open_model_settings():
     brief = ContextBuilder(
         "OpenAI", "qwen-3.5", instruction_role="System", opening_turn="Begin."

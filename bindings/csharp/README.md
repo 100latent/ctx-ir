@@ -49,6 +49,12 @@ var second = first.Layout.Append(new Turn()
 - **Long conversations:** when `Append` throws a `CtxIrException` whose `Kind` is `Budget`,
   call `Layout.Compact(turns, summaryId, summary)` and append again.
 - **Storage:** `Layout.Json` and `new Layout(text)`.
+- **Safe and risky tools in one request:** list every tool with `ToolPermissions` in
+  `Settings`. By default, content a risky tool may not act on is redacted. With
+  `MixedToolRule.RefuseCalls` it stays readable, and you must call
+  `Layout.AuthorizeToolCall(name)` before you run **every** tool call; it throws when the
+  call may not run. If you move model output into another request, label it with
+  `Layout.ReplyLabel()`.
 - **Diagnostics:** every result has a `Receipt`; the first one says what was kept, redacted
   and dropped. `Diagnostics.ExplainCache` says why a prompt cache stopped hitting.
 - **Token counts** are estimates that lean high. Correct them from billing with

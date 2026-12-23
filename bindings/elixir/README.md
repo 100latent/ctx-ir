@@ -50,6 +50,12 @@ turn =
 - **Long conversations:** when `CtxIr.append/3` returns
   `{:error, %CtxIr.Error{kind: :budget}}`, call `CtxIr.compact/5` and append again.
 - **Storage:** `layout` is a string. Store it as it is.
+- **Safe and risky tools in one request:** list every tool with `tool_permissions:
+  %{"search_web" => :safe, "send_payment" => :risky}`. By default, content a risky tool may
+  not act on is redacted. With `mixed_tool_rule: :refuse_calls` it stays readable, and you
+  must call `CtxIr.authorize_tool_call/2` before you run **every** tool call; it returns an
+  error when the call may not run. If you move model output into another request, label it
+  with `CtxIr.reply_label/2`.
 - **Diagnostics:** every result has a `receipt`; the first one says what was kept, redacted
   and dropped. `CtxIr.explain_cache/2` says why a prompt cache stopped hitting.
 - **Token counts** are estimates that lean high. Correct them from billing with

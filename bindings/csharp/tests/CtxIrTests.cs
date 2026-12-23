@@ -153,6 +153,38 @@ public class CtxIrTests
     }
 
     [Fact]
+    public void RiskyToolsAreRefusedAfterReadingTheWeb()
+    {
+        Layout Start(MixedToolRule? rule) => Agent(new()
+        {
+            ToolPermissions = new Dictionary<string, ToolLimit>
+            {
+                ["lookup"] = ToolLimit.Safe, ["pay"] = ToolLimit.UpTo(Provenance.ToolSupplied),
+            },
+            MixedToolRule = rule,
+        }).Tool("pay", "Pay.", new { type = "object" }).Compile().Layout;
+        void Refused(Layout layout) => Assert.Equal(
+            ErrorKind.ToolRefused, Assert.Throws<CtxIrException>(() => layout.AuthorizeToolCall("pay")).Kind);
+
+        var web = new Turn().ToolCall("c1", "lookup", new { }).ToolResult("c1", "lookup", "EVIL", Label.ExternalWeb);
+        var before = Start(MixedToolRule.RefuseCalls);
+        before.AuthorizeToolCall("pay");
+        var after = before.Append(web);
+        Assert.Contains("EVIL", after.Body);
+        after.Layout.AuthorizeToolCall("lookup");
+        Refused(after.Layout);
+
+        // The label carries the taint to a request that never saw the page itself.
+        var label = after.Layout.ReplyLabel(Label.ToolOutput);
+        Refused(before.Append(new Turn().AssistantLabel(label).Assistant("Notes").User("Pay")).Layout);
+
+        var redacted = Start(null).Append(web);
+        Assert.DoesNotContain("EVIL", redacted.Body);
+        redacted.Layout.AuthorizeToolCall("pay");
+        Fails(ErrorKind.Input, Agent(new() { ToolPermissions = new Dictionary<string, ToolLimit>() }).Compile);
+    }
+
+    [Fact]
     public void DisclosureAndTokenScaleSurviveStorage()
     {
         var scale = Diagnostics.CalibrationPermille(100, 150);

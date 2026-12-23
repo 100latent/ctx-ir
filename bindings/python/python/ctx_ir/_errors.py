@@ -1,7 +1,15 @@
 from typing import Literal
 
 ErrorKind = Literal[
-    "request", "input", "import", "policy", "budget", "compaction", "state", "lowering"
+    "request",
+    "input",
+    "import",
+    "policy",
+    "budget",
+    "compaction",
+    "state",
+    "lowering",
+    "tool_refused",
 ]
 
 
@@ -17,6 +25,7 @@ class CtxIrError(Exception):
     - ``state``: a stored layout is damaged, was edited, or comes from an
       unsupported release
     - ``lowering``: the provider would reject the request
+    - ``tool_refused``: the tool call may not run; see ``Layout.authorize_tool_call``
     """
 
     kind: ErrorKind

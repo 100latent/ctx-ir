@@ -8,7 +8,8 @@ export type ErrorKind =
   | "budget"
   | "compaction"
   | "state"
-  | "lowering";
+  | "lowering"
+  | "tool_refused";
 
 /**
  * A context that ctx-ir refused. Branch on `kind`:
@@ -21,6 +22,7 @@ export type ErrorKind =
  * - `compaction`: the compaction is invalid
  * - `state`: a stored layout is damaged, was edited, or comes from an unsupported release
  * - `lowering`: the provider would reject the request
+ * - `tool_refused`: the tool call may not run; see `Layout.authorizeToolCall`
  */
 export class CtxIrError extends Error {
   readonly kind: ErrorKind;

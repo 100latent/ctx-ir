@@ -47,6 +47,12 @@ second = first.layout.append(
 - **Long conversations:** when `append` raises a `CtxIrError` whose `kind` is `"budget"`,
   call `layout.compact(turns, summary_id, summary)` and append again.
 - **Storage:** `layout.to_json()` and `Layout.from_json(text)`.
+- **Safe and risky tools in one request:** list every tool with
+  `tool_permissions={"search_web": "safe", "send_payment": "risky"}`. By default, content a
+  risky tool may not act on is redacted. With `mixed_tool_rule="RefuseCalls"` it stays
+  readable, and you must call `layout.authorize_tool_call(name)` before you run **every**
+  tool call; it raises when the call may not run. If you move model output into another
+  request, label it with `layout.reply_label()`.
 - **Diagnostics:** every result has a `receipt`; the first one says what was
   kept, redacted and dropped. `explain_cache(first.cache, second.cache)` says why a prompt cache stopped hitting.
 - **Token counts** are estimates that lean high. Correct them from billing with

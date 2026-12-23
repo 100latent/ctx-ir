@@ -63,6 +63,23 @@ public record Layout(String json) {
                 Map.of("turns", turns, "summary_id", summaryId, "summary", summary, "facts", facts, "sources", sources)));
     }
 
+    /**
+     * Throws {@link CtxIrException.Kind#TOOL_REFUSED} unless a call to this tool may run. With
+     * {@link MixedToolRule#REFUSE_CALLS}, ask before you run every tool call, on the layout
+     * whose request the model answered.
+     */
+    public void authorizeToolCall(String toolName) {
+        call("authorize_tool_call", Map.of("tool", toolName));
+    }
+
+    /**
+     * The label of the model's reply to this request, which says how tainted the content it
+     * read was. For a tool's result, pass the tool's own label too.
+     */
+    public Label replyLabel(Label... sources) {
+        return new Label(call("reply_label", Map.of("sources", List.of(sources))));
+    }
+
     /** The request for this layout again, for example after loading it. */
     public Compiled lower() {
         return Compiled.from(call("lower", Map.of()));

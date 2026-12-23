@@ -58,6 +58,11 @@ public abstract sealed class History<T extends History<T>> permits ContextBuilde
         return add("user_image", "image", image, "label", label);
     }
 
+    /** Labels the model output added after this. See {@link Layout#replyLabel}. */
+    public T assistantLabel(Label label) {
+        return add("assistant_label", "label", label);
+    }
+
     /** Earlier model output. */
     public T assistant(String text) {
         return add("assistant", "text", text);

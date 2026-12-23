@@ -54,6 +54,10 @@ Reasoning = Literal[
     "ProviderDefault", "Off", "Minimal", "Low", "Medium", "High", "XHigh", "Max"
 ]
 
+ToolLimit = Union[Literal["safe", "risky"], Provenance]
+"""``safe`` tools may act on anything, web content included. ``risky`` tools may not act on
+vendor or web content. A provenance is the most tainted content the tool may act on."""
+
 Label = Union[
     Literal["external_web", "outside_supplied", "tool_output", "user_input", "app_state"],
     Mapping[str, Any],
@@ -143,6 +147,10 @@ class Turn:
         """An image from the user, joined to the user text just before it."""
         return self._add("user_image", image=image._spec, label=label)
 
+    def assistant_label(self, label: Label) -> Self:
+        """Labels the model output added after this. See :meth:`Layout.reply_label`."""
+        return self._add("assistant_label", label=label)
+
     def assistant(self, text: str) -> Self:
         """Earlier model output."""
         return self._add("assistant", text=text)
@@ -227,6 +235,8 @@ class ContextBuilder(Turn):
         reasoning: Reasoning | int | None = None,
         irreversible_actions: bool | None = None,
         policy: Mapping[str, Any] | None = None,
+        tool_permissions: Mapping[str, ToolLimit] | None = None,
+        mixed_tool_rule: Literal["RedactContent", "RefuseCalls"] | None = None,
         disclosure: Disclosure | None = None,
         instruction_role: Literal["Developer", "System"] | None = None,
         opening_turn: str | None = None,
@@ -258,6 +268,8 @@ class ContextBuilder(Turn):
             "reasoning": reasoning,
             "irreversible_actions": irreversible_actions,
             "policy": policy,
+            "tool_permissions": tool_permissions,
+            "mixed_tool_rule": mixed_tool_rule,
             "disclosure": disclosure,
             "instruction_role": instruction_role,
             "opening_turn": opening_turn,
@@ -374,6 +386,18 @@ class Layout:
             sources=sources,
             facts=[{"id": f.id, "statement": f.statement, "status": f.status} for f in facts],
         )
+
+    def authorize_tool_call(self, tool_name: str) -> None:
+        """Raises a ``tool_refused`` error unless a call to this tool may run. With
+        ``mixed_tool_rule="RefuseCalls"``, ask before you run **every** tool call, on the
+        layout whose request the model answered."""
+        _call("authorize_tool_call", layout=self._json, tool=tool_name)
+
+    def reply_label(self, *sources: Label) -> dict[str, Any]:
+        """The label of the model's reply to this request, which says how tainted the
+        content it read was. For a tool's result, pass the tool's own label too."""
+        label: dict[str, Any] = _call("reply_label", layout=self._json, sources=sources)
+        return label
 
     def lower(self) -> Compiled:
         """The request for this layout again, for example after loading it."""

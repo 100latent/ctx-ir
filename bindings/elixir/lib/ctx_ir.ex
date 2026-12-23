@@ -63,6 +63,12 @@ defmodule CtxIr do
     * `:irreversible_actions` - redacts web content. Set it for any run that can spend money,
       send messages or change data.
     * `:policy` - a map of other fields of the Rust `AttemptPolicy`
+    * `:tool_permissions` - a map from the name of every tool the request offers to `:safe`
+      (may act on anything), `:risky` (may not act on vendor or web content), or the most
+      tainted `t:provenance/0` it may act on
+    * `:mixed_tool_rule` - what gives when the request mixes content with tools that may not
+      act on it. `:redact_content` (the default) redacts the content. `:refuse_calls` keeps it,
+      and works only if you ask `authorize_tool_call/2` before you run every tool call.
     * `:disclosure` - the sensitivity of everything added without a label, here and in later
       turns: `:public`, `:internal` (the default), `:tenant_restricted`, `:confidential` or
       `:secret`. Imported messages keep `:internal`.
@@ -90,8 +96,16 @@ defmodule CtxIr do
 
   defp setting(:reasoning, :xhigh), do: "XHigh"
 
+  defp setting(:tool_permissions, limits) do
+    Map.new(limits, fn
+      {tool, limit} when limit in [:safe, :risky] -> {tool, limit}
+      {tool, provenance} -> {tool, camelize(provenance)}
+    end)
+  end
+
   defp setting(name, value)
-       when name in [:reasoning, :disclosure, :instruction_role] and is_atom(value),
+       when name in [:reasoning, :disclosure, :instruction_role, :mixed_tool_rule] and
+              is_atom(value),
        do: camelize(value)
 
   defp setting(_name, value), do: value
@@ -161,6 +175,10 @@ defmodule CtxIr do
   def user_image(target, %Image{spec: spec}, opts \\ []) do
     history(target, %{op: :user_image, image: spec}, opts, [:label])
   end
+
+  @doc "Labels the model output added after this. See `reply_label/2`."
+  @spec assistant_label(target, label) :: target when target: Context.t() | Turn.t()
+  def assistant_label(target, label), do: history(target, %{op: :assistant_label, label: label})
 
   @doc "Earlier model output."
   @spec assistant(target, String.t()) :: target when target: Context.t() | Turn.t()
@@ -287,6 +305,26 @@ defmodule CtxIr do
 
   defp kept_fact({id, statement, status}),
     do: %{id: id, statement: statement, status: camelize(status)}
+
+  @doc """
+  Returns `:ok` when a call to this tool may run, and a `:tool_refused` error when it may not.
+
+  With `mixed_tool_rule: :refuse_calls`, ask before you run every tool call, on the layout whose
+  request the model answered.
+  """
+  @spec authorize_tool_call(layout, String.t()) :: :ok | {:error, Error.t()}
+  def authorize_tool_call(layout, tool_name) do
+    with {:ok, nil} <- call(:authorize_tool_call, %{layout: layout, tool: tool_name}), do: :ok
+  end
+
+  @doc """
+  Returns the label of the model's reply to this request, which says how tainted the content it
+  read was. For a tool's result, pass the tool's own label in `sources`.
+  """
+  @spec reply_label(layout, [label]) :: {:ok, label} | {:error, Error.t()}
+  def reply_label(layout, sources \\ []) do
+    call(:reply_label, %{layout: layout, sources: sources})
+  end
 
   @doc "Returns the request for a layout again, for example after loading it."
   @spec lower(layout) :: result

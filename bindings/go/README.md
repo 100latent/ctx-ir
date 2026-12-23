@@ -49,6 +49,12 @@ second, err := first.Layout.Append(&turn)
 - **Long conversations:** when `Append` returns an error for which
   `ctxir.IsKind(err, ctxir.KindBudget)` is true, call `Layout.Compact` and append again.
 - **Storage:** `Layout.String()` and `ctxir.ParseLayout(text)`.
+- **Safe and risky tools in one request:** list every tool with `ToolPermissions` in
+  `Settings`. By default, content a risky tool may not act on is redacted. With
+  `MixedToolRule: ctxir.RefuseCalls` it stays readable, and you must call
+  `Layout.AuthorizeToolCall(name)` before you run **every** tool call; it returns an error
+  when the call may not run. If you move model output into another request, label it with
+  `Layout.ReplyLabel()`.
 - **Diagnostics:** every result has a `Receipt`; the first one says what was kept, redacted
   and dropped. `ExplainCache` says why a prompt cache stopped hitting.
 - **Token counts** are estimates that lean high. Correct them from billing with

@@ -103,6 +103,21 @@ public sealed record Layout(string Json)
             ["sources"] = (sources ?? []).ToList(),
         }));
 
+    /// <summary>
+    /// Throws <see cref="ErrorKind.ToolRefused"/> unless a call to this tool may run. With
+    /// <see cref="MixedToolRule.RefuseCalls"/>, ask before you run every tool call, on the layout
+    /// whose request the model answered.
+    /// </summary>
+    public void AuthorizeToolCall(string toolName) =>
+        Core.Call("authorize_tool_call", new() { ["layout"] = Json, ["tool"] = toolName });
+
+    /// <summary>
+    /// The label of the model's reply to this request, which says how tainted the content it read
+    /// was. For a tool's result, pass the tool's own label too.
+    /// </summary>
+    public Label ReplyLabel(params Label[] sources) =>
+        new(Core.Call("reply_label", new() { ["layout"] = Json, ["sources"] = sources }));
+
     /// <summary>The request for this layout again, for example after loading it.</summary>
     public Compiled Lower() => Compiled.From(Core.Call("lower", new() { ["layout"] = Json }));
 

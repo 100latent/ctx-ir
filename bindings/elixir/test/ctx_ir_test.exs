@@ -202,6 +202,45 @@ defmodule CtxIrTest do
     end
   end
 
+  test "risky tools are refused after reading the web" do
+    start = fn settings ->
+      ([tool_permissions: %{"lookup" => :safe, "pay" => :tool_supplied}] ++ settings)
+      |> agent()
+      |> CtxIr.tool("pay", "Pay.", %{type: "object"})
+      |> compile!()
+      |> Map.fetch!(:layout)
+    end
+
+    web =
+      CtxIr.turn()
+      |> CtxIr.tool_call("c1", "lookup", %{})
+      |> CtxIr.tool_result("c1", "lookup", "EVIL", label: :external_web)
+
+    before = start.(mixed_tool_rule: :refuse_calls)
+    assert CtxIr.authorize_tool_call(before, "pay") == :ok
+    {:ok, later} = CtxIr.append(before, web)
+    assert later.body =~ "EVIL"
+    assert CtxIr.authorize_tool_call(later.layout, "lookup") == :ok
+    assert kind(CtxIr.authorize_tool_call(later.layout, "pay")) == :tool_refused
+
+    # The label carries the taint to a request that never saw the page itself.
+    {:ok, label} = CtxIr.reply_label(later.layout, [:tool_output])
+
+    notes =
+      CtxIr.turn()
+      |> CtxIr.assistant_label(label)
+      |> CtxIr.assistant("Notes")
+      |> CtxIr.user("Pay")
+
+    {:ok, noted} = CtxIr.append(before, notes)
+    assert kind(CtxIr.authorize_tool_call(noted.layout, "pay")) == :tool_refused
+
+    {:ok, redacted} = CtxIr.append(start.([]), web)
+    refute redacted.body =~ "EVIL"
+    assert CtxIr.authorize_tool_call(redacted.layout, "pay") == :ok
+    assert kind(CtxIr.compile(agent(tool_permissions: %{}))) == :input
+  end
+
   test "disclosure and token scale survive storage" do
     {:ok, scale} = CtxIr.calibration_permille(100, 150)
     assert scale == 1_500

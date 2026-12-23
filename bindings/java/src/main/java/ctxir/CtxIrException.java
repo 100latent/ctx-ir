@@ -23,7 +23,9 @@ public final class CtxIrException extends RuntimeException {
         /** A stored layout is damaged, was edited, or comes from an unsupported release. */
         STATE,
         /** The provider would reject the request. */
-        LOWERING
+        LOWERING,
+        /** The tool call may not run. See {@link Layout#authorizeToolCall}. */
+        TOOL_REFUSED
     }
 
     private final Kind kind;

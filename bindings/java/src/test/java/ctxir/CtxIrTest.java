@@ -187,6 +187,37 @@ class CtxIrTest {
         assertEquals(plain.get("max_tokens").intValue() + 2_000, budget.get("max_tokens").intValue());
     }
 
+    private static Layout payer(MixedToolRule rule) {
+        return agent()
+                .toolPermissions(Map.of("lookup", ToolLimit.SAFE, "pay", ToolLimit.upTo(Provenance.TOOL_SUPPLIED)))
+                .mixedToolRule(rule)
+                .tool("pay", "Pay.", Map.of("type", "object"))
+                .compile()
+                .layout();
+    }
+
+    @Test
+    void riskyToolsAreRefusedAfterReadingTheWeb() {
+        Turn web = new Turn().toolCall("c1", "lookup", Map.of()).toolResult("c1", "lookup", "EVIL", Label.EXTERNAL_WEB);
+        Layout before = payer(MixedToolRule.REFUSE_CALLS);
+        before.authorizeToolCall("pay");
+        Compiled after = before.append(web);
+        assertTrue(after.body().contains("EVIL"));
+        after.layout().authorizeToolCall("lookup");
+        fails(Kind.TOOL_REFUSED, () -> after.layout().authorizeToolCall("pay"));
+
+        // The label carries the taint to a request that never saw the page itself.
+        Label label = after.layout().replyLabel(Label.TOOL_OUTPUT);
+        Layout notes = before.append(new Turn().assistantLabel(label).assistant("Notes").user("Pay"))
+                .layout();
+        fails(Kind.TOOL_REFUSED, () -> notes.authorizeToolCall("pay"));
+
+        Compiled redacted = payer(MixedToolRule.REDACT_CONTENT).append(web);
+        assertFalse(redacted.body().contains("EVIL"));
+        redacted.layout().authorizeToolCall("pay");
+        fails(Kind.INPUT, agent().toolPermissions(Map.of())::compile);
+    }
+
     @Test
     void disclosureAndTokenScaleSurviveStorage() {
         int scale = CtxIr.calibrationPermille(100, 150);

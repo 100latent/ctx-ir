@@ -19,6 +19,7 @@ use ctx_ir::{
     import::ImportError,
     l0::{AuthorityTier, DisclosureScope, L0Error, SecurityLabel, TargetModelSpec},
     media::MediaError,
+    permissions::ToolCallRefusal,
     receipt::{explain_cache, CacheFingerprint},
     session::Session,
     stored,
@@ -33,8 +34,8 @@ use std::fmt;
 /// A failure, with a stable `kind` that callers can branch on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BindingError {
-    /// One of `request`, `input`, `import`, `policy`, `budget`, `compaction`, `state` or
-    /// `lowering`.
+    /// One of `request`, `input`, `import`, `policy`, `budget`, `compaction`, `state`,
+    /// `lowering` or `tool_refused`.
     pub kind: &'static str,
     pub message: String,
 }
@@ -138,6 +139,18 @@ enum Request {
     /// Lower a stored layout again.
     Lower {
         layout: String,
+    },
+    /// Ask whether a tool call the model made from this layout may run. A refusal is an
+    /// error, so that a host that ignores the answer does not run the tool.
+    AuthorizeToolCall {
+        layout: String,
+        tool: String,
+    },
+    /// The label of the model's reply to this layout, joined with `sources`.
+    ReplyLabel {
+        layout: String,
+        #[serde(default)]
+        sources: Vec<Value>,
     },
     /// Change the token scale a layout carries.
     SetTokenScale {
@@ -298,10 +311,7 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             facts,
         } => {
             let mut stored = Stored::parse(&layout)?;
-            let mut read = SecurityLabel::bottom();
-            for source in sources {
-                read = read.join(&spec::label(source)?);
-            }
+            let read = join_labels(SecurityLabel::bottom(), sources)?;
             let facts = facts
                 .into_iter()
                 .map(|f| fact_segment(f, stored.disclosure))
@@ -312,6 +322,23 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             stored.render(Vec::new())
         }
         Request::Lower { layout } => Stored::parse(&layout)?.render(Vec::new()),
+        Request::AuthorizeToolCall { layout, tool } => {
+            match Stored::parse(&layout)?
+                .session
+                .layout()
+                .authorize_tool_call(&tool)
+            {
+                Ok(()) => to_json(&()),
+                Err(ToolCallRefusal::InvalidLayout(e)) => Err(BindingError::new("state", e)),
+                Err(refusal) => Err(BindingError::new("tool_refused", refusal)),
+            }
+        }
+        Request::ReplyLabel { layout, sources } => {
+            // Model output is never trusted, even when everything it read was.
+            let floor = SecurityLabel::sender_supplied(AuthorityTier::UserInput);
+            let read = Stored::parse(&layout)?.session.layout().visible_label();
+            to_json(&join_labels(read.join(&floor), sources)?)
+        }
         Request::SetTokenScale {
             layout,
             token_scale,
@@ -357,6 +384,12 @@ fn oracle(
         Some(0) => Err(BindingError::request("token_scale must be at least 1")),
         Some(permille) => Ok(oracle.scaled(permille)),
     }
+}
+
+fn join_labels(base: SecurityLabel, labels: Vec<Value>) -> Result<SecurityLabel, BindingError> {
+    labels
+        .into_iter()
+        .try_fold(base, |acc, spec| Ok(acc.join(&spec::label(spec)?)))
 }
 
 fn fact_segment(fact: FactSpec, disclosure: Option<DisclosureScope>) -> FactSegmentInput {

@@ -257,6 +257,54 @@ func TestReasoningTakesALevelOrABudget(t *testing.T) {
 	}
 }
 
+func TestRiskyToolsAreRefusedAfterReadingTheWeb(t *testing.T) {
+	ok := must[*Compiled](t)
+	start := func(rule MixedToolRule) Layout {
+		c := agent(Settings{
+			ToolPermissions: map[string]ToolLimit{"lookup": ToolSafe, "pay": ToolRisky},
+			MixedToolRule:   rule,
+		})
+		c.Tool("pay", "Pay.", obj{"type": "object"})
+		return ok(c.Compile()).Layout
+	}
+	authorize := func(l Layout, tool string, allowed bool) {
+		t.Helper()
+		if err := l.AuthorizeToolCall(tool); allowed && err != nil || !allowed && !IsKind(err, KindToolRefused) {
+			t.Errorf("%s: %v", tool, err)
+		}
+	}
+	var web Turn
+	web.ToolCall("c1", "lookup", obj{})
+	web.ToolResult("c1", "lookup", "EVIL", WithLabel(LabelExternalWeb))
+
+	before := start(RefuseCalls)
+	authorize(before, "pay", true)
+	after := ok(before.Append(&web))
+	if !bytes.Contains(after.Body, []byte("EVIL")) {
+		t.Error("the content should stay readable")
+	}
+	authorize(after.Layout, "lookup", true)
+	authorize(after.Layout, "pay", false)
+
+	// The label carries the taint to a request that never saw the page itself.
+	var notes Turn
+	notes.AssistantLabel(must[Label](t)(after.Layout.ReplyLabel(LabelToolOutput)))
+	notes.Assistant("Notes")
+	notes.User("Pay")
+	authorize(ok(before.Append(&notes)).Layout, "pay", false)
+
+	redacted := ok(start("").Append(&web))
+	if bytes.Contains(redacted.Body, []byte("EVIL")) {
+		t.Error("the content should be redacted")
+	}
+	authorize(redacted.Layout, "pay", true)
+
+	// An empty map lists no tools, which is not the same as setting no permissions.
+	if _, err := agent(Settings{ToolPermissions: map[string]ToolLimit{}}).Compile(); !IsKind(err, KindInput) {
+		t.Errorf("want input, got %v", err)
+	}
+}
+
 func TestLargeIntegersStayExact(t *testing.T) {
 	compiled := must[*Compiled](t)(agent(Settings{ExtraParams: obj{"seed": uint64(1<<53 + 1)}}).Compile())
 	if !bytes.Contains(compiled.Body, []byte("9007199254740993")) {

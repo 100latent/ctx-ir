@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Go, Java, Kotlin, C# and Elixir bindings
 - **`bindings/go`**, **`bindings/java`** (also for Kotlin) and **`bindings/csharp`** (new) run the WebAssembly module that the TypeScript package uses, on wazero, Endive and Wasmtime. **`bindings/elixir`** (new) is a NIF. They cover what the Python and TypeScript packages cover, and their tests check the same `tests/golden/` requests. None is published.
 
+### Per-tool permissions in the bindings
+- Every binding takes `tool_permissions` (tool name to `safe`, `risky` or a provenance) and `mixed_tool_rule`, and has `authorize_tool_call`, which fails with the new error kind `tool_refused`. `reply_label` is `visible_label` with the floor a model reply needs, and `assistant_label` puts it on model output. `tool_permissions` inside `policy` stays refused.
+
 ### Stable interface
 - **`STABILITY.md`** (new) says what is stable, how versions are numbered, and what an upgrade can do to saved layouts and prompt caches.
 - **Internals** (breaking): `ifc`, `l1`, `l2` and `l3` are private unless the `unstable-internals` feature is on. The types an application needs from them are now at the crate root, for example `ctx_ir::FramingAwareOracle`, `MeasureOracle`, `CompileError`, `L2Layout`, `L3WireArtifact`, `TailDeltaInput` and `FactSegmentInput`. The wire envelope fields of `L3WireArtifact` and the zone accessors of `L2Layout` are hidden from the documentation without the feature.

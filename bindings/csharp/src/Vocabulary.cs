@@ -40,13 +40,47 @@ public enum ErrorKind
     State,
     /// <summary>The provider would reject the request.</summary>
     Lowering,
+    /// <summary>The tool call may not run. See <see cref="Layout.AuthorizeToolCall"/>.</summary>
+    ToolRefused,
+}
+
+/// <summary>What gives when a request mixes content with tools that may not act on it.</summary>
+public enum MixedToolRule
+{
+    /// <summary>Redacts the content. The default.</summary>
+    RedactContent,
+    /// <summary>
+    /// Keeps the content readable. It works only if you ask
+    /// <see cref="Layout.AuthorizeToolCall"/> before you run every tool call.
+    /// </summary>
+    RefuseCalls,
+}
+
+/// <summary>What a tool may act on.</summary>
+[JsonConverter(typeof(SpecConverter<ToolLimit>))]
+public sealed class ToolLimit : ISpec
+{
+    private readonly string spec;
+
+    private ToolLimit(string spec) => this.spec = spec;
+
+    object ISpec.Spec => spec;
+
+    /// <summary>May act on anything, web content included.</summary>
+    public static ToolLimit Safe { get; } = new("safe");
+
+    /// <summary>May not act on vendor or web content.</summary>
+    public static ToolLimit Risky { get; } = new("risky");
+
+    /// <summary>May act on content up to this provenance.</summary>
+    public static ToolLimit UpTo(Provenance provenance) => new(provenance.ToString());
 }
 
 /// <summary>A context that ctx-ir refused.</summary>
 public sealed class CtxIrException : Exception
 {
     internal CtxIrException(string kind, string message) : base($"{kind}: {message}") =>
-        Kind = Enum.Parse<ErrorKind>(kind, ignoreCase: true);
+        Kind = Enum.Parse<ErrorKind>(kind.Replace("_", ""), ignoreCase: true);
 
     public ErrorKind Kind { get; }
 }
@@ -57,7 +91,7 @@ public sealed class Label : ISpec
 {
     private readonly object spec;
 
-    private Label(object spec) => this.spec = spec;
+    internal Label(object spec) => this.spec = spec;
 
     object ISpec.Spec => spec;
 

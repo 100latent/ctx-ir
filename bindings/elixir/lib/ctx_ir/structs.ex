@@ -10,6 +10,7 @@ defmodule CtxIr.Error do
     * `:compaction` - the compaction is invalid
     * `:state` - a stored layout is damaged, was edited, or comes from an unsupported release
     * `:lowering` - the provider would reject the request
+    * `:tool_refused` - the tool call may not run, see `CtxIr.authorize_tool_call/2`
 
   New kinds can be added, so give a `case` a default.
   """

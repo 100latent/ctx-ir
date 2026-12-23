@@ -55,6 +55,12 @@ Kotlin uses the same classes: `first.layout.append(Turn().user("Thanks"))`.
 - **Long conversations:** when `append` throws a `CtxIrException` whose `kind()` is
   `BUDGET`, call `layout.compact(turns, summaryId, summary)` and append again.
 - **Storage:** `layout.json()` and `new Layout(text)`.
+- **Safe and risky tools in one request:** list every tool with
+  `toolPermissions(Map.of("search_web", ToolLimit.SAFE, ...))`. By default, content a risky
+  tool may not act on is redacted. With `MixedToolRule.REFUSE_CALLS` it stays readable, and
+  you must call `layout.authorizeToolCall(name)` before you run **every** tool call; it
+  throws when the call may not run. If you move model output into another request, label it
+  with `layout.replyLabel()`.
 - **Diagnostics:** every result has a `receipt`; the first one says what was kept, redacted
   and dropped. `CtxIr.explainCache` says why a prompt cache stopped hitting.
 - **Token counts** are estimates that lean high. Correct them from billing with

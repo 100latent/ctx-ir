@@ -9,6 +9,7 @@ use ctx_ir::{
         InstructionRole, L0ContextInput, PriorityTier, ProvenanceOrigin, ProviderTarget,
         SecurityLabel, TurnGroup,
     },
+    permissions::{MixedToolRule, ToolPermissions},
     profile::ContextProfile,
     reasoning::{Reasoning, ReasoningEffort},
     TailDeltaInput,
@@ -49,6 +50,11 @@ pub(crate) struct ContextSpec {
     /// Fields of [`AttemptPolicy`] to change from its default.
     #[serde(default)]
     policy: Option<Value>,
+    /// Limit of every tool the request offers. See [`ToolPermissions`].
+    #[serde(default)]
+    tool_permissions: Option<BTreeMap<String, ToolLimit>>,
+    #[serde(default)]
+    mixed_tool_rule: Option<MixedToolRule>,
     /// `"standard"`, `"two_segment"` or a full [`ContextProfile`].
     #[serde(default)]
     context_profile: Option<Value>,
@@ -64,6 +70,21 @@ pub(crate) struct ContextSpec {
     units: Vec<UnitOp>,
     #[serde(default)]
     history: Vec<HistoryOp>,
+}
+
+/// `"safe"`, `"risky"`, or the most tainted provenance the tool may act on.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ToolLimit {
+    Preset(ToolPreset),
+    Max(ProvenanceOrigin),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ToolPreset {
+    Safe,
+    Risky,
 }
 
 /// `"Off"`, `"ProviderDefault"`, an effort level such as `"High"`, or a token budget.
@@ -135,6 +156,10 @@ pub(crate) enum HistoryOp {
         image: Image,
         #[serde(default)]
         label: Option<Value>,
+    },
+    /// Labels the `assistant`, `tool_call` and `reasoning` parts after it.
+    AssistantLabel {
+        label: Value,
     },
     Assistant {
         text: String,
@@ -292,7 +317,10 @@ fn check_policy_fields(policy: &Value) -> Result<(), BindingError> {
     let unsupported = policy
         .as_object()
         .and_then(|p| p.keys().find(|k| !POLICY_FIELDS.contains(&k.as_str())));
-    match unsupported {
+    match unsupported.map(String::as_str) {
+        Some("tool_permissions") => Err(BindingError::request(
+            "set tool permissions with the `tool_permissions` setting, not in `policy`",
+        )),
         Some(field) => Err(BindingError::request(format!(
             "policy field `{field}` is not supported by the bindings"
         ))),
@@ -352,6 +380,7 @@ impl HistoryOp {
                 image,
                 label: Some(l),
             } => b.user_image_with_label(image.into_atom()?, label(l)?),
+            Self::AssistantLabel { label: l } => b.assistant_label(label(l)?),
             Self::Assistant { text } => b.assistant(text),
             Self::ToolCall {
                 call_id,
@@ -425,6 +454,25 @@ impl ContextSpec {
         }
         if let Some(reasoning) = self.reasoning {
             b = b.reasoning_mode(reasoning.into());
+        }
+        match (self.tool_permissions, self.mixed_tool_rule) {
+            (Some(tools), rule) => {
+                let mut permissions = ToolPermissions::new().when_mixed(rule.unwrap_or_default());
+                for (tool, limit) in tools {
+                    permissions = match limit {
+                        ToolLimit::Preset(ToolPreset::Safe) => permissions.safe(tool),
+                        ToolLimit::Preset(ToolPreset::Risky) => permissions.risky(tool),
+                        ToolLimit::Max(provenance) => permissions.limit(tool, provenance),
+                    };
+                }
+                b = b.tool_permissions(permissions);
+            }
+            (None, Some(_)) => {
+                return Err(BindingError::request(
+                    "mixed_tool_rule does nothing without tool_permissions",
+                ))
+            }
+            (None, None) => {}
         }
         if let Some(profile) = self.context_profile {
             b = b.context_profile(match profile.as_str() {

@@ -92,6 +92,8 @@ const (
 	KindState ErrorKind = "state"
 	// KindLowering: the provider would reject the request.
 	KindLowering ErrorKind = "lowering"
+	// KindToolRefused: the tool call may not run. See [Layout.AuthorizeToolCall].
+	KindToolRefused ErrorKind = "tool_refused"
 )
 
 // Error is a context that ctx-ir refused. Get it with [errors.As], or test its kind with
@@ -199,6 +201,9 @@ func (t *Turn) UserImage(image Image, options ...Option) {
 	t.add("user_image", op{"image": image.spec}, options...)
 }
 
+// AssistantLabel labels the model output added after it. See [Layout.ReplyLabel].
+func (t *Turn) AssistantLabel(label Label) { t.add("assistant_label", op{"label": label}) }
+
 // Assistant adds earlier model output.
 func (t *Turn) Assistant(text string) { t.add("assistant", op{"text": text}) }
 
@@ -267,6 +272,29 @@ var (
 // ReasoningBudget lets the model reason for up to this many tokens.
 func ReasoningBudget(tokens uint32) Reasoning { return Reasoning{tokens} }
 
+// ToolLimit is what a tool may act on: [ToolSafe], [ToolRisky], or the most tainted
+// provenance, as in ToolLimit(SenderSupplied).
+type ToolLimit string
+
+const (
+	// ToolSafe tools may act on anything, web content included.
+	ToolSafe ToolLimit = "safe"
+	// ToolRisky tools may not act on vendor or web content.
+	ToolRisky ToolLimit = "risky"
+)
+
+// MixedToolRule says what gives when a request mixes content with tools that may not act on
+// it.
+type MixedToolRule string
+
+const (
+	// RedactContent redacts the content. It is the default.
+	RedactContent MixedToolRule = "RedactContent"
+	// RefuseCalls keeps the content readable. It works only if you ask
+	// [Layout.AuthorizeToolCall] before you run every tool call.
+	RefuseCalls MixedToolRule = "RefuseCalls"
+)
+
 // Settings are request settings. A zero value uses the Rust default.
 type Settings struct {
 	Tenant          string `json:"tenant,omitempty"`
@@ -283,6 +311,9 @@ type Settings struct {
 	IrreversibleActions bool `json:"irreversible_actions,omitempty"`
 	// Policy sets other fields of the Rust AttemptPolicy. An unknown field is an error.
 	Policy map[string]any `json:"policy,omitempty"`
+	// ToolPermissions has a limit for every tool the request offers.
+	ToolPermissions map[string]ToolLimit `json:"tool_permissions,omitzero"`
+	MixedToolRule   MixedToolRule        `json:"mixed_tool_rule,omitempty"`
 	// Disclosure is the sensitivity of everything added without a label (Internal by
 	// default), here and in later turns. Imported messages keep Internal.
 	Disclosure Disclosure `json:"disclosure,omitempty"`
@@ -479,6 +510,24 @@ func (l Layout) Compact(c Compaction) (*Compiled, error) {
 		"layout": l.text, "turns": c.Turns, "summary_id": c.SummaryID, "summary": c.Summary,
 		"facts": append([]Fact{}, c.Facts...), "sources": append([]Label{}, c.Sources...),
 	})
+}
+
+// AuthorizeToolCall returns nil when a call to this tool may run, and a [KindToolRefused]
+// error when it may not. With [RefuseCalls], ask before you run every tool call, on the
+// layout whose request the model answered.
+func (l Layout) AuthorizeToolCall(toolName string) error {
+	var none any
+	return call("authorize_tool_call", map[string]any{"layout": l.text, "tool": toolName}, &none)
+}
+
+// ReplyLabel returns the label of the model's reply to this request, which says how tainted
+// the content it read was. For a tool's result, pass the tool's own label too.
+func (l Layout) ReplyLabel(sources ...Label) (Label, error) {
+	var label json.RawMessage
+	err := call("reply_label", map[string]any{
+		"layout": l.text, "sources": append([]Label{}, sources...),
+	}, &label)
+	return Label{label}, err
 }
 
 // Lower returns the request for this layout again, for example after loading it.

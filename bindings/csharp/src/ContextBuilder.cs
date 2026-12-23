@@ -19,6 +19,12 @@ public sealed record Settings
     /// <summary>Other fields of the Rust <c>AttemptPolicy</c>. An unknown field is an error.</summary>
     public IReadOnlyDictionary<string, object?>? Policy { get; init; }
 
+    /// <summary>A limit for every tool the request offers.</summary>
+    public IReadOnlyDictionary<string, ToolLimit>? ToolPermissions { get; init; }
+
+    /// <summary>What gives when the request mixes content with tools that may not act on it.</summary>
+    public MixedToolRule? MixedToolRule { get; init; }
+
     /// <summary>
     /// The sensitivity of everything added without a label (Internal by default), here and in
     /// later turns. Imported messages keep Internal.
@@ -108,6 +114,8 @@ public sealed class ContextBuilder(Provider provider, string model, Settings? se
             // Left out when false, so that Policy can set it too.
             ["irreversible_actions"] = settings.IrreversibleActions ? true : null,
             ["policy"] = settings.Policy,
+            ["tool_permissions"] = settings.ToolPermissions,
+            ["mixed_tool_rule"] = settings.MixedToolRule?.ToString(),
             ["disclosure"] = settings.Disclosure?.ToString(),
             ["instruction_role"] = settings.InstructionRole?.ToString(),
             ["opening_turn"] = settings.OpeningTurn,
