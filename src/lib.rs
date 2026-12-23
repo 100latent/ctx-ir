@@ -89,6 +89,7 @@ pub mod media;
 pub mod profile;
 mod providers;
 pub mod receipt;
+mod render;
 pub mod tokens;
 
 use l0::L0ContextInput;
