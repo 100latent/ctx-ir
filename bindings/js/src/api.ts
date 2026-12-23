@@ -32,6 +32,12 @@ export type Label =
   | "app_state"
   | { authority: string; provenance: Provenance; disclosure?: Disclosure; [field: string]: unknown };
 
+/**
+ * `"safe"` tools may act on anything, web content included. `"risky"` tools may not act on
+ * vendor or web content. A provenance is the most tainted content the tool may act on.
+ */
+export type ToolLimit = "safe" | "risky" | Provenance;
+
 /** An image. Build one with `Image.fromBytes`, `Image.fromBase64` or `Image.fromUrl`. */
 export class Image {
   /** @internal */
@@ -115,6 +121,11 @@ export class Turn {
     return this.add("user_image", { image: image.spec, label: options.label });
   }
 
+  /** Labels the model output added after this. See `Layout.replyLabel`. */
+  assistantLabel(label: Label): this {
+    return this.add("assistant_label", { label });
+  }
+
   /** Earlier model output. */
   assistant(text: string): this {
     return this.add("assistant", { text });
@@ -171,6 +182,16 @@ export class Turn {
   }
 }
 
+export type Reasoning =
+  | "ProviderDefault"
+  | "Off"
+  | "Minimal"
+  | "Low"
+  | "Medium"
+  | "High"
+  | "XHigh"
+  | "Max";
+
 /** Request settings. Any left out use the Rust defaults. */
 export interface Settings {
   tenant?: string;
@@ -179,7 +200,8 @@ export interface Settings {
   contextWindow?: number;
   budget?: number;
   maxOutputTokens?: number;
-  thinkingBudget?: number;
+  /** A level or a token budget. Its room is reserved on top of `maxOutputTokens`. */
+  reasoning?: Reasoning | number;
   /**
    * Redacts web content. Set it for any run that can spend money, send messages or change
    * data.
@@ -187,6 +209,14 @@ export interface Settings {
   irreversibleActions?: boolean;
   /** Other fields of the Rust `AttemptPolicy`. A field it does not have is an error. */
   policy?: Record<string, unknown>;
+  /** A limit for every tool the request offers. */
+  toolPermissions?: Readonly<Record<string, ToolLimit>>;
+  /**
+   * What gives when the request mixes content with tools that may not act on it.
+   * `"RedactContent"` (the default) redacts the content. `"RefuseCalls"` keeps it, and works
+   * only if you ask `Layout.authorizeToolCall` before you run every tool call.
+   */
+  mixedToolRule?: "RedactContent" | "RefuseCalls";
   /**
    * Sensitivity of everything added without a label (`Internal` by default), here and in
    * later turns. Imported messages keep `Internal`.
@@ -336,6 +366,23 @@ export class Layout {
     });
   }
 
+  /**
+   * Throws a `tool_refused` error unless a call to this tool may run. With
+   * `mixedToolRule: "RefuseCalls"`, ask before you run every tool call, on the layout whose
+   * request the model answered.
+   */
+  authorizeToolCall(toolName: string): void {
+    call("authorize_tool_call", { layout: this.#json, tool: toolName });
+  }
+
+  /**
+   * The label of the model's reply to this request, which says how tainted the content it
+   * read was. For a tool's result, pass the tool's own label too.
+   */
+  replyLabel(...sources: Label[]): Label {
+    return call("reply_label", { layout: this.#json, sources });
+  }
+
   /** The request for this layout again, for example after loading it. */
   lower(): Compiled {
     return this.#next("lower", {});
@@ -361,8 +408,11 @@ export interface Compiled {
   layout: Layout;
   /** Prompt-cache fingerprint, for `explainCache`. */
   cache: CacheFingerprint;
-  /** What was kept, redacted and dropped, and why. Only a full compile has one. */
-  receipt: Receipt | null;
+  /**
+   * What happened. A full compile returns the Rust `CompilationReceipt`: what was kept,
+   * redacted and dropped, and why. Later steps return the shorter `StepReceipt`.
+   */
+  receipt: Receipt;
   /** IDs of deltas the policy left out. */
   omittedDeltas: string[];
 }
@@ -376,13 +426,17 @@ export interface CacheFingerprint {
   history_digests: string[];
 }
 
-/** The Rust `CompilationReceipt`; the most used fields are typed. */
+/** A receipt; the most used fields are typed. */
 export interface Receipt {
-  kept_units: { unit_id: string; zone: string; token_cost: number; redacted: boolean }[];
-  kept_turns: number;
-  redacted_turn_parts: number;
   measured_wire_tokens: number;
-  budget_retries: number;
+  whole_request_digest: string;
+  policy_digest: string;
+  /** Only from a full compile, like the next two. */
+  kept_units?: { unit_id: string; zone: string; token_cost: number; redacted: boolean }[];
+  omissions?: Record<string, unknown>[];
+  kept_turns?: number;
+  /** Turns in the request. Only from a later step. */
+  turns?: number;
   [field: string]: unknown;
 }
 
@@ -392,7 +446,7 @@ interface WireCompiled {
   measured_tokens: number;
   layout: string;
   cache: CacheFingerprint;
-  receipt: Receipt | null;
+  receipt: Receipt;
   omitted_deltas: string[];
 }
 

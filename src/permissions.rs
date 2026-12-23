@@ -187,10 +187,10 @@ impl AttemptPolicy {
 impl L2Layout {
     /// The join of the labels of everything the model can read in this request.
     ///
-    /// Label the model's reply (text and tool calls) with it joined with
-    /// `SecurityLabel::sender_supplied(AuthorityTier::UserInput)`: a request holding only
-    /// trusted content has a trusted label, but model output is never trusted. Label a tool
-    /// result with the tool's own label joined with the reply's. Unlike [`L2Layout::attempt_taint`], redacted
+    /// Label the model's reply with [`output_label`](crate::response::output_label), which
+    /// adds an untrusted floor: a request holding only trusted content has a trusted label,
+    /// but model output is never trusted. The response parser does this, and joins the
+    /// reply's label into each tool result. Unlike [`L2Layout::attempt_taint`], redacted
     /// content does not count towards the provenance, because the model sees only a stub
     /// the compiler wrote. Its disclosure tier and key IDs still count.
     pub fn visible_label(&self) -> SecurityLabel {

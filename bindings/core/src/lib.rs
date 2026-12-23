@@ -1,10 +1,11 @@
-//! JSON facade over `ctx-ir`, shared by the Python and TypeScript bindings.
+//! JSON facade over `ctx-ir`, shared by all the language bindings.
 //!
 //! [`handle`] takes one JSON request and returns one JSON response. It holds no state: a
-//! layout leaves as an opaque JSON string ([`StoredLayout`]) and is passed back to add the
-//! next turn, and ctx-ir verifies it each time. The host languages only record what the caller asked for;
-//! every default label, limit and check comes from the Rust [`ContextBuilder`], so the
-//! bindings cannot drift from the library.
+//! layout leaves as an opaque JSON string ([`StoredLayoutJson`]) and is passed back to add the
+//! next turn, and ctx-ir verifies it each time. The host languages only record what the
+//! caller asked for; every default label, limit and check comes from the Rust
+//! [`ContextBuilder`](ctx_ir::builder::ContextBuilder), so the bindings cannot drift from
+//! the library.
 //!
 //! Unknown fields are errors everywhere. A misspelled `irreversible_actions` must not
 //! silently turn redaction off.
@@ -12,27 +13,28 @@
 mod spec;
 
 use ctx_ir::{
-    compile,
     import::ImportError,
     l0::{AuthorityTier, DisclosureScope, L0Error, SecurityLabel, TargetModelSpec},
     l1::{CompileError, FramingAwareOracle},
-    l2::{append_delta, compact_turns_with_sources, FactSegmentInput, L2Layout},
-    l3::{compile_l2_to_l3_checked, measure_artifact, L3Error, L3WireArtifact},
+    l2::{FactSegmentInput, L2Layout},
+    l3::{L3Error, WireRequest},
     media::MediaError,
-    receipt::{explain_cache, CacheFingerprint, CompilationReceipt},
+    permissions::ToolCallRefusal,
+    receipt::{explain_cache, CacheFingerprint},
+    session::Session,
     tokens::calibration_permille,
     CompilePipelineError,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 use spec::{ContextSpec, DeltaSpec, FactSpec, HistoryOp};
 use std::fmt;
 
 /// A failure, with a stable `kind` that callers can branch on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BindingError {
-    /// One of `request`, `input`, `import`, `policy`, `budget`, `compaction`, `state` or
-    /// `lowering`.
+    /// One of `request`, `input`, `import`, `policy`, `budget`, `compaction`, `state`,
+    /// `lowering` or `tool_refused`.
     pub kind: &'static str,
     pub message: String,
 }
@@ -79,26 +81,13 @@ impl From<ImportError> for BindingError {
 impl From<CompileError> for BindingError {
     fn from(e: CompileError) -> Self {
         let kind = match &e {
-            CompileError::InvalidL0(_) | CompileError::InvalidAlternateForm { .. } => "input",
+            _ if e.budget_shortfall().is_some() => "budget",
+            CompileError::HeadroomExceedsWindow { .. } => "budget",
             CompileError::RequiredRefusedByPolicy { .. }
             | CompileError::AttemptRefusedByPolicy(_) => "policy",
-            // Layouts are verified before use, which leaves an over-budget tail as the only
-            // way `append_delta` raises DeltaError.
-            CompileError::HeadroomExceedsWindow { .. }
-            | CompileError::MandatoryBudgetExceeded { .. }
-            | CompileError::DeltaError(_) => "budget",
             CompileError::CompactionError(_) => "compaction",
-            CompileError::InconsistentState(_) => "state",
-        };
-        Self::new(kind, e)
-    }
-}
-
-impl From<L3Error> for BindingError {
-    fn from(e: L3Error) -> Self {
-        let kind = match &e {
-            L3Error::FinalBudgetExceeded { .. } | L3Error::InvalidGenerationBudget(_) => "budget",
-            _ => "lowering",
+            CompileError::DeltaError(_) | CompileError::InconsistentState(_) => "state",
+            _ => "input",
         };
         Self::new(kind, e)
     }
@@ -108,7 +97,11 @@ impl From<CompilePipelineError> for BindingError {
     fn from(e: CompilePipelineError) -> Self {
         match e {
             CompilePipelineError::Compile(e) => e.into(),
-            CompilePipelineError::Lower(e) => e.into(),
+            _ if e.budget_shortfall().is_some() => Self::new("budget", e),
+            CompilePipelineError::Lower(L3Error::InvalidGenerationBudget(_)) => {
+                Self::new("budget", e)
+            }
+            _ => Self::new("lowering", e),
         }
     }
 }
@@ -146,6 +139,18 @@ enum Request {
     Lower {
         layout: String,
     },
+    /// Ask whether a tool call the model made from this layout may run. A refusal is an
+    /// error, so that a host that ignores the answer does not run the tool.
+    AuthorizeToolCall {
+        layout: String,
+        tool: String,
+    },
+    /// The label of the model's reply to this layout, joined with `sources`.
+    ReplyLabel {
+        layout: String,
+        #[serde(default)]
+        sources: Vec<Value>,
+    },
     /// Change the token scale a layout carries.
     SetTokenScale {
         layout: String,
@@ -161,43 +166,75 @@ enum Request {
     },
 }
 
-/// A layout with the caller's settings that later calls need and `L2Layout` does not hold.
+/// The JSON form of [`Stored`].
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoredLayout {
-    layout: L2Layout,
+struct StoredLayoutJson {
+    /// An `L2Layout`.
+    saved: Box<RawValue>,
+    token_scale: Option<u32>,
+    disclosure: Option<DisclosureScope>,
+}
+
+/// A session with the caller's settings that later calls need and `L2Layout` does not hold.
+struct Stored {
+    session: Session<FramingAwareOracle>,
     /// Correction to token estimates, in thousandths.
     token_scale: Option<u32>,
     /// Disclosure tier of content added without an explicit label.
     disclosure: Option<DisclosureScope>,
 }
 
-impl StoredLayout {
+impl Stored {
     fn parse(text: &str) -> Result<Self, BindingError> {
-        let stored: Self = serde_json::from_str(text)
-            .map_err(|e| BindingError::new("state", format!("not a ctx-ir layout: {e}")))?;
-        // Checked here as well as in ctx-ir, so a damaged layout always reports `state`.
-        stored
-            .layout
-            .verify()
-            .map_err(|e| BindingError::new("state", e))?;
-        Ok(stored)
+        let state = |e: &dyn fmt::Display| BindingError::new("state", e);
+        let json: StoredLayoutJson =
+            serde_json::from_str(text).map_err(|e| state(&format!("not a ctx-ir layout: {e}")))?;
+        let layout: L2Layout = serde_json::from_str(json.saved.get()).map_err(|e| state(&e))?;
+        let oracle = oracle(layout.target_model(), json.token_scale)?;
+        Ok(Self {
+            session: Session::from_layout(layout, oracle)?,
+            token_scale: json.token_scale,
+            disclosure: json.disclosure,
+        })
     }
 
-    fn oracle(&self) -> Result<FramingAwareOracle, BindingError> {
-        oracle(self.layout.target_model(), self.token_scale)
+    fn to_text(&self) -> Result<String, BindingError> {
+        let state = |e: &dyn fmt::Display| BindingError::new("state", e);
+        let saved = serde_json::to_string(self.session.layout()).map_err(|e| state(&e))?;
+        to_json(&StoredLayoutJson {
+            saved: RawValue::from_string(saved).map_err(|e| state(&e))?,
+            token_scale: self.token_scale,
+            disclosure: self.disclosure,
+        })
     }
 
-    fn lower(self, omitted_deltas: Vec<String>) -> Result<String, BindingError> {
-        let oracle = self.oracle()?;
-        let artifact = compile_l2_to_l3_checked(&self.layout, &oracle)?;
+    fn render(mut self, omitted_deltas: Vec<String>) -> Result<String, BindingError> {
+        let (artifact, receipt) = self.session.render()?;
+        self.compiled(
+            artifact.into_request(),
+            receipt.measured_wire_tokens,
+            &receipt.cache,
+            &receipt,
+            omitted_deltas,
+        )
+    }
+
+    fn compiled<R: Serialize>(
+        &self,
+        request: WireRequest,
+        measured_tokens: u32,
+        cache: &CacheFingerprint,
+        receipt: &R,
+        omitted_deltas: Vec<String>,
+    ) -> Result<String, BindingError> {
         to_json(&Compiled {
-            measured_tokens: measure_artifact(&artifact, &oracle),
-            digest: artifact.whole_request_digest.clone(),
-            body: body_text(artifact)?,
-            layout: to_json(&self)?,
-            cache: CacheFingerprint::of(&self.layout)?,
-            receipt: None,
+            body: String::from_utf8(request.body).map_err(|e| BindingError::new("lowering", e))?,
+            digest: request.digest,
+            measured_tokens,
+            layout: self.to_text()?,
+            cache,
+            receipt,
             omitted_deltas,
         })
     }
@@ -205,16 +242,16 @@ impl StoredLayout {
 
 /// A provider request and what is needed to continue from it.
 #[derive(Serialize)]
-struct Compiled {
+struct Compiled<'a, R> {
     /// The exact request body. Hosts must send it as is, not re-serialize it.
     body: String,
     digest: String,
     measured_tokens: u32,
-    /// [`StoredLayout`] JSON, kept as a string so no host JSON parser rewrites its numbers.
+    /// [`StoredLayoutJson`], kept as a string so no host JSON parser rewrites its numbers.
     layout: String,
-    cache: CacheFingerprint,
-    /// Only a full compile has a receipt.
-    receipt: Option<CompilationReceipt>,
+    cache: &'a CacheFingerprint,
+    /// `CompilationReceipt` from a full compile, `StepReceipt` from every other call.
+    receipt: &'a R,
     omitted_deltas: Vec<String>,
 }
 
@@ -229,37 +266,28 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             let disclosure = context.disclosure;
             let input = context.into_input()?;
             let oracle = oracle(&input.target_model, token_scale)?;
-            let result = compile(&input, &oracle)?;
-            let stored = StoredLayout {
-                layout: result.layout,
+            let (session, artifact, receipt) = Session::start(&input, oracle)?;
+            let stored = Stored {
+                session,
                 token_scale,
                 disclosure,
             };
-            to_json(&Compiled {
-                body: body_text(result.artifact)?,
-                digest: result.receipt.whole_request_digest.clone(),
-                measured_tokens: result.receipt.measured_wire_tokens,
-                layout: to_json(&stored)?,
-                cache: result.receipt.cache.clone(),
-                receipt: Some(result.receipt),
-                omitted_deltas: Vec::new(),
-            })
+            stored.compiled(
+                artifact.into_request(),
+                receipt.measured_wire_tokens,
+                &receipt.cache,
+                &receipt,
+                Vec::new(),
+            )
         }
         Request::Append {
             layout,
             ops,
             deltas,
         } => {
-            let mut stored = StoredLayout::parse(&layout)?;
-            let oracle = stored.oracle()?;
-            let first_index = stored
-                .layout
-                .zone5_history_and_deltas()
-                .turns()
-                .map(|t| t.turn_index + 1)
-                .max()
-                .unwrap_or(0);
-            let mut turns = spec::turns(ops, first_index, stored.disclosure)?;
+            let mut stored = Stored::parse(&layout)?;
+            let first_index = stored.session.next_turn().build().turn_index;
+            let turns = spec::turns(ops, first_index, stored.disclosure)?;
             let deltas = deltas
                 .into_iter()
                 .map(DeltaSpec::into_input)
@@ -267,13 +295,11 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             if turns.is_empty() && deltas.is_empty() {
                 return Err(BindingError::request("nothing to append"));
             }
-            let last = turns.pop();
             for turn in turns {
-                stored.layout = append_delta(&stored.layout, Some(turn), Vec::new(), &oracle)?.0;
+                stored.session.append(turn, Vec::new())?;
             }
-            let (layout, report) = append_delta(&stored.layout, last, deltas, &oracle)?;
-            stored.layout = layout;
-            stored.lower(report.omitted_deltas)
+            let report = stored.session.append(None, deltas)?;
+            stored.render(report.omitted_deltas)
         }
         Request::Compact {
             layout,
@@ -283,36 +309,43 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             sources,
             facts,
         } => {
-            let mut stored = StoredLayout::parse(&layout)?;
-            let oracle = stored.oracle()?;
-            let mut read = SecurityLabel::bottom();
-            for source in sources {
-                read = read.join(&spec::label(source)?);
-            }
+            let mut stored = Stored::parse(&layout)?;
+            let read = join_labels(SecurityLabel::bottom(), sources)?;
             let facts = facts
                 .into_iter()
                 .map(|f| fact_segment(f, stored.disclosure))
                 .collect();
-            stored.layout = compact_turns_with_sources(
-                &stored.layout,
-                turns,
-                summary_id,
-                summary,
-                &read,
-                facts,
-                &oracle,
-            )?;
-            stored.lower(Vec::new())
+            stored
+                .session
+                .compact(turns, summary_id, summary, &read, facts)?;
+            stored.render(Vec::new())
         }
-        Request::Lower { layout } => StoredLayout::parse(&layout)?.lower(Vec::new()),
+        Request::Lower { layout } => Stored::parse(&layout)?.render(Vec::new()),
+        Request::AuthorizeToolCall { layout, tool } => {
+            match Stored::parse(&layout)?
+                .session
+                .layout()
+                .authorize_tool_call(&tool)
+            {
+                Ok(()) => to_json(&()),
+                Err(ToolCallRefusal::InvalidLayout(e)) => Err(BindingError::new("state", e)),
+                Err(refusal) => Err(BindingError::new("tool_refused", refusal)),
+            }
+        }
+        Request::ReplyLabel { layout, sources } => {
+            // Model output is never trusted, even when everything it read was.
+            let floor = SecurityLabel::sender_supplied(AuthorityTier::UserInput);
+            let read = Stored::parse(&layout)?.session.layout().visible_label();
+            to_json(&join_labels(read.join(&floor), sources)?)
+        }
         Request::SetTokenScale {
             layout,
             token_scale,
         } => {
-            let mut stored = StoredLayout::parse(&layout)?;
+            let mut stored = Stored::parse(&layout)?;
+            oracle(stored.session.layout().target_model(), Some(token_scale))?; // checks it
             stored.token_scale = Some(token_scale);
-            stored.oracle()?; // refuses an invalid scale
-            to_json(&to_json(&stored)?)
+            to_json(&stored.to_text()?)
         }
         Request::ExplainCache { previous, next } => {
             let explanation = explain_cache(&previous, &next);
@@ -352,22 +385,21 @@ fn oracle(
     }
 }
 
+fn join_labels(base: SecurityLabel, labels: Vec<Value>) -> Result<SecurityLabel, BindingError> {
+    labels
+        .into_iter()
+        .try_fold(base, |acc, spec| Ok(acc.join(&spec::label(spec)?)))
+}
+
 fn fact_segment(fact: FactSpec, disclosure: Option<DisclosureScope>) -> FactSegmentInput {
     let mut label = SecurityLabel::trusted(AuthorityTier::AuthoritativeFact);
     if let Some(scope) = disclosure {
         label.disclosure = scope;
     }
-    FactSegmentInput {
-        unit_id: fact.id.clone(),
-        display_name: fact.id.clone(),
-        fact: fact.into_block(),
-        label,
-        required: true,
-    }
-}
-
-fn body_text(artifact: L3WireArtifact) -> Result<String, BindingError> {
-    String::from_utf8(artifact.wire_body).map_err(|e| BindingError::new("lowering", e))
+    let mut segment = FactSegmentInput::new(fact.into_block(), label);
+    // A fact the caller asked to keep is refused loudly rather than left out.
+    segment.required = true;
+    segment
 }
 
 fn to_json<T: Serialize>(value: &T) -> Result<String, BindingError> {

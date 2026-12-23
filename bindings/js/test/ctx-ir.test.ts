@@ -110,7 +110,8 @@ test("an agent loop keeps the cached prefix", () => {
   assert.match(second.body, /📦/);
   assert.equal(explainCache(first.cache, second.cache).prefixPreserved, true);
   assert.equal(second.layout.lower().body, second.body);
-  assert.equal(first.receipt?.kept_turns, 1);
+  assert.equal(first.receipt.kept_turns, 1);
+  assert.equal(second.receipt.turns, 3);
 
   const third = second.layout.append(undefined, {
     deltas: [{ id: "eta", content: { days: 2 }, label: "app_state" }],
@@ -141,6 +142,7 @@ test("errors say what kind they are", () => {
   kind("request", () => agent({ policy: { irreversible_action: true } }).compile());
   kind("budget", () => agent({ contextWindow: 5_000, maxOutputTokens: 4_900 }).compile());
   kind("input", () => agent().toolCall("c1", "lookup", {}).compile());
+  kind("budget", () => agent({ reasoning: 500_000 }).compile());
   kind("import", () => agent().openaiMessages([{ role: "robot" }]).compile());
   kind("budget", () => layout.append(new Turn().user("x ".repeat(400_000))));
   kind("compaction", () => layout.compact(9, "s", "x"));
@@ -206,4 +208,31 @@ test("the WebAssembly module frees what it allocates", () => {
   const before = wasm.memory.buffer.byteLength;
   for (let i = 0; i < 1_000; i++) run();
   assert.equal(wasm.memory.buffer.byteLength, before);
+});
+
+test("risky tools are refused after reading the web", () => {
+  const start = (settings: Settings) =>
+    agent({ toolPermissions: { lookup: "safe", pay: "risky" }, ...settings })
+      .tool("pay", "Pay.", { type: "object" })
+      .compile().layout;
+  const web = new Turn()
+    .toolCall("c1", "lookup", {})
+    .toolResult("c1", "lookup", "EVIL", { label: "external_web" });
+  const refused = { kind: "tool_refused" };
+
+  const before = start({ mixedToolRule: "RefuseCalls" });
+  before.authorizeToolCall("pay");
+  const after = before.append(web);
+  assert.ok(after.body.includes("EVIL"));
+  after.layout.authorizeToolCall("lookup");
+  assert.throws(() => after.layout.authorizeToolCall("pay"), refused);
+
+  // The label carries the taint to a request that never saw the page itself.
+  const notes = new Turn().assistantLabel(after.layout.replyLabel()).assistant("Notes").user("Pay");
+  assert.throws(() => before.append(notes).layout.authorizeToolCall("pay"), refused);
+
+  const redacted = start({});
+  assert.ok(!redacted.append(web).body.includes("EVIL"));
+  redacted.append(web).layout.authorizeToolCall("pay");
+  assert.throws(() => agent({ toolPermissions: {} }).compile(), { kind: "input" });
 });

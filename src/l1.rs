@@ -2,41 +2,51 @@
 //! water-filling across 4 independent slots, and narrow boxes-and-glue for non-verifiable spans.
 
 use crate::ifc::{
-    check_attempt_taint, evaluate_ifc, is_redacted_atom, is_redacted_json, project_atom,
-    project_turn_group, AtomClass, IfcDecision, IfcRefusalReason, OmissionReason, RetentionClass,
+    check_attempt_taint, evaluate_ifc, is_redacted_atom, is_redacted_json, AtomClass, IfcDecision,
+    IfcRefusalReason, OmissionReason, RetentionClass,
 };
 use crate::l0::{
-    canonical_atom_digest, canonicalize_json_value, validate_l0_input, validate_policy,
-    AlternateForm, AttemptPolicy, AuthorityTier, ContentAtom, L0ContextInput, L0Error,
-    OptionalZone, PriorityTier, ProvenanceOrigin, RepresentationForm, Retention, SecurityLabel,
-    SourceUnit, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartRole,
+    canonicalize_json_value, validate_l0_input, validate_policy, AttemptPolicy, AuthorityTier,
+    ContentAtom, L0ContextInput, L0Error, OptionalZone, PriorityTier, ProvenanceOrigin,
+    ProviderTarget, RepresentationForm, RequestParams, Retention, SecurityLabel, TargetModelSpec,
+    ToolDefinition, TurnGroup, TurnPartRole,
 };
-use crate::l0::{ProviderTarget, RequestParams};
 use serde::{Deserialize, Serialize};
-use std::cmp::Reverse;
-use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::l2::{escape_marked_data, escape_xml_text, render_atom_payload};
+use crate::render::{escape_xml_text, render_atom_payload, render_turn_part};
 use crate::tokens::{
     count_wire_body, HeuristicCounter, ScaledCounter, TokenCounter, TokenizerProfile, WireFraming,
 };
 
+mod admit;
+mod budget;
+mod select;
+
+pub use budget::{compute_usable_budget, water_fill_integer};
+
 /// Compilation errors across L0 -> L1 -> L2.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CompileError {
     InvalidL0(L0Error),
     HeadroomExceedsWindow {
         effective_window: u32,
         output_headroom: u32,
-        thinking_budget: u32,
+        reasoning_reserve: u32,
     },
     RequiredRefusedByPolicy {
         unit_id: String,
         reason: IfcRefusalReason,
     },
     MandatoryBudgetExceeded {
+        required_tokens: u32,
+        usable_budget: u32,
+    },
+    /// The layout does not fit after adding a turn or compacting: compact more turns, or
+    /// recompile with a larger budget. `required_tokens` covers the prefix and all history.
+    TailBudgetExceeded {
         required_tokens: u32,
         usable_budget: u32,
     },
@@ -49,6 +59,11 @@ pub enum CompileError {
     /// A plan or layout (typically one loaded from storage) is not consistent with the
     /// policy and labels it carries.
     InconsistentState(String),
+    /// A unit that must be sent (an instruction, policy, tool or safety constraint) is out
+    /// of date under [`crate::lineage::StaleAction::Drop`]. Supply its current version.
+    StaleRequired {
+        unit_id: String,
+    },
     /// The attempt as a whole breaks a policy rule that each item met on its own (see
     /// [`crate::ifc::check_attempt_taint`]).
     AttemptRefusedByPolicy(IfcRefusalReason),
@@ -61,10 +76,10 @@ impl fmt::Display for CompileError {
             Self::HeadroomExceedsWindow {
                 effective_window,
                 output_headroom,
-                thinking_budget,
+                reasoning_reserve,
             } => write!(
                 f,
-                "output_headroom ({output_headroom}) + thinking_budget ({thinking_budget}) >= effective_window ({effective_window})"
+                "output_headroom ({output_headroom}) + reasoning reserve ({reasoning_reserve}) >= effective_window ({effective_window})"
             ),
             Self::RequiredRefusedByPolicy { unit_id, reason } => {
                 write!(f, "required unit '{unit_id}' refused by IFC policy: {reason:?}")
@@ -79,9 +94,19 @@ impl fmt::Display for CompileError {
             Self::InvalidAlternateForm { unit_id, detail } => {
                 write!(f, "invalid alternate form on unit '{unit_id}': {detail}")
             }
+            Self::TailBudgetExceeded {
+                required_tokens,
+                usable_budget,
+            } => write!(
+                f,
+                "the layout needs {required_tokens} tokens, more than the usable budget of {usable_budget}"
+            ),
             Self::DeltaError(msg) => write!(f, "delta transition error: {msg}"),
             Self::CompactionError(msg) => write!(f, "compaction error: {msg}"),
             Self::InconsistentState(msg) => write!(f, "inconsistent plan or layout: {msg}"),
+            Self::StaleRequired { unit_id } => {
+                write!(f, "required unit '{unit_id}' is out of date: a source it came from has changed")
+            }
             Self::AttemptRefusedByPolicy(reason) => {
                 write!(f, "attempt refused by IFC policy: {reason:?}")
             }
@@ -126,6 +151,38 @@ pub trait MeasureOracle {
     }
 }
 
+macro_rules! forward_measure_oracle {
+    ($($pointer:ty),*) => {$(
+        impl<T: MeasureOracle + ?Sized> MeasureOracle for $pointer {
+            fn measure_unit(
+                &self,
+                atom: &ContentAtom,
+                display_name: &str,
+                tool: Option<&ToolDefinition>,
+                provenance: ProvenanceOrigin,
+            ) -> u32 {
+                (**self).measure_unit(atom, display_name, tool, provenance)
+            }
+            fn measure_turn(&self, turn: &TurnGroup) -> u32 {
+                (**self).measure_turn(turn)
+            }
+            fn measure_fixed_overhead(&self, target: &TargetModelSpec) -> u32 {
+                (**self).measure_fixed_overhead(target)
+            }
+            fn measure_tool_catalog(&self, target: &TargetModelSpec, tool_count: usize) -> u32 {
+                (**self).measure_tool_catalog(target, tool_count)
+            }
+            fn measure_wire(&self, wire_body: &[u8]) -> u32 {
+                (**self).measure_wire(wire_body)
+            }
+        }
+    )*};
+}
+
+// Every method is forwarded, including those with defaults, so an oracle that overrides
+// one measures the same behind a pointer.
+forward_measure_oracle!(&T, Box<T>, Arc<T>);
+
 /// Default deterministic framing-aware token estimator. It renders each unit the way L2
 /// does (XML escaping, canonical JSON, the `<retrieved-data>` wrapper), counts the text
 /// with a [`TokenCounter`], and adds provider framing from [`WireFraming`].
@@ -135,6 +192,7 @@ pub trait MeasureOracle {
 /// highest rates of every provider). Plug in an exact tokenizer with
 /// [`FramingAwareOracle::with_counter`].
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct FramingAwareOracle {
     pub counter: Arc<dyn TokenCounter>,
     pub framing: WireFraming,
@@ -307,23 +365,21 @@ impl MeasureOracle for FramingAwareOracle {
                     .saturating_add(self.count(tool_name))
                     .saturating_add(8),
             };
-            // Render the part the way L2 lowers it: tool results and web/tool-supplied
-            // text are escaped into a `<retrieved-data>` wrapper, the rest goes as is.
-            let content_tokens = match render_atom_payload(&part.atom) {
-                Ok((payload, _)) => {
-                    let wrapped = matches!(part.role, TurnPartRole::ToolResult { .. })
-                        || (!matches!(part.role, TurnPartRole::AssistantReasoning { .. })
-                            && part.label.provenance.is_wrapped_data());
-                    if wrapped {
-                        self.count(&escape_marked_data(
-                            &part.id,
-                            part.label.provenance,
-                            &payload,
-                        ))
-                    } else {
-                        self.count(&payload)
-                    }
+            // Render the part the way L2 lowers it.
+            let content_tokens = match render_turn_part(part) {
+                // An encrypted reasoning item: opaque bytes, not text.
+                Ok(text)
+                    if matches!(
+                        (&part.role, &part.atom),
+                        (
+                            TurnPartRole::AssistantReasoning { .. },
+                            ContentAtom::TypedJson(_)
+                        )
+                    ) =>
+                {
+                    (text.len() as u64).div_ceil(4)
                 }
+                Ok(text) => self.count(&text),
                 Err(_) => u64::from(u32::MAX),
             };
             let media_extra = u64::from(crate::media::billed_media_tokens(&part.atom));
@@ -362,6 +418,7 @@ impl MeasureOracle for FramingAwareOracle {
 /// Note: contains ONLY admitted metadata + projected `effective_atom`/`effective_tool` —
 /// unredacted raw `SourceUnit` payloads and unselected alternates are stripped here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AdmittedUnit {
     pub unit_id: String,
     pub display_name: String,
@@ -380,6 +437,7 @@ pub struct AdmittedUnit {
 
 /// An atomic `TurnGroup` admitted into L1 with IFC projection applied to every part.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AdmittedTurn {
     pub group: TurnGroup,
     pub token_cost: u32,
@@ -388,6 +446,7 @@ pub struct AdmittedTurn {
 
 /// Record of an optional unit or turn omitted during IFC or water-filling budgeting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct OmissionRecord {
     pub unit_id: String,
     pub zone: OptionalZone,
@@ -399,6 +458,7 @@ pub struct OmissionRecord {
 /// Summary of headroom deduction and 4-slot budget allocation
 /// (`[DurableFacts, MissionMemory, SupplementalHistoryUnits, TurnHistory]`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct BudgetAllocation {
     pub usable_input_budget: u32,
     pub fixed_overhead: u32,
@@ -410,6 +470,7 @@ pub struct BudgetAllocation {
 
 /// Policy-admitted and budgeted L1 plan ready for L2 6-zone placement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct L1Plan {
     pub(crate) target_model: TargetModelSpec,
     pub(crate) tenant_id: String,
@@ -429,6 +490,11 @@ pub struct L1Plan {
     pub(crate) context_profile: crate::profile::ContextProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) opening_turn: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::lineage::LineageState::is_empty"
+    )]
+    pub(crate) lineage: crate::lineage::LineageState,
 }
 
 /// Read access. The fields are private so a plan or layout can only come from the
@@ -490,47 +556,8 @@ impl L1Plan {
         for t in &self.admitted_turns {
             taint = taint.join(&t.group.aggregated_label);
             for part in &t.group.parts {
-                // Projection stores each part's effective label (group floor joined with
-                // the part's own), so the part label is what IFC judged.
-                let label = part.label.normalized();
-                let decision = evaluate_ifc(
-                    &self.policy,
-                    &label,
-                    AtomClass::from_atom(&part.atom, false),
-                    RetentionClass::Required,
-                );
-                match decision {
-                    IfcDecision::RefuseRequired(reason) => {
-                        return Err(CompileError::RequiredRefusedByPolicy {
-                            unit_id: part.id.clone(),
-                            reason,
-                        })
-                    }
-                    IfcDecision::Omit(_) => {
-                        return bad(format!("history part '{}' should be refused", part.id))
-                    }
-                    IfcDecision::AdmitRedactedProjection { .. } => {
-                        let args_ok = match &part.role {
-                            TurnPartRole::AssistantToolUse { arguments, .. } => {
-                                is_redacted_json(arguments)
-                            }
-                            TurnPartRole::AssistantReasoning { .. } => false,
-                            _ => true,
-                        };
-                        // A tool call's own atom is empty text; everything else must be
-                        // in redacted form.
-                        let atom_ok = is_redacted_atom(&part.atom)
-                            || matches!(&part.atom, ContentAtom::Text(t) if t.is_empty());
-                        if !atom_ok || !args_ok {
-                            return bad(format!(
-                                "history part '{}' is not stored redacted",
-                                part.id
-                            ));
-                        }
-                    }
-                    IfcDecision::AdmitFull { .. } => {}
-                }
-                taint = taint.join(&label);
+                verify_projected_part(&self.policy, part)?;
+                taint = taint.join(&part.label);
             }
         }
         if taint.join(&self.attempt_taint) != self.attempt_taint.normalized() {
@@ -604,607 +631,87 @@ impl L1Plan {
     }
 }
 
-/// Computes usable input budget after deducting `output_headroom + thinking_budget`.
-/// Fails closed if headroom leaves zero or negative usable budget.
-///
-/// # Examples
-///
-/// ```rust
-/// use ctx_ir::l0::{ProviderTarget, TargetModelSpec};
-/// use ctx_ir::l1::compute_usable_budget;
-///
-/// let spec = TargetModelSpec {
-///     provider: ProviderTarget::OpenAI,
-///     model_id: "gpt-6.2-sol".into(),
-///     context_window: 128_000,
-///     requested_budget: Some(32_000),
-///     output_headroom: 4_096,
-///     thinking_budget: 1_024,
-///     durable_zone_quantum: 4_096,
-///     instruction_role: Default::default(),
-/// };
-/// assert_eq!(compute_usable_budget(&spec)?, 26_880);
-/// # Ok::<(), ctx_ir::l1::CompileError>(())
-/// ```
-pub fn compute_usable_budget(spec: &TargetModelSpec) -> Result<u32, CompileError> {
-    let effective_window = match spec.requested_budget {
-        Some(cap) => cap.min(spec.context_window),
-        None => spec.context_window,
-    };
-    let reserved = u64::from(spec.output_headroom) + u64::from(spec.thinking_budget);
-    if reserved >= u64::from(effective_window) {
-        return Err(CompileError::HeadroomExceedsWindow {
-            effective_window,
-            output_headroom: spec.output_headroom,
-            thinking_budget: spec.thinking_budget,
-        });
-    }
-    Ok(effective_window - (reserved as u32))
-}
-
-/// Strictly monotonic weighted integer water-filling over 4 independent slots:
-/// `[DurableFacts, MissionMemory, SupplementalHistoryUnits, TurnHistory]`.
-///
-/// Guarantees `alloc(B1)[z] <= alloc(B2)[z]` for all `B1 < B2` and all `z`.
-///
-/// # Examples
-///
-/// ```rust
-/// use ctx_ir::l1::water_fill_integer;
-///
-/// let a = water_fill_integer(50, [100, 100, 100, 100], [4, 3, 2, 3]);
-/// let b = water_fill_integer(80, [100, 100, 100, 100], [4, 3, 2, 3]);
-/// for z in 0..4 {
-///     assert!(a[z] <= b[z]);
-/// }
-/// ```
-pub fn water_fill_integer(remaining: u32, demands: [u32; 4], weights: [u32; 4]) -> [u32; 4] {
-    let mut alloc = [0u32; 4];
-    let mut rem = remaining;
-
-    loop {
-        let mut active = [false; 4];
-        let mut active_weight_sum = 0u32;
-        for z in 0..4 {
-            if alloc[z] < demands[z] && weights[z] > 0 {
-                active[z] = true;
-                active_weight_sum = active_weight_sum.saturating_add(weights[z]);
+/// Re-checks one projected history part against `policy`: IFC still admits it, and
+/// anything IFC would redact is in redacted form. Shared by [`L1Plan::verify`] and
+/// [`crate::l2::L2Layout::verify`].
+pub(crate) fn verify_projected_part(
+    policy: &AttemptPolicy,
+    part: &crate::l0::TurnPartNode,
+) -> Result<(), CompileError> {
+    // Projection stores each part's effective label (group floor joined with
+    // the part's own), so the part label is what IFC judged.
+    let label = part.label.normalized();
+    let decision = evaluate_ifc(
+        policy,
+        &label,
+        AtomClass::from_atom(&part.atom, false),
+        RetentionClass::Required,
+    );
+    match decision {
+        IfcDecision::RefuseRequired(reason) => {
+            return Err(CompileError::RequiredRefusedByPolicy {
+                unit_id: part.id.clone(),
+                reason,
+            })
+        }
+        IfcDecision::Omit(_) => {
+            return Err(CompileError::InconsistentState(format!(
+                "history part '{}' should be refused",
+                part.id
+            )))
+        }
+        IfcDecision::AdmitRedactedProjection { .. } => {
+            let args_ok = match &part.role {
+                TurnPartRole::AssistantToolUse { arguments, .. } => is_redacted_json(arguments),
+                TurnPartRole::AssistantReasoning { .. } => false,
+                _ => true,
+            };
+            // A tool call's own atom is empty text; everything else must be
+            // in redacted form.
+            let atom_ok = is_redacted_atom(&part.atom)
+                || matches!(&part.atom, ContentAtom::Text(t) if t.is_empty());
+            if !atom_ok || !args_ok {
+                return Err(CompileError::InconsistentState(format!(
+                    "history part '{}' is not stored redacted",
+                    part.id
+                )));
             }
         }
-        if rem == 0 || active_weight_sum == 0 {
-            break;
-        }
-
-        let mut min_full_rounds = rem / active_weight_sum;
-        for z in 0..4 {
-            if active[z] {
-                let rounds_to_cap = (demands[z] - alloc[z]) / weights[z];
-                min_full_rounds = min_full_rounds.min(rounds_to_cap);
-            }
-        }
-
-        if min_full_rounds > 0 {
-            for z in 0..4 {
-                if active[z] {
-                    let add = min_full_rounds * weights[z];
-                    alloc[z] += add;
-                    rem -= add;
-                }
-            }
-            continue;
-        }
-
-        let mut progressed = false;
-        'cycle: for z in 0..4 {
-            if !active[z] {
-                continue;
-            }
-            for _ in 0..weights[z] {
-                if rem == 0 {
-                    break 'cycle;
-                }
-                if alloc[z] < demands[z] {
-                    alloc[z] += 1;
-                    rem -= 1;
-                    progressed = true;
-                } else {
-                    break;
-                }
-            }
-        }
-        if !progressed {
-            break;
-        }
-    }
-
-    alloc
-}
-
-fn validate_unit_alternates(unit: &SourceUnit) -> Result<(), CompileError> {
-    if unit.verifiable_claim && !unit.alternates.is_empty() {
-        return Err(CompileError::InvalidAlternateForm {
-            unit_id: unit.id.clone(),
-            detail: "verifiable claims must remain single-form (alternates forbidden)".into(),
-        });
-    }
-    for alt in &unit.alternates {
-        if alt.producer_digest_sha256.trim().is_empty() {
-            return Err(CompileError::InvalidAlternateForm {
-                unit_id: unit.id.clone(),
-                detail: format!("alternate form {:?} lacks producer_digest_sha256", alt.form),
-            });
-        }
-        let actual_digest = canonical_atom_digest(&alt.atom)?;
-        if actual_digest != alt.producer_digest_sha256 {
-            return Err(CompileError::InvalidAlternateForm {
-                unit_id: unit.id.clone(),
-                detail: format!(
-                    "alternate form {:?} producer_digest_sha256 mismatch: expected {actual_digest}, got {}",
-                    alt.form, alt.producer_digest_sha256
-                ),
-            });
-        }
+        IfcDecision::AdmitFull { .. } => {}
     }
     Ok(())
 }
 
-/// Evaluates `TurnGroup` history under IFC. Each part is judged under the group's
-/// aggregated label joined with its own, and redacted tool-call pairs keep matching
-/// opaque call IDs (see [`project_turn_group`]).
-fn evaluate_turn_group_ifc(
-    group: &TurnGroup,
-    policy: &AttemptPolicy,
-    known_tools: &HashSet<String>,
-    target: ProviderTarget,
-    oracle: &dyn MeasureOracle,
-) -> Result<AdmittedTurn, CompileError> {
-    let projected = project_turn_group(group, policy, known_tools, target)
-        .map_err(|(unit_id, reason)| CompileError::RequiredRefusedByPolicy { unit_id, reason })?;
-    let token_cost = oracle.measure_turn(&projected.group);
-    Ok(AdmittedTurn {
-        group: projected.group,
-        token_cost,
-        redacted_parts: projected.redacted_parts,
-    })
-}
-
-struct OptionalCandidate {
-    unit_id: String,
-    display_name: String,
-    authority: AuthorityTier,
-    label: SecurityLabel,
-    retention: Retention,
-    verifiable_claim: bool,
-    alternates: Vec<AlternateForm>,
-    effective_atom: ContentAtom,
-    effective_tool: Option<ToolDefinition>,
-    full_cost: u32,
-    redacted: bool,
-    elided_standing: bool,
-}
-
-/// Priority rank of an optional candidate. Only optional units become candidates, so the
-/// `Required` arm is defensive: it ranks first instead of panicking.
-fn optional_rank(retention: &Retention) -> (PriorityTier, u16) {
-    match retention {
-        Retention::Optional { tier, score_bp, .. } => (*tier, *score_bp),
-        Retention::Required(_) => (PriorityTier::P0Critical, u16::MAX),
-    }
-}
-
-fn checked_sum_u32<I: Iterator<Item = u32>>(iter: I) -> Option<u32> {
-    let mut acc = 0u64;
-    for v in iter {
-        acc = acc.checked_add(u64::from(v))?;
-    }
-    u32::try_from(acc).ok()
-}
-
 /// Lowers `L0ContextInput` through IFC admission, headroom reservation, fail-closed
 /// mandatory checks, and strictly monotonic 4-slot integer water-filling into `L1Plan`.
+///
+/// Three stages: `admit` decides what policy lets in, `budget` splits the tokens, and
+/// `select` picks what fits.
 pub fn compile_l0_to_l1(
     input: &L0ContextInput,
     oracle: &dyn MeasureOracle,
 ) -> Result<L1Plan, CompileError> {
     validate_l0_input(input)?;
     input.context_profile.validate()?;
+    // Stale content is dropped before anything is judged or budgeted.
+    let prepared = crate::lineage::prepare_input(input, oracle)?;
+    let input = prepared.input.as_ref();
     let usable_input_budget = compute_usable_budget(&input.target_model)?;
-    let tool_count = input
-        .units
-        .iter()
-        .filter(|u| u.tool_definition.is_some())
-        .count();
-    // The opening turn is reserved whether or not it is sent: whether the conversation
-    // ends up empty is only known after budgeting.
-    let opening_turn_cost = input.opening_turn.as_ref().map_or(0, |text| {
-        oracle.measure_unit(
-            &ContentAtom::Text(text.clone()),
-            "opening_turn",
-            None,
-            ProvenanceOrigin::TrustedDeterministic,
-        )
-    });
-    let fixed_overhead = oracle
-        .measure_fixed_overhead(&input.target_model)
-        .saturating_add(oracle.measure_tool_catalog(&input.target_model, tool_count))
-        .saturating_add(opening_turn_cost);
+    let fixed_overhead =
+        budget::measure_fixed(input, oracle).saturating_add(prepared.notice_reserve);
 
-    let mut attempt_taint = SecurityLabel::bottom();
-    let mut mandatory_units = Vec::new();
-    let mut optional_by_zone: [Vec<OptionalCandidate>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut omissions = Vec::new();
-
-    for unit in &input.units {
-        validate_unit_alternates(unit)?;
-        let ret_class = RetentionClass::from_retention(&unit.retention);
-        let atom_class = AtomClass::from_atom(&unit.atom, unit.tool_definition.is_some());
-        let decision = evaluate_ifc(&input.policy, &unit.label, atom_class, ret_class);
-
-        match (&unit.retention, decision) {
-            (Retention::Required(_), IfcDecision::RefuseRequired(reason)) => {
-                return Err(CompileError::RequiredRefusedByPolicy {
-                    unit_id: unit.id.clone(),
-                    reason,
-                });
-            }
-            (Retention::Required(_), IfcDecision::Omit(_)) => {
-                return Err(CompileError::RequiredRefusedByPolicy {
-                    unit_id: unit.id.clone(),
-                    reason: IfcRefusalReason::NoExternalContentCaveat,
-                });
-            }
-            (
-                Retention::Optional {
-                    tier,
-                    score_bp,
-                    zone_hint,
-                },
-                IfcDecision::Omit(reason),
-            ) => {
-                omissions.push(OmissionRecord {
-                    unit_id: unit.id.clone(),
-                    zone: *zone_hint,
-                    tier: *tier,
-                    score_bp: *score_bp,
-                    reason,
-                });
-            }
-            (
-                Retention::Optional {
-                    tier,
-                    score_bp,
-                    zone_hint,
-                },
-                IfcDecision::RefuseRequired(_),
-            ) => {
-                // `evaluate_ifc` never refuses an optional unit, but if it ever did, the
-                // safe outcome is to omit it rather than abort the library caller.
-                omissions.push(OmissionRecord {
-                    unit_id: unit.id.clone(),
-                    zone: *zone_hint,
-                    tier: *tier,
-                    score_bp: *score_bp,
-                    reason: OmissionReason::CaveatRefused,
-                });
-            }
-            (Retention::Required(_), d) => {
-                let effective_atom = project_atom(&unit.atom, &unit.id, &unit.display_name, d);
-                let effective_tool = if matches!(d, IfcDecision::AdmitFull { .. }) {
-                    unit.tool_definition.clone()
-                } else {
-                    None
-                };
-                let token_cost = oracle.measure_unit(
-                    &effective_atom,
-                    &unit.display_name,
-                    effective_tool.as_ref(),
-                    unit.label.provenance,
-                );
-                let redacted = matches!(d, IfcDecision::AdmitRedactedProjection { .. });
-                let elided_standing = matches!(
-                    d,
-                    IfcDecision::AdmitFull {
-                        elide_standing: true
-                    } | IfcDecision::AdmitRedactedProjection {
-                        elide_standing: true,
-                        ..
-                    }
-                );
-                let producer_digest_sha256 = Some(canonical_atom_digest(&effective_atom)?);
-                attempt_taint = attempt_taint.join(&unit.label);
-                mandatory_units.push(AdmittedUnit {
-                    unit_id: unit.id.clone(),
-                    display_name: unit.display_name.clone(),
-                    authority: unit.authority,
-                    label: unit.label.normalized(),
-                    retention: unit.retention,
-                    verifiable_claim: unit.verifiable_claim,
-                    producer_digest_sha256,
-                    selected_form: RepresentationForm::Full,
-                    effective_atom,
-                    effective_tool,
-                    token_cost,
-                    redacted,
-                    elided_standing,
-                });
-            }
-            (Retention::Optional { zone_hint, .. }, d) => {
-                let effective_atom = project_atom(&unit.atom, &unit.id, &unit.display_name, d);
-                let effective_tool = if matches!(d, IfcDecision::AdmitFull { .. }) {
-                    unit.tool_definition.clone()
-                } else {
-                    None
-                };
-                let token_cost = oracle.measure_unit(
-                    &effective_atom,
-                    &unit.display_name,
-                    effective_tool.as_ref(),
-                    unit.label.provenance,
-                );
-                let redacted = matches!(d, IfcDecision::AdmitRedactedProjection { .. });
-                let elided_standing = matches!(
-                    d,
-                    IfcDecision::AdmitFull {
-                        elide_standing: true
-                    } | IfcDecision::AdmitRedactedProjection {
-                        elide_standing: true,
-                        ..
-                    }
-                );
-                optional_by_zone[zone_hint.index()].push(OptionalCandidate {
-                    unit_id: unit.id.clone(),
-                    display_name: unit.display_name.clone(),
-                    authority: unit.authority,
-                    label: unit.label.normalized(),
-                    retention: unit.retention,
-                    verifiable_claim: unit.verifiable_claim,
-                    alternates: unit.alternates.clone(),
-                    effective_atom,
-                    effective_tool,
-                    full_cost: token_cost,
-                    redacted,
-                    elided_standing,
-                });
-            }
-        }
-    }
-
-    // Tool names declared by trusted catalog entries are not attacker-controlled, so a
-    // redacted tool call may keep its name when it matches one of them.
-    let known_tools: HashSet<String> = input
-        .units
-        .iter()
-        .filter(|u| u.label.provenance == ProvenanceOrigin::TrustedDeterministic)
-        .filter_map(|u| u.tool_definition.as_ref().map(|t| t.name.clone()))
-        .collect();
-    let mut candidate_turns = Vec::with_capacity(input.history.len());
-    for group in &input.history {
-        candidate_turns.push(evaluate_turn_group_ifc(
-            group,
-            &input.policy,
-            &known_tools,
-            input.target_model.provider,
-            oracle,
-        )?);
-    }
-    // The newest TurnGroup is the request being answered (the latest user turn or tool
-    // results). It is always required: dropping it would yield a request with no question.
-    // When it opens on the assistant side (for example a tool call with its results), the
-    // pin reaches back to the nearest group that opens with user text, so the kept
-    // history never starts with an assistant message.
-    let pin_start = candidate_turns
-        .iter()
-        .rposition(|t| t.group.starts_with_user())
-        .unwrap_or(candidate_turns.len().saturating_sub(1));
-    let pinned_turns: Vec<AdmittedTurn> = if candidate_turns.is_empty() {
-        Vec::new()
-    } else {
-        candidate_turns.split_off(pin_start)
-    };
-    let pinned_turn_cost = checked_sum_u32(pinned_turns.iter().map(|t| t.token_cost)).ok_or(
-        CompileError::MandatoryBudgetExceeded {
-            required_tokens: u32::MAX,
-            usable_budget: usable_input_budget,
-        },
-    )?;
-
-    // Fail-closed mandatory check using overflow-checked u64 arithmetic
-    let mandatory_units_cost = checked_sum_u32(
-        mandatory_units
-            .iter()
-            .map(|u| u.token_cost)
-            .chain(std::iter::once(pinned_turn_cost)),
-    )
-    .ok_or(CompileError::MandatoryBudgetExceeded {
-        required_tokens: u32::MAX,
-        usable_budget: usable_input_budget,
-    })?;
-    let mandatory_total = fixed_overhead.checked_add(mandatory_units_cost).ok_or(
-        CompileError::MandatoryBudgetExceeded {
-            required_tokens: u32::MAX,
-            usable_budget: usable_input_budget,
-        },
-    )?;
-    if mandatory_total > usable_input_budget {
-        return Err(CompileError::MandatoryBudgetExceeded {
-            required_tokens: mandatory_total,
-            usable_budget: usable_input_budget,
-        });
-    }
-
-    let remaining_after_mandatory = usable_input_budget - mandatory_total;
-
-    // Sort optional units within each zone deterministically by (Reverse(tier), Reverse(score_bp), unit_id)
-    for zone_items in &mut optional_by_zone {
-        zone_items.sort_by(|a, b| {
-            let (tier_a, score_a) = optional_rank(&a.retention);
-            let (tier_b, score_b) = optional_rank(&b.retention);
-            (Reverse(tier_a), Reverse(score_a), a.unit_id.as_str()).cmp(&(
-                Reverse(tier_b),
-                Reverse(score_b),
-                b.unit_id.as_str(),
-            ))
-        });
-    }
-
-    // 4 independent water-filling demands: [DurableFacts, MissionMemory, SupplementalHistoryUnits, TurnHistory]
-    let mut demands = [0u32; 4];
-    for z in 0..3 {
-        demands[z] = optional_by_zone[z]
-            .iter()
-            .fold(0u64, |acc, c| acc.saturating_add(u64::from(c.full_cost)))
-            .min(u64::from(u32::MAX)) as u32;
-    }
-    demands[3] = candidate_turns
-        .iter()
-        .fold(0u64, |acc, t| acc.saturating_add(u64::from(t.token_cost)))
-        .min(u64::from(u32::MAX)) as u32;
-
-    let weights = [4u32, 3u32, 2u32, 3u32];
-    let zone_caps = water_fill_integer(remaining_after_mandatory, demands, weights);
-
-    let mut admitted_units = mandatory_units;
-    let mut optional_used_by_zone = [0u32; 4];
-
-    for z in 0..3 {
-        let zone = OptionalZone::ALL[z];
-        let mut cap_left = zone_caps[z];
-        let mut stopped = false;
-
-        for cand in optional_by_zone[z].drain(..) {
-            let (tier, score_bp) = optional_rank(&cand.retention);
-
-            if stopped {
-                omissions.push(OmissionRecord {
-                    unit_id: cand.unit_id,
-                    zone,
-                    tier,
-                    score_bp,
-                    reason: OmissionReason::BudgetExceeded,
-                });
-                continue;
-            }
-
-            if cand.full_cost <= cap_left {
-                cap_left -= cand.full_cost;
-                optional_used_by_zone[z] += cand.full_cost;
-                let producer_digest_sha256 = Some(canonical_atom_digest(&cand.effective_atom)?);
-                attempt_taint = attempt_taint.join(&cand.label);
-                admitted_units.push(AdmittedUnit {
-                    unit_id: cand.unit_id,
-                    display_name: cand.display_name,
-                    authority: cand.authority,
-                    label: cand.label,
-                    retention: cand.retention,
-                    verifiable_claim: cand.verifiable_claim,
-                    producer_digest_sha256,
-                    selected_form: RepresentationForm::Full,
-                    effective_atom: cand.effective_atom,
-                    effective_tool: cand.effective_tool,
-                    token_cost: cand.full_cost,
-                    redacted: cand.redacted,
-                    elided_standing: cand.elided_standing,
-                });
-                continue;
-            }
-
-            if !cand.verifiable_claim && !cand.alternates.is_empty() && !cand.redacted {
-                if let Some((alt_form, alt_atom, alt_cost, alt_digest)) =
-                    select_richest_fitting_alternate(&cand, &input.policy, oracle, cap_left)
-                {
-                    cap_left -= alt_cost;
-                    optional_used_by_zone[z] += alt_cost;
-                    attempt_taint = attempt_taint.join(&cand.label);
-                    admitted_units.push(AdmittedUnit {
-                        unit_id: cand.unit_id,
-                        display_name: cand.display_name,
-                        authority: cand.authority,
-                        label: cand.label,
-                        retention: cand.retention,
-                        verifiable_claim: cand.verifiable_claim,
-                        producer_digest_sha256: Some(alt_digest),
-                        selected_form: alt_form,
-                        effective_atom: alt_atom,
-                        effective_tool: cand.effective_tool,
-                        token_cost: alt_cost,
-                        redacted: cand.redacted,
-                        elided_standing: cand.elided_standing,
-                    });
-                    stopped = true;
-                    continue;
-                }
-            }
-
-            stopped = true;
-            omissions.push(OmissionRecord {
-                unit_id: cand.unit_id,
-                zone,
-                tier,
-                score_bp,
-                reason: OmissionReason::BudgetExceeded,
-            });
-        }
-    }
-
-    // Admit newest contiguous suffix of atomic TurnGroups using independent TurnHistory slot [3],
-    // always ending with the pinned latest turn (already paid for in `mandatory_total`).
-    let mut hist_cap_left = zone_caps[3];
-    let mut kept_rev = Vec::new();
-    let pinned_count = pinned_turns.len();
-    for pinned in pinned_turns.into_iter().rev() {
-        attempt_taint = attempt_taint.join(&pinned.group.aggregated_label);
-        kept_rev.push(pinned);
-    }
-    let mut dropped_turns = Vec::new();
-    let mut stopped_history = false;
-    for turn in candidate_turns.into_iter().rev() {
-        if !stopped_history && turn.token_cost <= hist_cap_left {
-            hist_cap_left -= turn.token_cost;
-            optional_used_by_zone[3] += turn.token_cost;
-            attempt_taint = attempt_taint.join(&turn.group.aggregated_label);
-            kept_rev.push(turn);
-        } else {
-            stopped_history = true;
-            dropped_turns.push(OmissionRecord {
-                unit_id: format!("turn:{}", turn.group.turn_index),
-                zone: OptionalZone::SupplementalHistory,
-                tier: PriorityTier::P0Critical,
-                score_bp: turn.group.turn_index.min(u32::from(u16::MAX)) as u16,
-                reason: OmissionReason::BudgetExceeded,
-            });
-        }
-    }
-    kept_rev.reverse();
-    // The oldest kept turn must open with user text. Drop leading assistant-opening
-    // turns from the optional part of the suffix (pinned turns already start on a user
-    // group when one exists). This keeps admission monotone in the budget: a larger
-    // budget keeps a longer suffix, whose first user-opening group is no later.
-    let mut leading_trim = 0usize;
-    while leading_trim < kept_rev.len().saturating_sub(pinned_count)
-        && !kept_rev[leading_trim].group.starts_with_user()
-    {
-        leading_trim += 1;
-    }
-    for trimmed in kept_rev.drain(..leading_trim) {
-        optional_used_by_zone[3] -= trimmed.token_cost;
-        dropped_turns.push(OmissionRecord {
-            unit_id: format!("turn:{}", trimmed.group.turn_index),
-            zone: OptionalZone::SupplementalHistory,
-            tier: PriorityTier::P0Critical,
-            score_bp: trimmed.group.turn_index.min(u32::from(u16::MAX)) as u16,
-            reason: OmissionReason::BudgetExceeded,
-        });
-    }
-    dropped_turns.sort_by_key(|o| o.score_bp);
-    omissions.extend(dropped_turns);
+    let admission = admit::admit(input, oracle)?;
+    let budget = budget::allocate(usable_input_budget, fixed_overhead, &admission)?;
+    let selection = select::select(input, oracle, admission, budget.zone_caps)?;
 
     // Every item was judged on its own above; judge the attempt as a whole too.
-    check_attempt_taint(&input.policy, &attempt_taint)
+    check_attempt_taint(&input.policy, &selection.attempt_taint)
         .map_err(CompileError::AttemptRefusedByPolicy)?;
 
+    let mut omissions = prepared.omissions;
+    omissions.extend(selection.omissions);
     let optional_total_used =
-        checked_sum_u32(optional_used_by_zone.into_iter()).unwrap_or(u32::MAX);
-    let total_used = mandatory_total.saturating_add(optional_total_used);
+        budget::checked_sum_u32(selection.used_by_zone.into_iter()).unwrap_or(u32::MAX);
 
     Ok(L1Plan {
         target_model: input.target_model.clone(),
@@ -1215,72 +722,29 @@ pub fn compile_l0_to_l1(
         request_params: input.request_params.clone(),
         context_profile: input.context_profile.clone(),
         opening_turn: input.opening_turn.clone(),
-        attempt_taint,
-        admitted_units,
-        admitted_turns: kept_rev,
+        lineage: prepared.state,
+        attempt_taint: selection.attempt_taint,
+        admitted_units: selection.units,
+        admitted_turns: selection.turns,
         omissions,
         budget: BudgetAllocation {
             usable_input_budget,
             fixed_overhead,
-            mandatory_used: mandatory_units_cost,
-            optional_allocated_by_zone: zone_caps,
-            optional_used_by_zone,
-            total_used,
+            mandatory_used: budget.mandatory_used,
+            optional_allocated_by_zone: budget.zone_caps,
+            optional_used_by_zone: selection.used_by_zone,
+            total_used: budget.mandatory_total.saturating_add(optional_total_used),
         },
     })
-}
-
-fn select_richest_fitting_alternate(
-    cand: &OptionalCandidate,
-    policy: &AttemptPolicy,
-    oracle: &dyn MeasureOracle,
-    cap_left: u32,
-) -> Option<(RepresentationForm, ContentAtom, u32, String)> {
-    let mut alts: Vec<&AlternateForm> = cand.alternates.iter().collect();
-    alts.sort_by_key(|a| Reverse(a.form));
-    for alt in alts {
-        let decision = evaluate_ifc(
-            policy,
-            &cand.label,
-            AtomClass::from_atom(&alt.atom, cand.effective_tool.is_some()),
-            RetentionClass::Optional,
-        );
-        // An alternate is a degraded copy of the same content under the same label, so it
-        // gets the same verdict as the unit. Should a rule ever judge it differently, the
-        // alternate is skipped rather than passed through unprojected.
-        let same_verdict = matches!(
-            (decision, cand.redacted),
-            (IfcDecision::AdmitFull { .. }, false)
-                | (IfcDecision::AdmitRedactedProjection { .. }, true)
-        );
-        if !same_verdict {
-            continue;
-        }
-        let projected = project_atom(&alt.atom, &cand.unit_id, &cand.display_name, decision);
-        let cost = oracle.measure_unit(
-            &projected,
-            &cand.display_name,
-            cand.effective_tool.as_ref(),
-            cand.label.provenance,
-        );
-        if cost <= cap_left {
-            return Some((
-                alt.form,
-                projected,
-                cost,
-                alt.producer_digest_sha256.clone(),
-            ));
-        }
-    }
-    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::l0::{
-        AuthorityTier, ConsumerProfile, DisclosureScope, EncryptionScope, FactBlock, FactStatus,
-        ProvenanceOrigin, ProviderTarget, RequiredReason, RiskTier, ToolDefinition, TurnPartNode,
+        canonical_atom_digest, AlternateForm, AuthorityTier, DisclosureScope, EncryptionScope,
+        FactBlock, FactStatus, ProvenanceOrigin, ProviderTarget, RequiredReason, SourceUnit,
+        ToolDefinition, TurnPartNode,
     };
     use std::collections::BTreeSet;
 
@@ -1288,11 +752,11 @@ mod tests {
         TargetModelSpec {
             provider: ProviderTarget::Anthropic,
             model_id: "claude-sonnet-5-5".into(),
+            capabilities: None,
             context_window: 100_000,
             requested_budget,
             output_headroom: 4_000,
-            thinking_budget: 2_000,
-            durable_zone_quantum: 4_096,
+            reasoning: crate::reasoning::Reasoning::Budget(2_000),
             instruction_role: Default::default(),
         }
     }
@@ -1340,7 +804,7 @@ mod tests {
     fn headroom_reservation_and_zero_requested_budget_fail_closed() {
         let mut model = sample_model(Some(5_000));
         model.output_headroom = 4_000;
-        model.thinking_budget = 1_000;
+        model.reasoning = crate::reasoning::Reasoning::Budget(1_000);
         assert!(matches!(
             compute_usable_budget(&model),
             Err(CompileError::HeadroomExceedsWindow { .. })
@@ -1362,14 +826,13 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            lineage: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
             target_model: sample_model(Some(6_100)),
-            consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {
                 irreversible_actions: false,
-                risk_level: RiskTier::Low,
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
@@ -1401,14 +864,13 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            lineage: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
             target_model: sample_model(Some(32_000)),
-            consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {
                 irreversible_actions: true,
-                risk_level: RiskTier::High,
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
@@ -1551,14 +1013,13 @@ mod tests {
                 request_params: Default::default(),
                 context_profile: Default::default(),
                 opening_turn: None,
+                lineage: Default::default(),
                 schema_version: 1,
                 tenant_id: "t1".into(),
                 execution_id: "e1".into(),
                 target_model: sample_model(Some(6_000 + extra)),
-                consumer: ConsumerProfile::AgentExecution,
                 policy: AttemptPolicy {
                     irreversible_actions: false,
-                    risk_level: RiskTier::Low,
                     disclosure_caveats: vec![],
                     blind_evaluation: false,
                     hired_delegation: false,
@@ -1631,14 +1092,13 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            lineage: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
             target_model: sample_model(Some(16_000)),
-            consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {
                 irreversible_actions: false,
-                risk_level: RiskTier::Low,
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,

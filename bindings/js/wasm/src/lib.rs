@@ -1,6 +1,6 @@
-//! WebAssembly module behind the TypeScript package. One JSON string goes in and one comes
-//! out, so three exported functions are enough and no binding generator is needed. The
-//! JavaScript side is `../src/core.ts`.
+//! WebAssembly module behind the TypeScript package. One JSON string goes
+//! in and one comes out, so three exported functions are enough and no binding generator is
+//! needed. The JavaScript side is `../src/core.ts`.
 //!
 //! Protocol: the host gets a buffer from [`ctx_ir_alloc`], writes the UTF-8 request into
 //! it and calls [`ctx_ir_handle`], which takes the buffer over. The result packs the

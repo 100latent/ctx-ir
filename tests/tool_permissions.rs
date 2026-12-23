@@ -71,15 +71,12 @@ fn assert_above_limit(layout: &L2Layout, tool: &str) {
 
 /// One turn: the model calls `search` and gets a web result holding the marker.
 fn search_turn(index: u32) -> TurnGroup {
-    let part = |id: &str, role, label, atom: ContentAtom| TurnPartNode {
-        id: format!("{id}{index}"),
-        role,
-        label,
-        atom,
+    let part = |id: &str, role, label, atom: ContentAtom| {
+        TurnPartNode::new(format!("{id}{index}"), role, label, atom)
     };
-    TurnGroup {
-        turn_index: index,
-        parts: vec![
+    TurnGroup::new(
+        index,
+        vec![
             part(
                 "call",
                 TurnPartRole::AssistantToolUse {
@@ -101,8 +98,7 @@ fn search_turn(index: u32) -> TurnGroup {
                 MARK.into(),
             ),
         ],
-        aggregated_label: SecurityLabel::bottom(),
-    }
+    )
 }
 
 #[test]
@@ -174,12 +170,7 @@ fn web_content_arriving_mid_loop_closes_the_risky_tool() {
                 .unwrap(),
         )
     };
-    let delta = || TailDeltaInput {
-        delta_id: "d1".into(),
-        display_name: "d1".into(),
-        label: SecurityLabel::external_web(),
-        atom: MARK.into(),
-    };
+    let delta = || TailDeltaInput::new("d1", SecurityLabel::external_web(), MARK);
     for (turn, deltas) in [(Some(search_turn(1)), vec![]), (None, vec![delta()])] {
         let before = start(RefuseCalls);
         assert_eq!(before.authorize_tool_call("send_email"), Ok(()));

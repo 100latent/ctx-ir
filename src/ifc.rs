@@ -11,6 +11,7 @@ use std::collections::HashSet;
 
 /// Coarse atom classification used by the finite IFC product lattice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum AtomClass {
     FreeText,
     TypedJson,
@@ -64,6 +65,7 @@ impl RetentionClass {
 
 /// Reasons an optional unit may be omitted by IFC or budgeting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum OmissionReason {
     CaveatRefused,
     ConfidentialDelegationBlocked,
@@ -74,10 +76,13 @@ pub enum OmissionReason {
     SecretExcluded,
     /// Private content carrying outside provenance, under hired delegation.
     HiredDelegationMixBlocked,
+    /// Out of date: a source it came from has changed (see [`crate::lineage`]).
+    StaleSource,
 }
 
 /// Reasons a required unit fails compilation closed under IFC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum IfcRefusalReason {
     NoExternalContentCaveat,
     DisclosableOnlyCaveat,
@@ -94,6 +99,7 @@ pub enum IfcRefusalReason {
 
 /// Reason an admitted atom had free text, arbitrary JSON strings, or raw media stripped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum RedactionReason {
     IrreversibleWebTaint,
     /// Provenance above what a tool in the request may act on (see [`crate::permissions`]).
@@ -112,6 +118,7 @@ impl RedactionReason {
 
 /// Total output of evaluating one unit against the finite IFC product lattice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum IfcDecision {
     AdmitFull {
         elide_standing: bool,
@@ -148,17 +155,11 @@ pub enum IfcDecision {
 /// use ctx_ir::ifc::{evaluate_ifc, AtomClass, IfcDecision, RedactionReason, RetentionClass};
 /// use ctx_ir::l0::{
 ///     AttemptPolicy, AuthorityTier, DisclosureScope, EncryptionScope, ProvenanceOrigin,
-///     RiskTier, SecurityLabel,
+///     SecurityLabel,
 /// };
 ///
-/// let policy = AttemptPolicy {
-///     irreversible_actions: true,
-///     risk_level: RiskTier::High,
-///     disclosure_caveats: vec![],
-///     blind_evaluation: false,
-///     hired_delegation: false,
-///     tool_permissions: None,
-/// };
+/// let mut policy = AttemptPolicy::default();
+/// policy.irreversible_actions = true;
 /// let web_label = SecurityLabel {
 ///     authority: AuthorityTier::ExternalObservation,
 ///     disclosure: DisclosureScope::Public,
@@ -300,11 +301,9 @@ pub fn evaluate_ifc(
 /// use ctx_ir::ifc::{check_attempt_taint, IfcRefusalReason};
 /// use ctx_ir::l0::{AttemptPolicy, AuthorityTier, Caveat, DisclosureScope, SecurityLabel};
 ///
-/// let policy = AttemptPolicy {
-///     hired_delegation: true,
-///     disclosure_caveats: vec![Caveat::NoExternalContent],
-///     ..AttemptPolicy::default()
-/// };
+/// let mut policy = AttemptPolicy::default();
+/// policy.hired_delegation = true;
+/// policy.disclosure_caveats = vec![Caveat::NoExternalContent];
 /// // Private content alone is fine for a hired delegate on the private side...
 /// let private = SecurityLabel::trusted(AuthorityTier::SystemInstruction);
 /// assert!(check_attempt_taint(&policy, &private).is_ok());
@@ -630,6 +629,7 @@ pub fn project_atom(
 
 /// Result of projecting one `TurnGroup` through IFC.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ProjectedTurnGroup {
     pub group: TurnGroup,
     pub redacted_parts: usize,
@@ -649,8 +649,9 @@ pub struct ProjectedTurnGroup {
 ///   opaque `call_id`, and a `tool_name` not declared in `known_tools` (the trusted tool
 ///   catalog) is replaced the same way on both sides, so pairing still validates.
 ///
-/// Returns the refusing part ID and reason if any part is refused or omitted (history
-/// parts are always required).
+/// Returns the refusing part ID and reason if any part is refused or omitted: a turn is
+/// admitted whole or not at all. The caller decides what that means; `compile_l0_to_l1`
+/// omits an older turn and fails on the newest one.
 pub fn project_turn_group(
     group: &TurnGroup,
     policy: &AttemptPolicy,
@@ -668,12 +669,11 @@ pub fn project_turn_group(
             AtomClass::from_atom(&part.atom, false),
             RetentionClass::Required,
         );
-        if let TurnPartRole::AssistantReasoning { origin, .. } = &part.role {
+        if let TurnPartRole::AssistantReasoning { .. } = &part.role {
             // Reasoning is replayed only verbatim, only to the provider that signed it,
             // and only when IFC admits it in full. Otherwise it is dropped, not refused:
             // the conversation stays valid without it.
-            let keep = *origin == target
-                && target == ProviderTarget::Anthropic
+            let keep = crate::replay::is_replayable(&part.role, &part.atom, target)
                 && matches!(decision, IfcDecision::AdmitFull { .. });
             decisions.push((effective, keep.then_some(decision)));
             continue;
@@ -779,7 +779,7 @@ pub fn project_turn_group(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::l0::{AuthorityTier, EncryptionScope, RiskTier};
+    use crate::l0::{AuthorityTier, EncryptionScope};
 
     /// Checks every state of the finite product lattice against an independent statement
     /// of the rules: a unit is excluded exactly when one of them applies, an exclusion is
@@ -789,7 +789,6 @@ mod tests {
     #[test]
     fn exhaustive_finite_product_lattice_coverage() {
         let bools = [false, true];
-        let risks = [RiskTier::Low, RiskTier::Critical];
         let authorities = [
             AuthorityTier::SystemInstruction,
             AuthorityTier::AuthoritativeFact,
@@ -806,58 +805,54 @@ mod tests {
 
         let mut total_states = 0usize;
         for &irreversible_actions in &bools {
-            for &risk_level in &risks {
-                for &disclosable_only in &bools {
-                    for &no_external in &bools {
-                        for &blind_evaluation in &bools {
-                            for &hired_delegation in &bools {
-                                for &max_disc in &max_disclosures {
-                                    for &max_prov in &max_provenances {
-                                        let mut caveats = Vec::new();
-                                        if disclosable_only {
-                                            caveats.push(Caveat::DisclosableOnly);
-                                        }
-                                        if no_external {
-                                            caveats.push(Caveat::NoExternalContent);
-                                        }
-                                        if let Some(cap) = max_disc {
-                                            caveats.push(Caveat::MaxDisclosure(cap));
-                                        }
-                                        if let Some(cap) = max_prov {
-                                            caveats.push(Caveat::MaxProvenance(cap));
-                                        }
-                                        let policy = AttemptPolicy {
-                                            irreversible_actions,
-                                            risk_level,
-                                            disclosure_caveats: caveats,
-                                            blind_evaluation,
-                                            hired_delegation,
-                                            tool_permissions: None,
-                                        };
-                                        for &authority in &authorities {
-                                            for disclosure in DisclosureScope::ALL {
-                                                for provenance in ProvenanceOrigin::ALL {
-                                                    for key_ids in &key_sets {
-                                                        let label = SecurityLabel {
-                                                            authority,
-                                                            disclosure,
-                                                            provenance,
-                                                            content_key_ids: key_ids.clone(),
-                                                            encryption_scope:
-                                                                EncryptionScope::Execution,
-                                                        };
-                                                        for atom_class in AtomClass::ALL {
-                                                            for retention in RetentionClass::ALL {
-                                                                total_states += 1;
-                                                                let decision = evaluate_ifc(
-                                                                    &policy, &label, atom_class,
-                                                                    retention,
-                                                                );
-                                                                let private =
-                                                                    disclosure.is_private();
-                                                                let outside =
-                                                                    provenance.is_outside();
-                                                                let excluded = disclosure
+            for &disclosable_only in &bools {
+                for &no_external in &bools {
+                    for &blind_evaluation in &bools {
+                        for &hired_delegation in &bools {
+                            for &max_disc in &max_disclosures {
+                                for &max_prov in &max_provenances {
+                                    let mut caveats = Vec::new();
+                                    if disclosable_only {
+                                        caveats.push(Caveat::DisclosableOnly);
+                                    }
+                                    if no_external {
+                                        caveats.push(Caveat::NoExternalContent);
+                                    }
+                                    if let Some(cap) = max_disc {
+                                        caveats.push(Caveat::MaxDisclosure(cap));
+                                    }
+                                    if let Some(cap) = max_prov {
+                                        caveats.push(Caveat::MaxProvenance(cap));
+                                    }
+                                    let policy = AttemptPolicy {
+                                        irreversible_actions,
+                                        disclosure_caveats: caveats,
+                                        blind_evaluation,
+                                        hired_delegation,
+                                        tool_permissions: None,
+                                    };
+                                    for &authority in &authorities {
+                                        for disclosure in DisclosureScope::ALL {
+                                            for provenance in ProvenanceOrigin::ALL {
+                                                for key_ids in &key_sets {
+                                                    let label = SecurityLabel {
+                                                        authority,
+                                                        disclosure,
+                                                        provenance,
+                                                        content_key_ids: key_ids.clone(),
+                                                        encryption_scope:
+                                                            EncryptionScope::Execution,
+                                                    };
+                                                    for atom_class in AtomClass::ALL {
+                                                        for retention in RetentionClass::ALL {
+                                                            total_states += 1;
+                                                            let decision = evaluate_ifc(
+                                                                &policy, &label, atom_class,
+                                                                retention,
+                                                            );
+                                                            let private = disclosure.is_private();
+                                                            let outside = provenance.is_outside();
+                                                            let excluded = disclosure
                                                                     == DisclosureScope::Secret
                                                                     || (no_external && outside)
                                                                     || max_prov
@@ -875,25 +870,25 @@ mod tests {
                                                                         == AtomClass::ToolDefinition
                                                                         && provenance
                                                                             != ProvenanceOrigin::TrustedDeterministic);
-                                                                let elide = blind_evaluation
-                                                                    && atom_class
-                                                                        == AtomClass::FactBlock;
-                                                                let expected = if excluded {
-                                                                    None
-                                                                } else if irreversible_actions
-                                                                    && provenance
-                                                                        == ProvenanceOrigin::ExternalWeb
-                                                                {
-                                                                    Some(IfcDecision::AdmitRedactedProjection {
+                                                            let elide = blind_evaluation
+                                                                && atom_class
+                                                                    == AtomClass::FactBlock;
+                                                            let expected = if excluded {
+                                                                None
+                                                            } else if irreversible_actions
+                                                                && provenance
+                                                                    == ProvenanceOrigin::ExternalWeb
+                                                            {
+                                                                Some(IfcDecision::AdmitRedactedProjection {
                                                                         reason: RedactionReason::IrreversibleWebTaint,
                                                                         elide_standing: elide,
                                                                     })
-                                                                } else {
-                                                                    Some(IfcDecision::AdmitFull {
-                                                                        elide_standing: elide,
-                                                                    })
-                                                                };
-                                                                match (expected, retention, decision) {
+                                                            } else {
+                                                                Some(IfcDecision::AdmitFull {
+                                                                    elide_standing: elide,
+                                                                })
+                                                            };
+                                                            match (expected, retention, decision) {
                                                                     (Some(e), _, d) => assert_eq!(
                                                                         e, d,
                                                                         "{policy:?} {label:?} {atom_class:?}"
@@ -930,7 +925,6 @@ mod tests {
                                                                         "expected exclusion, got {d:?} for {policy:?} {label:?} {atom_class:?} {retention:?}"
                                                                     ),
                                                                 }
-                                                            }
                                                         }
                                                     }
                                                 }
@@ -945,7 +939,7 @@ mod tests {
             }
         }
 
-        assert_eq!(total_states, 2 * 2 * 16 * 6 * 6 * 4 * 5 * 5 * 2 * 6 * 2);
+        assert_eq!(total_states, 2 * 16 * 6 * 6 * 4 * 5 * 5 * 2 * 6 * 2);
     }
 
     #[test]

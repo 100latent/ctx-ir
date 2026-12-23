@@ -55,7 +55,7 @@ Borrowed directly from multi-level compiler design: **a separate IR level is jus
 |---|---|
 | `L0 -> IFC -> L1` | Unique unit IDs & `unit.authority == unit.label.authority`, strict 1:1 ordered tool-call/result pairs with globally unique `call_id`s, finite-lattice IFC (`ToolDefinition` provenance gating, disclosure caveats, web-taint stripping across prose/JSON/media/metadata for irreversible actions), output/thinking headroom reservation, fail-closed required-unit checks, 4-way strictly monotonic integer water-filling, narrow boxes-and-glue only on digest-verified non-verifiable spans, and stripped raw payloads from `L1Plan`. |
 | `L1 -> L2` | Strictly monotonic 6-zone ordering (`ToolCatalog -> TenantPolicy -> RolePlaybook -> FrozenFacts -> MissionMemory -> HistoryAndDeltas`), Zones 0–3 restricted **strictly** to `ProvenanceOrigin::TrustedDeterministic`, Zone 4 injective escaping for all `SenderSupplied`/`ToolSupplied`/`ExternalWeb`/memory items, cross-run cache-stable Zone 1 header (no `execution_id`, hashed tenant identity), chronological `TailEntry` ordering, budget enforcement in `append_delta`, and IFC-gated `compact_turns` with `SecurityLabel::join` taint preservation. |
-| `L2 -> L3` | Provider-faithful lowering (Anthropic `max_tokens = output_headroom + thinking_budget`, adaptive `thinking` on Claude 4.6+ and `budget_tokens` on older models, <= 4 top-level `cache_control` sites with a rolling breakpoint on the conversation tail, OpenAI tenant-hashed `prompt_cache_key`, Gemini `GenerateContent`, Zone 4 and deltas placed strictly in user-role messages), paired **by construction** with an invertible `EnvelopeTemplate + SegmentSpan` lens (`materialize()` / `lift_envelope()`) enforcing `slot_index` and `expected_decoded_digest`, and `validate_wire_artifact()` (which also rejects provider-invalid requests: tool-name and schema errors, role order, empty text). `compile_l2_to_l3_checked` validates and re-measures the final request body with `MeasureOracle::measure_wire` and fails closed with `FinalBudgetExceeded`. |
+| `L2 -> L3` | Provider-faithful lowering (output limit `output_headroom` plus the reasoning reserve on every provider, `Reasoning` mapped to each model's effort, level or budget field and refused with `UnsupportedReasoning` when the model has no equivalent, <= 4 top-level `cache_control` sites with a rolling breakpoint on the conversation tail, OpenAI tenant-hashed `prompt_cache_key`, Gemini `GenerateContent`, Zone 4 and deltas placed strictly in user-role messages), paired **by construction** with an invertible `EnvelopeTemplate + SegmentSpan` lens (`materialize()` / `lift_envelope()`) enforcing `slot_index` and `expected_decoded_digest`, and `validate_wire_artifact()` (which also rejects provider-invalid requests: tool-name and schema errors, role order, empty text). `compile_l2_to_l3_checked` validates and re-measures the final request body with `MeasureOracle::measure_wire` and fails closed with `FinalBudgetExceeded`. |
 
 ---
 
@@ -84,8 +84,8 @@ Borrowed directly from multi-level compiler design: **a separate IR level is jus
 
 `L0ContextInput` captures everything known *before* policy filtering, budgeting, or target-model layout:
 
-- `TargetModelSpec` with `ProviderTarget::{Anthropic, OpenAI, OpenAiResponses, Gemini}`, `context_window`, `requested_budget: Option<u32>`, `output_headroom`, `thinking_budget`, `durable_zone_quantum`.
-- `AttemptPolicy` with `irreversible_actions`, `risk_level: RiskTier`, `disclosure_caveats: Vec<Caveat>` (`DisclosableOnly`, `NoExternalContent`, `MaxDisclosure(scope)`, `MaxProvenance(origin)`), `blind_evaluation`, `hired_delegation`, `tool_permissions`.
+- `TargetModelSpec` with `ProviderTarget::{Anthropic, OpenAI, OpenAiResponses, Gemini}`, `context_window`, `requested_budget: Option<u32>`, `output_headroom`, `reasoning: Reasoning` (`ProviderDefault`, `Off`, `Effort(level)`, `Budget(tokens)`).
+- `AttemptPolicy` with `irreversible_actions`, `disclosure_caveats: Vec<Caveat>` (`DisclosableOnly`, `NoExternalContent`, `MaxDisclosure(scope)`, `MaxProvenance(origin)`), `blind_evaluation`, `hired_delegation`, `tool_permissions`.
 - `SecurityLabel` with `authority: AuthorityTier`, `disclosure: DisclosureScope` (`Public < Internal < TenantRestricted < Confidential < Secret`), `provenance: ProvenanceOrigin` (`TrustedDeterministic < SenderSupplied < ToolSupplied < OutsideSupplied < ExternalWeb`), `content_key_ids: Vec<String>`, `encryption_scope: EncryptionScope`, and associative/commutative/idempotent `SecurityLabel::join`.
 - `ContentAtom`: `Text(String)`, `TypedJson(serde_json::Value)`, `Fact(FactBlock)`, `MediaRef { ... }`, `DigestOnlyRef { ... }`. A `MediaRef` with `source: Some(MediaSource::{Base64, Url})` carries pixels: base64 data must match its descriptor (decoded length, SHA-256, format, dimensions) and URLs must be `https://`; `validate_l0_input` refuses one that does not (`L0Error::InvalidMedia`).
 - `SourceUnit` with `Retention::{Required(RequiredReason), Optional { tier, score_bp, zone_hint }}`, `verifiable_claim: bool`, and optional `alternates: Vec<AlternateForm>` verified by `canonical_atom_digest`.
@@ -108,9 +108,9 @@ Borrowed directly from multi-level compiler design: **a separate IR level is jus
 2. **Headroom Reservation:**
    ```text
    effective_window    = match requested_budget { Some(b) => min(b, context_window), None => context_window }
-   usable_input_budget = effective_window - output_headroom - thinking_budget
+   usable_input_budget = effective_window - output_headroom - reasoning_reserve
    ```
-   Checked `u64` arithmetic fails closed with `CompileError::HeadroomExceedsWindow` if `output_headroom + thinking_budget >= effective_window`.
+   Checked `u64` arithmetic fails closed with `CompileError::HeadroomExceedsWindow` if `output_headroom + reasoning_reserve >= effective_window`. `reasoning_reserve` is the token budget, a fixed amount per effort level, or 0 for `Off` and `ProviderDefault`.
 
 3. **4-Way Strict Monotonic Integer Water-Filling & Narrow Boxes-and-Glue:**
    - The newest `TurnGroup` in `history` (the request being answered) is pinned as `Required` and counted here; it is never shed. If it opens on the assistant side, the pin extends back to the nearest group that opens with user text. After suffix admission, leading assistant-opening turns are dropped so the kept history starts with a user turn.
@@ -132,9 +132,20 @@ Borrowed directly from multi-level compiler design: **a separate IR level is jus
 
 Pure incremental transitions:
 - `append_delta(prior, new_turn, state_deltas, oracle)` enforces `prior.policy`, global `call_id` uniqueness, and `usable_input_budget`, returning a `KeptPrefixReport` proving `frozen_prefix_digest` is unchanged.
-- `compact_turns(prior, compact_count, summary_id, summary_text, reconciled_facts, oracle)` always runs under `prior.policy` (a policy change requires recompiling from L0), cuts strictly at a `TurnGroup` boundary, folds `SecurityLabel::join` over all compacted turns and interleaved deltas, evaluates `summary_text` and `reconciled_facts` through `evaluate_ifc` + `project_atom`, routes non-`TrustedDeterministic` facts to Zone 4, and re-verifies `usable_input_budget`.
+- `compact_turns(prior, compact_count, summary_id, summary_text, reconciled_facts, oracle)` always runs under `prior.policy` (a policy change requires recompiling from L0), cuts strictly at a `TurnGroup` boundary, folds `SecurityLabel::join` over all compacted turns and interleaved deltas, evaluates `summary_text` and `reconciled_facts` through `evaluate_ifc` + `project_atom`, routes non-`TrustedDeterministic` facts to Zone 4, replaces an equally or less trusted earlier version of a reconciled fact, and re-verifies `usable_input_budget`.
+- Either one fails with `CompileError::TailBudgetExceeded` when the result does not fit; `CompilePipelineError::budget_shortfall` reports that and the other two over-budget errors in one shape.
+- `Session` holds a layout and an oracle and runs these transitions in place. A failed step leaves it unchanged, and each `render` returns the request with a `StepReceipt`.
 
 `compaction_advice(layout, settings, incoming_tokens, oracle)` is a read-only query over the same token counts. It returns `Required` exactly when appending `incoming_tokens` would exceed `usable_input_budget`, and `Recommended` from a configurable share of it, with the smallest `compact_count` that reaches the target size.
+
+### 4.3.1 Source Versions & Dependencies (`lineage`)
+
+`Lineage` maps item IDs (units, history parts, deltas) to the `(source, version)` pairs they were read from and the items they were derived from. `stale` is the least set that contains every invalidated item, every item with a source whose declared current version differs or is removed, and every item derived from a member. Versions compare by equality only; an undeclared current version counts as unchanged.
+
+- **`Drop`:** `compile_l0_to_l1` removes stale units and stubs stale history parts before IFC and budgeting, so they cost nothing. Required facts are dropped; other required units fail with `CompileError::StaleRequired`.
+- **`Flag`:** content stays and a trusted Zone 5 delta (`stale-notice`) names it, using only identifiers already reduced for the wire. L1 reserves the cost of naming every stale item, so admission stays monotone in the budget.
+- **Invariant:** no stale item in an `L2Layout` is left neither dropped nor flagged. `refresh_sources`, `append_delta` and `compact_turns` restore it, and `L2Layout::verify` checks it before every lowering.
+- **Compaction:** a summary is derived from the entries it replaces. A reconciled fact with changed content invalidates the dependents of the old version, except the summary written with it.
 
 ### 4.4 `L2 -> L3`: Provider Lowering & Invertible `EnvelopeTemplate` Lens
 
@@ -144,10 +155,14 @@ Pure incremental transitions:
 3. `segment_map: Vec<SegmentSpan>` (for each slot: `origin`, `producer_ref`, `content_key_ids`, `security_label`, `decoded_digest`, exact `(wire_start, wire_end)` byte offsets);
 4. `whole_request_digest: String` (SHA-256 of `wire_body`).
 
+`L3WireArtifact::request` gives the body, provider and digest alone (`WireRequest`). Bodies and segments serialize as text; the older number arrays still load.
+
 Trust boundary on wire:
 - Only Zones 1–3 (`TrustedDeterministic`) enter Anthropic `system`, the OpenAI instruction role, or Gemini `systemInstruction`. The OpenAI instruction role is `TargetModelSpec::instruction_role`: `Developer` (default) sends one `developer` message per block, each its own slot; `System` sends one leading `system` message holding every block, separated by a blank line, as one slot whose `producer_ref` joins the block producers with `+` and whose label is the join of theirs.
 - When Zones 4 and 5 are both empty, lowering fails with `L3Error::EmptyConversation` unless `L0ContextInput::opening_turn` is set; then that text is sent as a single trusted user message (`producer_ref` `opening_turn`, `TrustedDeterministic`). Its token cost is part of the fixed overhead whether or not it is sent.
 - Zone 4 (`SenderSupplied` / `ToolSupplied` / `ExternalWeb` / memory) and Zone 5 `TailEntry::Delta` entries lower strictly inside user-role messages.
+- Reasoning state goes back only to the provider that produced it, byte-equivalent, and only where IFC admits it in full: Anthropic thinking blocks, OpenAI Responses items with `encrypted_content`, Gemini thought signatures. For Gemini 3 and later, the first `functionCall` of a step without a signature carries `skip_thought_signature_validator`, and calls and responses carry matching `id`s.
+- A parsed reply is labelled with the join of the labels of all content the model could read in the request (`response::output_label`), with at least `UserInput` authority and `SenderSupplied` provenance. Content redacted in that request contributes the rest of its label, but not its provenance.
 - Images (`MediaRef` with a source) lower to native image blocks only in user-side content: Anthropic `image`, OpenAI Chat `image_url`, OpenAI Responses `input_image` (also in `function_call_output`), Gemini `inlineData` / `fileData`. A wrapped (web, tool or Zone 4) image keeps its `<retrieved-data>` text block in front of it. Pixels only come from content IFC admits in full; `L2Layout::verify` refuses a layout that breaks this.
 - Image slots are listed in `L3WireArtifact::media_slots`; `measure_artifact` budgets each image by `billed_media_tokens` (pixel-based) instead of its encoded length.
 
@@ -167,7 +182,7 @@ Shared invertible lens primitives:
 
 ### Guarantees
 - Zero I/O, zero ambient state, deterministic output across platforms.
-- Exhaustively tested finite-lattice IFC rules across `1,966,080` Cartesian states.
+- Exhaustively tested finite-lattice IFC rules across `2,764,800` Cartesian states.
 - Fail-closed headroom and required-unit budgeting with overflow-checked `u64` arithmetic.
 - Strictly monotonic 4-way integer water-filling (`selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2`).
 - Byte-for-byte invertible `EnvelopeTemplate` round-trips with cryptographic slot-digest enforcement across Anthropic, OpenAI Chat Completions, OpenAI Responses, and Gemini (`GenerateContent`).

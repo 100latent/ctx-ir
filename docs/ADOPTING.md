@@ -54,6 +54,9 @@ Rules of thumb:
 - If a tool can return text an outsider controls (web fetch, search, email, tickets), label
   its results `external_web`. With `ImportLabels::with_tool_label` you can do this per tool
   when importing.
+- When policy refuses an older history turn (for example web content under
+  `NoExternalContent`), that turn and everything before it are left out and listed in the
+  receipt. If it refuses the newest turn, the compile fails.
 - Turn on `irreversible_actions` for any attempt that can spend money, send messages or
   change data. That is what makes web content get redacted. If the request also has tools
   that need web text, see [Safe and risky tools](#safe-and-risky-tools-in-one-request).
@@ -119,22 +122,18 @@ Under `RefuseCalls`, ask before you run **every** tool call, on the layout that 
 the response:
 
 ```rust,ignore
-match layout.authorize_tool_call(&call.name) {
+match layout.authorize_tool_call(call.tool_name) {
     Ok(()) => run(call),
     Err(refusal) => return_tool_error(call, refusal.to_string()),
 }
-// For the reply and its tool calls. Model output is never trusted, hence the join.
-let reply_label = layout
-    .visible_label()
-    .join(&SecurityLabel::sender_supplied(AuthorityTier::UserInput));
-let result_label = tool_label.join(&reply_label); // for the tool's result
 ```
 
 The tool definitions stay in the request when a call would be refused, so web text
 arriving mid-loop does not break the cached prefix. To act after reading, compile a new
 request with `RedactContent`, or ask a person to approve the call. The labels matter
 then: the model's notes on a web page are redacted in the new request only if they carry
-`visible_label`.
+the label of what the model read. The [response parser](#reading-the-reply) sets it, on the
+calls and their results too. If you build turns yourself, use `response::output_label`.
 
 This does not protect against:
 
@@ -177,25 +176,85 @@ nor their URL reach the request.
 
 ## Agent loops
 
-Compile the full input once, then add each new turn with `l2::append_delta`, and lower
-with `l3::compile_l2_to_l3_checked`. `append_delta` applies IFC to the new turn, leaves
-Zones 0-4 byte-identical (its `KeptPrefixReport` proves it) and fails if the budget would
-be exceeded. When history gets long, `l2::compact_turns` replaces the oldest turns with a
-summary you supply; the summary inherits the taint of what it replaces.
+`session::Session` holds the context of one loop:
+
+```rust,ignore
+let (mut session, request, receipt) = Session::start(&input, oracle)?;
+loop {
+    let body = send(&request.wire_body)?;             // your HTTP client
+    let response = session.response_context().parse(&body)?;
+    let outputs = run_tools(response.tool_calls())?;  // one `ToolOutput` per call
+    session.append_response(&response, &outputs)?;
+    if outputs.is_empty() { break; }                  // the model has answered
+    (request, step_receipt) = session.render()?;
+}
+```
+
+- `append_response` adds the model's reply and its tool outputs as one turn. `append` adds
+  any other turn, such as the user's next message (`next_turn()` builds one).
+- Both apply IFC to the new turn, leave Zones 0-4 byte-identical (the
+  `KeptPrefixReport` proves it) and fail if the budget would be exceeded.
+- `compact` replaces the oldest turns with a summary you supply. The summary inherits the
+  taint of what it replaces. A reconciled fact replaces the earlier version with the same
+  fact or unit ID, unless that version is more trusted.
+- `render` lowers, validates and measures the request. Call it only when the model should
+  answer next: a conversation that ends with an assistant message is refused for Claude
+  4.6 and later. Its `StepReceipt` records the size, the taint and what the provider's
+  prompt cache can reuse from the request before.
+
+When the conversation no longer fits, `append`, `append_response` or `render` returns an
+error whose `budget_shortfall()` is `Some`, with the tokens needed and available. Compact
+and try again. Every other error is a failure to report. A step that fails leaves the session as
+it was, so a turn that failed to append has to be appended again after compacting.
+
+`session.layout()` is what to store between turns, and `Session::from_layout` resumes from
+it. The functions underneath (`l2::append_delta`, `l2::compact_turns`,
+`l3::compile_l2_to_l3_checked`) take and return layouts if you would rather manage them
+yourself.
 
 See `examples/agent_loop.rs`.
 
+### Reading the reply
+
+`response::ResponseContext::from_layout(&layout)` parses the reply to the request that
+layout was lowered into. Use that exact layout, because the reply is labelled with what the
+model could read in it. A `Session` keeps that context for the last request it rendered
+(`response_context()`), and its `append_response` does the last two steps below.
+
+- `parse(&body)` takes a whole JSON body. `stream()` takes server-sent event bytes in pieces
+  of any size and returns text to show as it arrives; `finish()` gives the same result as
+  `parse`, or `IncompleteStream` if the connection closed early.
+- With per-tool limits set, call `layout.authorize_tool_call(name)` just before running each
+  tool. The parser does not check them. Use the layout the
+  request was lowered from, or one extended from it.
+- Run the calls in `tool_calls()`, then pass one `ToolOutput` per call to `into_turn` and the
+  turn to `append_delta`. Label the output of a fetch or search tool with
+  `SecurityLabel::external_web()`.
+- Calls in a reply that was cut short or refused are not returned
+  (`discarded_tool_calls` counts them). Check `stop_reason`.
+- Everything the model wrote gets `output_label`: a summary of a web page is itself web
+  content, so it is redacted wherever the page would be. Content that was already redacted
+  in the request does not count. For imported or hand-built history, call
+  `label_model_output`, since those paths label assistant text as user input.
+- `usage` has the same meaning for every provider: `input_tokens` includes cached tokens and
+  `output_tokens` includes reasoning. `Calibration::observe` turns it into a scale for
+  `FramingAwareOracle::scaled`.
+
+Server-side tool results, generated media and audio are refused with `UnsupportedContent`.
+Only one choice or candidate per reply is supported.
+
 ### When to compact
 
-Ask `compaction::compaction_advice` before each append. Pass
+Ask `Session::compaction_advice` before each append (`compaction::compaction_advice` for a
+layout you manage yourself). Pass
 `oracle.measure_turn(&turn)` as the incoming tokens, or an allowance for the next turn:
 
 ```rust,ignore
 let settings = CompactionSettings::default();
-let advice = compaction_advice(&layout, &settings, oracle.measure_turn(&turn), &oracle)?;
-if let Some(plan) = &advice.plan {
-    let summary = summarize(&layout, plan.compact_count, plan.summary_max_tokens);
-    layout = compact_turns(&layout, plan.compact_count, id, summary, facts, &oracle)?;
+let incoming = session.oracle().measure_turn(&turn);
+if let Some(plan) = session.compaction_advice(&settings, incoming)?.plan {
+    let summary = summarize(session.layout(), plan.compact_count, plan.summary_max_tokens);
+    session.compact(plan.compact_count, id, summary, &SecurityLabel::bottom(), facts)?;
 }
 ```
 
@@ -218,14 +277,89 @@ these fields of the plan:
 `plan` is `None` over the trigger when compacting would free little, for example because
 the prefix itself fills the budget.
 
+### Source versions and dependencies
+
+Tell ctx-ir which version of a source each item was read from, and what was derived from
+what, and it removes or flags content that has gone out of date. Versions are opaque
+strings: a content hash, an ETag or a commit all work.
+
+```rust
+use ctx_ir::builder::ContextBuilder;
+use ctx_ir::l0::{FactStatus, PriorityTier, ProviderTarget};
+use ctx_ir::l1::FramingAwareOracle;
+use ctx_ir::lineage::Lineage;
+
+let input = ContextBuilder::new(ProviderTarget::Anthropic, "claude-opus-5-5")
+    .fact("price", "The price is 10.", FactStatus::Verified)
+    .read_from("db/prices", "rev-1")
+    .memory("margin", "The margin is 3.", PriorityTier::P1High)
+    .derived_from(["price"])
+    .user("Can we discount?")
+    .build()?;
+let oracle = FramingAwareOracle::for_target(&input.target_model);
+let layout = ctx_ir::compile(&input, &oracle)?.layout;
+
+// Later in the run the prices change.
+let update = Lineage::new().current("db/prices", "rev-2");
+let (layout, report) = layout.refresh_sources(&update, &oracle)?;
+assert_eq!(report.dropped.len(), 2); // the price, and the margin derived from it
+# let _ = layout;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+If the current versions are known before compiling, pass them with
+`ContextBuilder::lineage`. After `append_delta`, call `refresh_sources` with
+`Lineage::read` for the new parts to record where they came from.
+
+`Session::refresh_sources` does the same for a session, and `StepReceipt::stale` lists what
+is dropped or flagged so far. If the notice does not fit, the error is an over-budget one
+(`budget_shortfall`), so compact and try again. If you use tool permissions, authorize the
+calls in a response before refreshing, on the layout that produced it.
+
+- `StaleAction::Drop` (the default) removes stale content, so the provider's cache is lost
+  from the first removed item on. Stale history parts become a short stub. Claude models
+  with adaptive thinking also lose the thinking blocks after that point, because they
+  refuse them once earlier content has changed. A stale
+  instruction, policy, tool or safety constraint fails with `CompileError::StaleRequired`
+  instead, because leaving it out silently would be worse.
+- `StaleAction::Flag` keeps the content and appends a notice that names it, so the cached
+  prefix survives. The model can still see the old content and has to heed the notice.
+
+ctx-ir does not work out dependencies itself. An assistant message is tied to a tool
+result only if you record it with `Lineage::derived`. The exception is a compaction
+summary, which is recorded as derived from everything it replaces, so it goes stale when
+one of those sources changes. A source whose current version you never set counts as
+unchanged. If you rebuild the input from scratch, start from `layout.lineage()` so that
+earlier invalidations carry over.
+
 ### Reasoning replay
 
-Anthropic requires the thinking blocks of the current tool loop to be sent back
-unchanged. Reasoning parts (`TurnPartRole::AssistantReasoning`) are replayed byte-for-byte
-to the provider that produced them, never wrapped or escaped, and never given a cache
-breakpoint. They are dropped, not refused, when the target is a different provider or
-when IFC would have to redact them (a signed block cannot be rewritten). OpenAI reasoning
-items and Gemini thought signatures are not replayed yet.
+Providers want their own reasoning state back, unchanged, in the next request. Reasoning
+parts (`TurnPartRole::AssistantReasoning`) hold it, and the `replay` module lists their
+shapes. The response parser creates them; you do not need to build them by hand.
+
+- **Anthropic**: `thinking` and `redacted_thinking` blocks.
+- **OpenAI Responses**: whole reasoning items, when they carry `encrypted_content`. Current
+  models return it by default; for a server that does not, set
+  `extra_param("include", json!(["reasoning.encrypted_content"]))`. Message phases and the
+  model's own spelling of tool arguments go back too. Requests do not set `store`, which
+  OpenAI defaults to true; set `extra_param("store", json!(false))` if it should not keep them.
+- **Gemini**: thought signatures, on the part they came with. Gemini 3 and later answer a
+  tool loop without them with a 400. A call that has none (imported from another model, built
+  by hand, or redacted) carries Google's documented stand-in,
+  `skip_thought_signature_validator`. Gemini 3 calls and responses also carry their `id`.
+- **OpenAI Chat Completions** has no field for reasoning, so none is sent.
+
+Reasoning is dropped, not refused, when the target is a different provider or when IFC would
+have to redact it. A readable summary with no provider state is kept for you but never sent.
+
+Claude and newer OpenAI models tie reasoning to everything before it. OpenAI drops reasoning
+after history that changed. Recent Claude models (Opus 5.6 and Sonnet 5.6 among them) can
+answer with a 400 instead, so when a compile leaves out old turns for budget or policy, the
+kept turns go to Claude models with adaptive thinking without their thinking blocks. Extending
+a layout with `append_delta` keeps them. Changing the system prompt, tools, facts or data
+between compiles of the same conversation has the same effect at the provider, and ctx-ir
+cannot see that: remove the earlier reasoning parts yourself when you do.
 
 ## Budgets and tokenizers
 
@@ -262,7 +396,29 @@ profile is held to at least 1.2x `o200k` on every sample. To tighten the estimat
 `compile_to_l3` uses it to recompile (up to `MAX_BUDGET_RETRIES` times) when the estimate
 was low. `tokens::ByteRatioCounter` keeps the old 4-bytes-per-token estimate.
 
-`max_output_tokens` and `thinking_budget` are reserved before anything else is admitted.
+`max_output_tokens` and the reasoning reserve (below) are set aside before anything else is
+admitted. The request's output limit is their sum on every provider, because providers
+count reasoning against it.
+
+## Reasoning
+
+`TargetModelSpec::reasoning` says how much the model should reason:
+
+| Setting | Builder | Reserved for reasoning |
+|---|---|---|
+| `Reasoning::ProviderDefault` | (default) | nothing |
+| `Reasoning::Off` | `reasoning_mode(Reasoning::Off)` | nothing |
+| `Reasoning::Effort(level)` | `reasoning_effort(level)` | 1,024 (minimal) to 65,536 (max) tokens |
+| `Reasoning::Budget(tokens)` | `thinking_budget(tokens)` | the budget |
+
+ctx-ir maps the setting to the field each model takes. A setting the model has no
+equivalent for, such as turning reasoning off on a model that always reasons, fails with
+`L3Error::UnsupportedReasoning` instead of being dropped or changed. What each model
+accepts is in `TargetCapabilities::{effort_levels, can_disable_reasoning}`; override those
+for a model ctx-ir has wrong.
+
+`ProviderDefault` reserves nothing, but many current models reason by default and count it
+against the output limit. Set an effort, or a larger `max_output_tokens`, for those.
 
 ## Receipts and cache diagnostics
 
@@ -289,7 +445,8 @@ rewritten history entry) and how much is still reusable. Appending turns with
 `append_delta` always preserves the prefix; recompiling from L0 preserves it only when
 nothing ahead of the new turn changed. Providers add their own rules (minimum cacheable
 length, breakpoints, expiry), so a preserved prefix is required for a hit, not a promise
-of one. For an `append_delta` layout, use `CacheFingerprint::of(&layout)`.
+of one. A `Session` makes this comparison for you (`StepReceipt::cache_change`); for a
+layout you manage yourself, use `CacheFingerprint::of(&layout)`.
 
 ## Cache profiles and target capabilities
 
@@ -305,7 +462,10 @@ is a useful baseline when measuring cache hit rates. Set one with
 `TargetCapabilities::for_target` holds the provider facts the planner needs: how many
 explicit breakpoints (Anthropic: 4, one kept for the rolling history breakpoint), the
 lookback window, the minimum cacheable prompt length per model, and whether the request
-takes a routing key. Override any field if a provider changes it.
+takes a routing key. If a provider changes a limit, or an OpenAI-compatible server lacks a
+feature, change the field and set the result with `ContextBuilder::capabilities` (stored as
+`TargetModelSpec::capabilities`). Lowering, the cache plan and the receipt then all use it.
+`validate_wire_artifact` still holds Anthropic requests to 4 breakpoints.
 
 `cache::plan_cache` combines the two into a `CachePlan`, which is also in every
 receipt (`receipt.cache_plan`). It keeps two digests apart: `content_digest` changes
@@ -374,6 +534,14 @@ The opening turn is a trusted user message sent only when there is no conversati
 including when budgeting dropped all of it. Its tokens are always counted in the fixed
 overhead.
 
+## Sending or storing a request
+
+`L3WireArtifact` holds the request and the data to audit it: the envelope, the decoded
+segments and where each one came from. To pass on only what is sent, use
+`artifact.request()` or `into_request()`, which give a `WireRequest` (provider, body,
+digest). Bodies and segments serialize as text. Artifacts stored by earlier versions, which
+wrote them as arrays of numbers, still load.
+
 ## Persisting plans and layouts
 
 `L1Plan` and `L2Layout` serialize with serde, so a long-running agent can store its layout
@@ -381,7 +549,8 @@ between turns. Their fields are private: the only ways to get one are the compil
 deserialization. Every stage re-checks what it is given (`L1Plan::verify`,
 `L2Layout::verify`): redacted content must still be in redacted form, tool definitions and
 system zones must be trusted, the policy must match its digest, the prefix must match its
-digest, and the attempt taint must cover every label.
+digest, each history entry must match the source it was rendered from, the attempt taint
+must cover every label, and no stale item may be left undealt with.
 
 These checks catch accidental or partial edits. They do not authenticate: someone who can
 rewrite a stored layout wholesale can make it consistent. Keep stored layouts where you
@@ -412,6 +581,11 @@ ctx-ir alongside, and compare:
 Switch when the comparison holds up, starting with one consumer.
 
 ## Stability
+
+Most public structs and enums are `#[non_exhaustive]`, so a new field or variant does not
+break you. Build inputs with `ContextBuilder`, or with a constructor (`SourceUnit::new`,
+`TurnGroup::new`, `L0ContextInput::new` and so on) and then set the fields you need. Give a
+`match` on one of the enums a `_` arm.
 
 `tests/golden/` holds the exact request each provider lowering produces for one
 representative input. A change to those files changes the bytes every caller sends, which

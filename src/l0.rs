@@ -7,6 +7,7 @@ use std::fmt;
 
 /// Target LLM wire family supported by L3 lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ProviderTarget {
     Anthropic,
     OpenAI,
@@ -25,6 +26,7 @@ pub enum ProviderTarget {
 /// Qwen 3.5+ templates accept `system` only as the first message. Choose
 /// [`InstructionRole::System`] for those servers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum InstructionRole {
     /// One `developer` message per trusted block, each its own envelope slot. OpenAI's
     /// recommended role for its own models; the default.
@@ -45,14 +47,29 @@ impl InstructionRole {
 
 /// Target model capacity and token-headroom configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TargetModelSpec {
     pub provider: ProviderTarget,
     pub model_id: String,
+    /// Overrides the built-in capability defaults for this target, for a limit the
+    /// provider has changed or an OpenAI-compatible server that lacks a feature. `None`
+    /// uses [`crate::profile::TargetCapabilities::for_target`]. Lowering, the cache plan
+    /// and the receipt all read it through [`TargetModelSpec::effective_capabilities`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<crate::profile::TargetCapabilities>,
     pub context_window: u32,
     pub requested_budget: Option<u32>,
     pub output_headroom: u32,
-    pub thinking_budget: u32,
-    pub durable_zone_quantum: u32,
+    /// How much the model reasons (default: whatever the provider does for the model).
+    /// JSON written before this setting existed held a token count in `thinking_budget`,
+    /// which still loads.
+    #[serde(
+        default,
+        alias = "thinking_budget",
+        deserialize_with = "crate::reasoning::deserialize_reasoning",
+        skip_serializing_if = "crate::reasoning::Reasoning::is_provider_default"
+    )]
+    pub reasoning: crate::reasoning::Reasoning,
     /// Role of the trusted instruction messages on the OpenAI wire formats
     /// (default [`InstructionRole::Developer`]). Ignored for Anthropic and Gemini.
     #[serde(default, skip_serializing_if = "InstructionRole::is_default")]
@@ -63,6 +80,7 @@ pub struct TargetModelSpec {
 /// Ordered from highest authority (`SystemInstruction`) to lowest (`ExternalObservation`)
 /// so lattice joins take `max` to preserve the weakest authority bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum AuthorityTier {
     SystemInstruction,
     OrgPolicy,
@@ -101,9 +119,11 @@ impl AuthorityTier {
 /// - `Secret`: never reaches any model under any policy, in any form: not in full, not
 ///   as a redacted projection, a digest or an alternate form, and not through compaction
 ///   or an incremental delta. Use it for credentials, keys and anything else whose mere
-///   digest could matter. An optional `Secret` unit or delta is omitted; a required unit,
-///   a history part or a compaction summary carrying `Secret` refuses the compile.
+///   digest could matter. An optional `Secret` unit or delta is omitted, and so is an
+///   older history turn, with everything before it. A required unit, the newest history
+///   turn or a compaction summary carrying `Secret` refuses the compile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum DisclosureScope {
     Public,
     Internal,
@@ -142,6 +162,7 @@ impl DisclosureScope {
 /// `OutsideSupplied` and `ExternalWeb` are *outside* content (see [`Self::is_outside`]):
 /// [`Caveat::NoExternalContent`] excludes both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ProvenanceOrigin {
     TrustedDeterministic,
     SenderSupplied,
@@ -175,6 +196,7 @@ impl ProvenanceOrigin {
 /// Key-destruction / cryptographic erasure scope.
 /// Forms a join-semilattice isomorphic to `(execution_scoped: bool, subjects: BTreeSet<String>)`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum EncryptionScope {
     Tenant,
     Execution,
@@ -304,15 +326,6 @@ impl SecurityLabel {
     }
 }
 
-/// Risk level of the current execution attempt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum RiskTier {
-    Low,
-    Medium,
-    High,
-    Critical,
-}
-
 /// Disclosure and content-admission caveats.
 ///
 /// A caveat holds for the whole attempt: every unit, history part, incremental delta,
@@ -321,6 +334,7 @@ pub enum RiskTier {
 /// and layouts again before they are lowered. A refused required item fails the
 /// compile; a refused optional item is omitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Caveat {
     /// Admit only content that may leave the organization: `Public` only. Same as
     /// `MaxDisclosure(Public)`.
@@ -336,9 +350,9 @@ pub enum Caveat {
 
 /// Security and evaluation policy governing a compilation attempt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AttemptPolicy {
     pub irreversible_actions: bool,
-    pub risk_level: RiskTier,
     pub disclosure_caveats: Vec<Caveat>,
     pub blind_evaluation: bool,
     /// The request goes to a recipient outside the trust boundary (a hired model, vendor
@@ -402,17 +416,9 @@ pub fn validate_policy(policy: &AttemptPolicy) -> Result<(), L0Error> {
     Ok(())
 }
 
-/// Consumer profile for compilation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ConsumerProfile {
-    AgentExecution,
-    DiscoveryOnly,
-    JudgeEvaluation,
-    SubagentFork { allow_narrowed_tools: bool },
-}
-
 /// Reason a unit is marked as required (fail-closed if refused or over budget).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum RequiredReason {
     SystemLayer,
     OrgPolicy,
@@ -424,6 +430,7 @@ pub enum RequiredReason {
 
 /// Priority tier for optional context units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum PriorityTier {
     P3Low,
     P2Normal,
@@ -433,6 +440,7 @@ pub enum PriorityTier {
 
 /// Target optional zone for water-filling budget distribution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum OptionalZone {
     DurableFacts,
     MissionMemory,
@@ -468,6 +476,7 @@ pub enum Retention {
 
 /// Verification status for structured domain facts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum FactStatus {
     Verified,
     Disputed,
@@ -476,6 +485,7 @@ pub enum FactStatus {
 
 /// Structured authoritative fact or claim block.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FactBlock {
     pub fact_id: String,
     pub statement: String,
@@ -486,6 +496,7 @@ pub struct FactBlock {
 
 /// Typed payload atom carried by a `SourceUnit` or `TurnPartNode`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ContentAtom {
     Text(String),
     TypedJson(serde_json::Value),
@@ -510,6 +521,7 @@ pub enum ContentAtom {
 
 /// Deterministic representation form for narrow boxes-and-glue degradation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum RepresentationForm {
     Pointer,
     ByteRangeExcerpt { offset: u64, len: u64 },
@@ -521,6 +533,7 @@ pub enum RepresentationForm {
 
 /// Pre-computed or producer-backed alternate representation for non-verifiable spans.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AlternateForm {
     pub form: RepresentationForm,
     pub atom: ContentAtom,
@@ -529,6 +542,7 @@ pub struct AlternateForm {
 
 /// Tool schema definition placed in Zone 0.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,
@@ -538,6 +552,7 @@ pub struct ToolDefinition {
 
 /// A single semantic input unit entering L0.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SourceUnit {
     pub id: String,
     pub display_name: String,
@@ -552,6 +567,7 @@ pub struct SourceUnit {
 
 /// Role of an individual part within an atomic `TurnGroup`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum TurnPartRole {
     UserText,
     AssistantText,
@@ -566,12 +582,11 @@ pub enum TurnPartRole {
         is_error: bool,
     },
     /// Model reasoning from an earlier assistant turn, kept so it can be replayed to the
-    /// provider that produced it. The part's atom holds the reasoning text (or, when
-    /// `redacted`, the provider's opaque encrypted payload). Reasoning is signed by the
-    /// provider, so it is never rewritten: it is replayed verbatim to a target whose
-    /// provider equals `origin`, and dropped for any other target or when IFC would
-    /// redact it. Today only Anthropic `thinking` / `redacted_thinking` blocks are
-    /// replayed.
+    /// provider that produced it. The part's atom holds the reasoning text or, when
+    /// `redacted`, the provider's opaque payload. Reasoning is checked by the provider, so
+    /// it is never rewritten: it is replayed verbatim to a target whose provider equals
+    /// `origin`, and dropped for any other target or when IFC would redact it. See
+    /// [`crate::replay`] for the shape each provider uses.
     AssistantReasoning {
         origin: ProviderTarget,
         signature: Option<String>,
@@ -580,6 +595,20 @@ pub enum TurnPartRole {
 }
 
 impl TurnPartRole {
+    /// Whether a part's text is sent inside a `<retrieved-data>` wrapper: tool results,
+    /// and other text from tools or outside. Reasoning goes back exactly as it came. So
+    /// does the assistant's own text, whatever the model had read when it wrote it: the
+    /// wrapper would teach the model to write wrappers, and providers that check their
+    /// reasoning against the conversation reject history that changed.
+    pub(crate) fn wraps_as_data(&self, provenance: ProvenanceOrigin, atom: &ContentAtom) -> bool {
+        match self {
+            Self::ToolResult { .. } => true,
+            Self::AssistantReasoning { .. } => false,
+            Self::AssistantText if matches!(atom, ContentAtom::Text(_)) => false,
+            _ => provenance.is_wrapped_data(),
+        }
+    }
+
     /// True for parts the provider renders on the assistant side.
     pub fn is_assistant(&self) -> bool {
         matches!(
@@ -591,6 +620,7 @@ impl TurnPartRole {
 
 /// A part inside a `TurnGroup`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TurnPartNode {
     pub id: String,
     pub role: TurnPartRole,
@@ -600,6 +630,7 @@ pub struct TurnPartNode {
 
 /// Atomic conversation turn keeping assistant tool calls paired with their results.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TurnGroup {
     pub turn_index: u32,
     pub parts: Vec<TurnPartNode>,
@@ -628,12 +659,12 @@ impl TurnGroup {
 
 /// Complete L0 semantic input structure before IFC, budgeting, and layout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct L0ContextInput {
     pub schema_version: u32,
     pub tenant_id: String,
     pub execution_id: String,
     pub target_model: TargetModelSpec,
-    pub consumer: ConsumerProfile,
     pub policy: AttemptPolicy,
     pub state_revision: u64,
     pub units: Vec<SourceUnit>,
@@ -641,7 +672,7 @@ pub struct L0ContextInput {
     /// Sampling settings and extra request fields passed through to the provider.
     #[serde(default)]
     pub request_params: RequestParams,
-    /// How the zones group into cache segments (default: [`ContextProfile::standard`]).
+    /// How the zones group into cache segments (default: [`crate::profile::ContextProfile::standard`]).
     #[serde(
         default,
         skip_serializing_if = "crate::profile::ContextProfile::is_standard"
@@ -656,32 +687,176 @@ pub struct L0ContextInput {
     /// Counted in the fixed overhead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_turn: Option<String>,
+    /// Which source versions the units and history parts were read from, what was derived
+    /// from what, and what to do with items that are out of date (see [`crate::lineage`]).
+    #[serde(default, skip_serializing_if = "crate::lineage::Lineage::is_empty")]
+    pub lineage: crate::lineage::Lineage,
+}
+
+// Constructors for the input types. The types are `#[non_exhaustive]`, so callers build
+// them here and set anything else by field; a field added later then breaks no one.
+
+impl FactBlock {
+    /// A fact with no standing score and no metadata.
+    pub fn new(
+        fact_id: impl Into<String>,
+        statement: impl Into<String>,
+        status: FactStatus,
+    ) -> Self {
+        Self {
+            fact_id: fact_id.into(),
+            statement: statement.into(),
+            status,
+            standing_score_bp: None,
+            metadata: serde_json::json!({}),
+        }
+    }
+}
+
+impl AlternateForm {
+    /// An alternate form of `atom`, with the digest the compiler checks it against.
+    pub fn new(form: RepresentationForm, atom: ContentAtom) -> Result<Self, L0Error> {
+        Ok(Self {
+            form,
+            producer_digest_sha256: canonical_atom_digest(&atom)?,
+            atom,
+        })
+    }
+}
+
+impl ToolDefinition {
+    /// A tool whose arguments follow the JSON Schema `input_schema`, not in strict mode.
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: serde_json::Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            input_schema,
+            strict: false,
+        }
+    }
+}
+
+impl SourceUnit {
+    /// A unit shown under its ID, with the authority its label carries, no alternate forms
+    /// and no tool definition. It is not marked as a verifiable claim.
+    pub fn new(
+        id: impl Into<String>,
+        label: SecurityLabel,
+        retention: Retention,
+        atom: impl Into<ContentAtom>,
+    ) -> Self {
+        let id = id.into();
+        Self {
+            display_name: id.clone(),
+            id,
+            authority: label.authority,
+            label,
+            retention,
+            verifiable_claim: false,
+            atom: atom.into(),
+            alternates: Vec::new(),
+            tool_definition: None,
+        }
+    }
+}
+
+impl TurnPartNode {
+    pub fn new(
+        id: impl Into<String>,
+        role: TurnPartRole,
+        label: SecurityLabel,
+        atom: impl Into<ContentAtom>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            role,
+            label,
+            atom: atom.into(),
+        }
+    }
+}
+
+impl TurnGroup {
+    /// A turn whose parts keep their own labels (`aggregated_label` is at its floor).
+    /// [`crate::builder::TurnBuilder`] is shorter for the usual kinds of part.
+    pub fn new(turn_index: u32, parts: Vec<TurnPartNode>) -> Self {
+        Self {
+            turn_index,
+            parts,
+            aggregated_label: SecurityLabel::bottom(),
+        }
+    }
+}
+
+impl L0ContextInput {
+    /// An empty input for `target_model` under the default policy, with tenant and
+    /// execution `"default"`.
+    pub fn new(target_model: TargetModelSpec) -> Self {
+        Self {
+            schema_version: 1,
+            tenant_id: "default".into(),
+            execution_id: "default".into(),
+            target_model,
+            policy: AttemptPolicy::default(),
+            state_revision: 0,
+            units: Vec::new(),
+            history: Vec::new(),
+            request_params: RequestParams::default(),
+            context_profile: Default::default(),
+            opening_turn: None,
+            lineage: Default::default(),
+        }
+    }
 }
 
 impl TargetModelSpec {
-    /// A target with a 200k-token window, 4096 output tokens, no thinking budget, no
-    /// requested budget cap and a 4096-token durable-zone quantum. Adjust the fields or
+    /// A target with a 200k-token window, 4096 output tokens, the provider's
+    /// default reasoning and no requested budget cap. Adjust the fields or
     /// use [`crate::builder::ContextBuilder`].
     pub fn new(provider: ProviderTarget, model_id: impl Into<String>) -> Self {
         Self {
             provider,
             model_id: model_id.into(),
+            capabilities: None,
             context_window: 200_000,
             requested_budget: None,
             output_headroom: 4_096,
-            thinking_budget: 0,
-            durable_zone_quantum: 4_096,
+            reasoning: Default::default(),
             instruction_role: InstructionRole::Developer,
         }
     }
 }
 
+impl TargetModelSpec {
+    /// The capabilities requests are planned and lowered with: the caller's override when
+    /// set, otherwise [`crate::profile::TargetCapabilities::for_target`].
+    pub fn effective_capabilities(&self) -> crate::profile::TargetCapabilities {
+        self.capabilities
+            .clone()
+            .unwrap_or_else(|| crate::profile::TargetCapabilities::for_target(self))
+    }
+
+    /// Output tokens reserved for reasoning on top of `output_headroom`: the token budget,
+    /// or [`ReasoningEffort::reserved_tokens`](crate::reasoning::ReasoningEffort::reserved_tokens)
+    /// for the level this model gets. Zero under the provider's default and when off.
+    pub fn reasoning_reserve(&self) -> u32 {
+        self.reasoning_plan().reserve()
+    }
+
+    pub(crate) fn reasoning_plan(&self) -> crate::reasoning::ReasoningPlan {
+        crate::reasoning::ReasoningPlan::new(self.reasoning, &self.effective_capabilities())
+    }
+}
+
 impl Default for AttemptPolicy {
-    /// Low risk, reversible actions, no caveats.
+    /// Reversible actions, no caveats.
     fn default() -> Self {
         Self {
             irreversible_actions: false,
-            risk_level: RiskTier::Low,
             disclosure_caveats: Vec::new(),
             blind_evaluation: false,
             hired_delegation: false,
@@ -716,6 +891,7 @@ impl From<serde_json::Value> for ContentAtom {
 /// (`model`, `messages`, `tools`, token limits, thinking settings and so on) is rejected
 /// at lowering time so passthrough cannot override a planned field.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RequestParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<serde_json::Number>,
@@ -739,6 +915,7 @@ impl RequestParams {
 
 /// Errors arising during L0 validation or canonical digest computation.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum L0Error {
     DuplicateUnitId(String),
     AuthorityMismatch {
@@ -773,6 +950,9 @@ pub enum L0Error {
     /// A hired-delegation policy admits both private and outside content; it must
     /// exclude one of them (see [`AttemptPolicy::hired_delegation`]).
     HiredDelegationSideUnchosen,
+    /// `ContextBuilder::read_from` or `derived_from` was called with no single item before
+    /// it to describe. Use `ContextBuilder::lineage` with the item's ID instead.
+    UnattachedLineage,
     /// The policy sets [`AttemptPolicy::tool_permissions`] but does not list this tool.
     ToolWithoutPermission(String),
 }
@@ -805,6 +985,10 @@ impl fmt::Display for L0Error {
                 write!(f, "turn {turn_index} has no parts")
             }
             Self::InvalidMedia { id, detail } => write!(f, "image in '{id}': {detail}"),
+            Self::UnattachedLineage => write!(
+                f,
+                "read_from or derived_from does not follow a single unit or history part"
+            ),
             Self::BlankOpeningTurn => write!(f, "opening_turn is empty or whitespace"),
             Self::HiredDelegationSideUnchosen => write!(
                 f,
@@ -968,6 +1152,10 @@ pub fn validate_turn_group_with_seen(
                     receiving_results = false;
                 }
             }
+            // A model may write text or reason between and after parallel calls. That is
+            // still its own message; only the results must not be interrupted.
+            TurnPartRole::AssistantText | TurnPartRole::AssistantReasoning { .. }
+                if !receiving_results => {}
             TurnPartRole::UserText
             | TurnPartRole::AssistantText
             | TurnPartRole::AssistantReasoning { .. } => {

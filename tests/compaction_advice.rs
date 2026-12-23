@@ -44,32 +44,31 @@ fn start(provider: ProviderTarget, budget: u32, irreversible: bool) -> L2Layout 
 /// An assistant tool call and its result, about `words` words long.
 fn tool_turn(index: u32, words: usize, result_label: SecurityLabel) -> TurnGroup {
     let call_id = format!("call_{index}");
-    TurnGroup {
-        turn_index: index,
-        parts: vec![
-            TurnPartNode {
-                id: format!("t{index}-call"),
-                role: TurnPartRole::AssistantToolUse {
+    TurnGroup::new(
+        index,
+        vec![
+            TurnPartNode::new(
+                format!("t{index}-call"),
+                TurnPartRole::AssistantToolUse {
                     call_id: call_id.clone(),
                     tool_name: "lookup".into(),
                     arguments: json!({"n": index}),
                 },
-                label: SecurityLabel::sender_supplied(AuthorityTier::UserInput),
-                atom: "".into(),
-            },
-            TurnPartNode {
-                id: format!("t{index}-result"),
-                role: TurnPartRole::ToolResult {
+                SecurityLabel::sender_supplied(AuthorityTier::UserInput),
+                "",
+            ),
+            TurnPartNode::new(
+                format!("t{index}-result"),
+                TurnPartRole::ToolResult {
                     call_id,
                     tool_name: "lookup".into(),
                     is_error: false,
                 },
-                label: result_label,
-                atom: ContentAtom::Text("shipped today ".repeat(words / 2)),
-            },
+                result_label,
+                ContentAtom::Text("shipped today ".repeat(words / 2)),
+            ),
         ],
-        aggregated_label: SecurityLabel::bottom(),
-    }
+    )
 }
 
 fn append(layout: &L2Layout, turn: TurnGroup, oracle: &dyn MeasureOracle) -> L2Layout {
@@ -228,12 +227,12 @@ fn interleaved_deltas_are_counted() {
     let oracle = FramingAwareOracle::for_provider(ProviderTarget::Anthropic);
     let mut layout = start(ProviderTarget::Anthropic, 20_000, false);
     for i in 1..=9 {
-        let delta = TailDeltaInput {
-            delta_id: format!("d{i}"),
-            display_name: "State".into(),
-            label: SecurityLabel::tool_output(),
-            atom: ContentAtom::Text("state changed ".repeat(200)),
-        };
+        let mut delta = TailDeltaInput::new(
+            format!("d{i}"),
+            SecurityLabel::tool_output(),
+            ContentAtom::Text("state changed ".repeat(200)),
+        );
+        delta.display_name = "State".into();
         let turn = tool_turn(i, 600, SecurityLabel::tool_output());
         layout = append_delta(&layout, Some(turn), vec![delta], &oracle)
             .unwrap()
@@ -413,16 +412,16 @@ fn thinking_turn(index: u32) -> TurnGroup {
     let mut turn = tool_turn(index, 600, SecurityLabel::tool_output());
     turn.parts.insert(
         0,
-        TurnPartNode {
-            id: format!("t{index}-thinking"),
-            role: TurnPartRole::AssistantReasoning {
+        TurnPartNode::new(
+            format!("t{index}-thinking"),
+            TurnPartRole::AssistantReasoning {
                 origin: ProviderTarget::Anthropic,
                 signature: Some("sig".repeat(100)),
                 redacted: false,
             },
-            label: SecurityLabel::sender_supplied(AuthorityTier::UserInput),
-            atom: ContentAtom::Text("let me check ".repeat(100)),
-        },
+            SecurityLabel::sender_supplied(AuthorityTier::UserInput),
+            ContentAtom::Text("let me check ".repeat(100)),
+        ),
     );
     turn
 }

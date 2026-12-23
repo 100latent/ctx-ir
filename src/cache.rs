@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// One static breakpoint: the end of a segment, placed after its last non-empty zone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PlannedBreakpoint {
     pub segment: String,
     pub zone: u8,
@@ -27,6 +28,7 @@ pub struct PlannedBreakpoint {
 
 /// Where the cache breakpoints go and how the cache group is identified.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CachePlan {
     pub profile: String,
     /// Static breakpoints in request order (tools, then system, then data).

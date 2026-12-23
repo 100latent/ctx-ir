@@ -10,7 +10,9 @@ use ctx_ir::{
         SecurityLabel, TurnGroup,
     },
     l2::TailDeltaInput,
+    permissions::{MixedToolRule, ToolPermissions},
     profile::ContextProfile,
+    reasoning::{Reasoning, ReasoningEffort},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -35,7 +37,7 @@ pub(crate) struct ContextSpec {
     #[serde(default)]
     max_output_tokens: Option<u32>,
     #[serde(default)]
-    thinking_budget: Option<u32>,
+    reasoning: Option<ReasoningSpec>,
     #[serde(default)]
     irreversible_actions: Option<bool>,
     /// Disclosure tier of everything added without an explicit label.
@@ -48,6 +50,11 @@ pub(crate) struct ContextSpec {
     /// Fields of [`AttemptPolicy`] to change from its default.
     #[serde(default)]
     policy: Option<Value>,
+    /// Limit of every tool the request offers. See [`ToolPermissions`].
+    #[serde(default)]
+    tool_permissions: Option<BTreeMap<String, ToolLimit>>,
+    #[serde(default)]
+    mixed_tool_rule: Option<MixedToolRule>,
     /// `"standard"`, `"two_segment"` or a full [`ContextProfile`].
     #[serde(default)]
     context_profile: Option<Value>,
@@ -63,6 +70,40 @@ pub(crate) struct ContextSpec {
     units: Vec<UnitOp>,
     #[serde(default)]
     history: Vec<HistoryOp>,
+}
+
+/// `"safe"`, `"risky"`, or the most tainted provenance the tool may act on.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ToolLimit {
+    Preset(ToolPreset),
+    Max(ProvenanceOrigin),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ToolPreset {
+    Safe,
+    Risky,
+}
+
+/// `"Off"`, `"ProviderDefault"`, an effort level such as `"High"`, or a token budget.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReasoningSpec {
+    Budget(u32),
+    Effort(ReasoningEffort),
+    Mode(Reasoning),
+}
+
+impl From<ReasoningSpec> for Reasoning {
+    fn from(spec: ReasoningSpec) -> Self {
+        match spec {
+            ReasoningSpec::Budget(tokens) => Self::Budget(tokens),
+            ReasoningSpec::Effort(effort) => Self::Effort(effort),
+            ReasoningSpec::Mode(mode) => mode,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -115,6 +156,10 @@ pub(crate) enum HistoryOp {
         image: Image,
         #[serde(default)]
         label: Option<Value>,
+    },
+    /// Labels the `assistant`, `tool_call` and `reasoning` parts after it.
+    AssistantLabel {
+        label: Value,
     },
     Assistant {
         text: String,
@@ -198,24 +243,17 @@ pub(crate) struct FactSpec {
 
 impl FactSpec {
     pub(crate) fn into_block(self) -> FactBlock {
-        FactBlock {
-            fact_id: self.id,
-            statement: self.statement,
-            status: self.status,
-            standing_score_bp: None,
-            metadata: serde_json::json!({}),
-        }
+        FactBlock::new(self.id, self.statement, self.status)
     }
 }
 
 impl DeltaSpec {
     pub(crate) fn into_input(self) -> Result<TailDeltaInput, BindingError> {
-        Ok(TailDeltaInput {
-            display_name: self.id.clone(),
-            delta_id: self.id,
-            label: label(self.label)?,
-            atom: self.content.into_atom()?,
-        })
+        Ok(TailDeltaInput::new(
+            self.id,
+            label(self.label)?,
+            self.content.into_atom()?,
+        ))
     }
 }
 
@@ -268,9 +306,8 @@ pub(crate) fn label(spec: Value) -> Result<SecurityLabel, BindingError> {
 /// Policy fields the bindings support. A new `AttemptPolicy` field is refused until it is
 /// added here: some rules only protect a caller who can also reach the method that enforces
 /// them, so passing one through unexposed would give false safety.
-const POLICY_FIELDS: [&str; 5] = [
+const POLICY_FIELDS: [&str; 4] = [
     "irreversible_actions",
-    "risk_level",
     "disclosure_caveats",
     "blind_evaluation",
     "hired_delegation",
@@ -280,7 +317,10 @@ fn check_policy_fields(policy: &Value) -> Result<(), BindingError> {
     let unsupported = policy
         .as_object()
         .and_then(|p| p.keys().find(|k| !POLICY_FIELDS.contains(&k.as_str())));
-    match unsupported {
+    match unsupported.map(String::as_str) {
+        Some("tool_permissions") => Err(BindingError::request(
+            "set tool permissions with the `tool_permissions` setting, not in `policy`",
+        )),
         Some(field) => Err(BindingError::request(format!(
             "policy field `{field}` is not supported by the bindings"
         ))),
@@ -340,6 +380,7 @@ impl HistoryOp {
                 image,
                 label: Some(l),
             } => b.user_image_with_label(image.into_atom()?, label(l)?),
+            Self::AssistantLabel { label: l } => b.assistant_label(label(l)?),
             Self::Assistant { text } => b.assistant(text),
             Self::ToolCall {
                 call_id,
@@ -403,7 +444,6 @@ impl ContextSpec {
             context_window => context_window,
             budget => budget,
             max_output_tokens => max_output_tokens,
-            thinking_budget => thinking_budget,
             irreversible_actions => irreversible_actions,
             disclosure => disclosure,
             instruction_role => instruction_role,
@@ -411,6 +451,28 @@ impl ContextSpec {
             temperature => temperature,
             top_p => top_p,
             stop_sequences => stop_sequences,
+        }
+        if let Some(reasoning) = self.reasoning {
+            b = b.reasoning_mode(reasoning.into());
+        }
+        match (self.tool_permissions, self.mixed_tool_rule) {
+            (Some(tools), rule) => {
+                let mut permissions = ToolPermissions::new().when_mixed(rule.unwrap_or_default());
+                for (tool, limit) in tools {
+                    permissions = match limit {
+                        ToolLimit::Preset(ToolPreset::Safe) => permissions.safe(tool),
+                        ToolLimit::Preset(ToolPreset::Risky) => permissions.risky(tool),
+                        ToolLimit::Max(provenance) => permissions.limit(tool, provenance),
+                    };
+                }
+                b = b.tool_permissions(permissions);
+            }
+            (None, Some(_)) => {
+                return Err(BindingError::request(
+                    "mixed_tool_rule does nothing without tool_permissions",
+                ))
+            }
+            (None, None) => {}
         }
         if let Some(profile) = self.context_profile {
             b = b.context_profile(match profile.as_str() {

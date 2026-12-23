@@ -20,16 +20,22 @@ flowchart LR
 | Module | Responsibility |
 |---|---|
 | `src/builder.rs` | `ContextBuilder`: fluent, validated construction of `L0ContextInput` with labelled defaults. |
+| `src/response.rs` | Provider replies, whole or streamed, back into labelled `TurnGroup`s, with stop reason, billed usage and calibration. |
+| `src/replay.rs` | Which reasoning state goes back to the provider that produced it, and in what shape. |
 | `src/import.rs` | Importers from Anthropic Messages and OpenAI Chat Completions JSON into `TurnGroup` history. |
 | `src/l0.rs` | Canonical semantic inputs (`L0ContextInput`, `SourceUnit`, `FactBlock`, `TurnGroup`, `SecurityLabel`), `validate_l0_input`, RFC 8785 JCS `canonical_json_l0`, and SHA-256 `digest_l0`. |
 | `src/ifc.rs` | Finite product information-flow control lattice (`evaluate_ifc`, `project_atom`), `ToolDefinition` provenance gating, caveat enforcement (`Secret` never admitted, disclosure and provenance caps, hired-delegation side choice, attempt-level `check_attempt_taint`), irreversible-action web taint stripping, blind-evaluation elision, and exhaustive Cartesian tests. |
 | `src/permissions.rs` | Per-tool limits on which content each tool may act on, `L2Layout::authorize_tool_call` and `visible_label`, and what they do not protect against. |
-| `src/l1.rs` | Headroom deduction (`min(requested, context_window) - output_headroom - thinking_budget`), `MeasureOracle` / `FramingAwareOracle`, fail-closed required-unit checks, 4-way strictly monotonic integer water-filling, and narrow digest-verified boxes-and-glue. |
+| `src/l1.rs` | Headroom deduction (`min(requested, context_window) - output_headroom - reasoning reserve`), `MeasureOracle` / `FramingAwareOracle`, fail-closed required-unit checks, 4-way strictly monotonic integer water-filling, and narrow digest-verified boxes-and-glue. |
+| `src/reasoning.rs` | `Reasoning`: off, an effort level or a token budget, fitted to what each model accepts. |
+| `src/session.rs` | `Session`: one agent loop's context. Append turns, compact, and render the next request with a `StepReceipt`. |
 | `src/tokens.rs` | Pluggable `TokenCounter`, per-provider `HeuristicCounter` (OpenAI, Anthropic, Gemini, conservative) and `WireFraming`, `count_wire_body` for final requests, and usage calibration. |
 | `src/l2.rs` | Explicit 6-zone prefix layout (`ToolCatalog -> TenantPolicy -> RolePlaybook -> FrozenFacts -> MissionMemory -> HistoryAndDeltas`), strict `TrustedDeterministic` gating on Zones 0–3, injective data escaping, chronological `TailEntry` `append_delta`, and IFC-enforced `compact_turns`. |
+| `src/lineage.rs` | Source versions and dependencies: finds items that are out of date, and whatever was derived from them, and drops or flags them. |
 | `src/compaction.rs` | `compaction_advice`: whether to compact a layout before the next append, how many turns, and what policy will do to the summary. |
 | `src/media.rs` | Image payloads for `MediaRef` (`MediaSource::{Base64, Url}`), descriptor checks (digest, size, format, dimensions), and per-image token budgeting. |
-| `src/l3.rs` | Pure provider wire lowering (`Anthropic`, `OpenAI`, `OpenAiResponses`, `Gemini`) keeping untrusted Zone 4 / deltas out of `system`/`developer`/`systemInstruction` (OpenAI instruction role selectable for vLLM and other chat-template servers), invertible `EnvelopeTemplate` lens (`materialize()`, `lift_envelope()`), and `validate_wire_artifact()`. |
+| `src/l3.rs` | Entry points for pure provider wire lowering (`Anthropic`, `OpenAI`, `OpenAiResponses`, `Gemini`) keeping untrusted Zone 4 / deltas out of `system`/`developer`/`systemInstruction` (OpenAI instruction role selectable for vLLM and other chat-template servers), invertible `EnvelopeTemplate` lens (`materialize()`, `lift_envelope()`), and `validate_wire_artifact()`. |
+| `src/providers/` | One private module per provider (`anthropic/`, `openai/`, `gemini/`) holding its capability defaults, lowering, request checks, importer and response parser. Shared helpers are in `wire.rs` and `check.rs`. |
 
 ## Quickstart
 
@@ -100,7 +106,7 @@ let input = ContextBuilder::new(ProviderTarget::OpenAI, "gpt-6.2-sol")
 ```
 
 See [docs/ADOPTING.md](./docs/ADOPTING.md) for the integration guide: labelling content,
-multi-turn agent loops with `append_delta`, budgets and tokenizers, persisting layouts,
+multi-turn agent loops with `Session`, budgets and tokenizers, persisting layouts,
 and moving an existing context pipeline onto ctx-ir. The lower-level types
 (`L0ContextInput`, `SourceUnit`, `TurnGroup`) stay available when you need full control.
 
@@ -119,8 +125,8 @@ cargo run --example compile_demo
 ## Core Guarantees
 
 1. **Zero I/O & Deterministic Replay:** Pure Rust over `serde`, `serde_json`, and `sha2`. `digest_l0` produces strict RFC 8785 JCS canonical JSON digests (including UTF-16 key ordering and ECMA-262 number formatting).
-2. **Exhaustive Finite-Lattice IFC:** `evaluate_ifc` is total over the entire finite Cartesian product of `(AttemptPolicy, SecurityLabel, AtomClass, RetentionClass)` and verified across `1,966,080` states in unit tests.
-3. **Fail-Closed Headroom & Strict Budget Monotonicity:** Reserves `output_headroom + thinking_budget` up front, fails closed if required units overflow or exceed budget, and guarantees `selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2`.
+2. **Exhaustive Finite-Lattice IFC:** `evaluate_ifc` is total over the entire finite Cartesian product of `(AttemptPolicy, SecurityLabel, AtomClass, RetentionClass)` and verified across `2,764,800` states in unit tests.
+3. **Fail-Closed Headroom & Strict Budget Monotonicity:** Reserves `output_headroom` plus the reasoning reserve up front, fails closed if required units overflow or exceed budget, and guarantees `selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2`.
 4. **Prompt-Cache Prefix Stability & Taint-Safe Compaction:** 6-zone layout prevents volatile tail changes (`append_delta`) or per-execution IDs from invalidating Zones 0–4; Zones 0–3 accept strictly `TrustedDeterministic` units; `compact_turns` enforces IFC on summaries/facts and preserves `SecurityLabel::join` and `content_key_ids`.
 5. **Byte-Exact Invertible Wire Lens:** `materialize()` and `lift_envelope()` verify `slot_index` and `expected_decoded_digest` and account for 100% of `wire_body` bytes across Anthropic, OpenAI Chat Completions, OpenAI Responses, and Gemini (`GenerateContent`).
 
