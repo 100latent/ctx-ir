@@ -21,6 +21,10 @@ cargo run --example compile_demo
 cargo package --list
 ```
 
+If you change the builder, an L0 type or an error enum, also build the bindings, which are a
+separate workspace: see `bindings/python/README.md` and `bindings/js/README.md`. A new
+`CompileError` variant needs a `kind` in `bindings/core/src/lib.rs`.
+
 ## Pull Request Process
 
 - Keep PRs focused and include unit or integration tests covering new invariants or edge cases.

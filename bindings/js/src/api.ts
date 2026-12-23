@@ -1,0 +1,416 @@
+/**
+ * The ctx-ir API. Nothing here does I/O. Labels, limits and checks all come from the Rust
+ * library; names such as `"ExternalWeb"` are the ones it uses, so its docs and receipts
+ * read the same way.
+ */
+
+import { call } from "./core.js";
+
+export { CtxIrError, type ErrorKind } from "./core.js";
+
+export type Provider = "Anthropic" | "OpenAI" | "OpenAiResponses" | "Gemini";
+export type Priority = "P0Critical" | "P1High" | "P2Normal" | "P3Low";
+export type Provenance = "TrustedDeterministic" | "SenderSupplied" | "ToolSupplied" | "ExternalWeb";
+export type FactStatus = "Verified" | "Disputed" | "Provisional";
+export type ImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+
+/** Where content came from: a preset, or fields of the Rust `SecurityLabel`. */
+export type Label =
+  | "external_web"
+  | "tool_output"
+  | "user_input"
+  | "app_state"
+  | { authority: string; provenance: Provenance; [field: string]: unknown };
+
+/** An image. Build one with `Image.fromBytes`, `Image.fromBase64` or `Image.fromUrl`. */
+export class Image {
+  /** @internal */
+  readonly spec: object;
+
+  private constructor(spec: object) {
+    this.spec = spec;
+  }
+
+  /** An image from its raw bytes. The format is checked when the context compiles. */
+  static fromBytes(data: Uint8Array, mimeType: ImageMime): Image {
+    let binary = "";
+    for (let i = 0; i < data.length; i += 0x8000) {
+      binary += String.fromCharCode(...data.subarray(i, i + 0x8000));
+    }
+    return Image.fromBase64(btoa(binary), mimeType);
+  }
+
+  /** An image from base64 text, without a `data:` prefix. */
+  static fromBase64(data: string, mimeType: ImageMime): Image {
+    return new Image({ base64: { mime_type: mimeType, data } });
+  }
+
+  /**
+   * An `https://` image the provider fetches. Gemini needs `mimeType`, and `dimensions`
+   * lowers the token estimate from the worst case.
+   */
+  static fromUrl(
+    url: string,
+    options: { mimeType?: ImageMime; dimensions?: [width: number, height: number] } = {},
+  ): Image {
+    return new Image({
+      url: { url, mime_type: options.mimeType, dimensions: options.dimensions },
+    });
+  }
+}
+
+/** A string, an `Image`, or any JSON value. */
+export type Content = unknown;
+
+function contentSpec(content: Content): object {
+  if (typeof content === "string") return { text: content };
+  if (content instanceof Image) return { image: content.spec };
+  return { json: content };
+}
+
+/** A verified fact to keep when compacting history. */
+export interface Fact {
+  id: string;
+  statement: string;
+  /** Default: `"Verified"`. */
+  status?: FactStatus;
+}
+
+/** A state change to add after the history, such as a new balance. */
+export interface Delta {
+  id: string;
+  content: Content;
+  label: Label;
+}
+
+type ToolLabels = Record<string, Label>;
+
+/** Conversation history in order. A new turn starts at each `user` call. */
+export class Turn {
+  /** @internal */
+  readonly history: object[] = [];
+
+  private add(op: string, fields: object): this {
+    this.history.push({ op, ...fields });
+    return this;
+  }
+
+  /** What the user typed. */
+  user(text: string, options: { label?: Label } = {}): this {
+    return this.add("user", { text, label: options.label });
+  }
+
+  /** An image from the user, joined to the user text just before it. */
+  userImage(image: Image, options: { label?: Label } = {}): this {
+    return this.add("user_image", { image: image.spec, label: options.label });
+  }
+
+  /** Earlier model output. */
+  assistant(text: string): this {
+    return this.add("assistant", { text });
+  }
+
+  /** A tool call the model made. `args` is the parsed object, not JSON text. */
+  toolCall(callId: string, toolName: string, args: object): this {
+    return this.add("tool_call", { call_id: callId, tool_name: toolName, arguments: args });
+  }
+
+  /**
+   * The answer to a tool call. Pass `label: "external_web"` for tools that return text an
+   * outsider controls, so that it is redacted when it has to be.
+   */
+  toolResult(
+    callId: string,
+    toolName: string,
+    content: Content,
+    options: { isError?: boolean; label?: Label } = {},
+  ): this {
+    return this.add("tool_result", {
+      call_id: callId,
+      tool_name: toolName,
+      content: contentSpec(content),
+      is_error: options.isError,
+      label: options.label,
+    });
+  }
+
+  /** Signed model reasoning, replayed unchanged to the provider it came from. */
+  reasoning(
+    origin: Provider,
+    text: string,
+    options: { signature?: string; redacted?: boolean } = {},
+  ): this {
+    return this.add("reasoning", { origin, text, ...options });
+  }
+
+  /** Imports an Anthropic Messages list. `toolLabels` labels results by tool name. */
+  anthropicMessages(
+    messages: readonly object[],
+    options: { system?: string | readonly object[]; toolLabels?: ToolLabels } = {},
+  ): this {
+    return this.add("anthropic_messages", {
+      messages,
+      system: options.system,
+      tool_labels: options.toolLabels,
+    });
+  }
+
+  /** Imports an OpenAI Chat Completions list. `toolLabels` labels results by tool name. */
+  openaiMessages(messages: readonly object[], options: { toolLabels?: ToolLabels } = {}): this {
+    return this.add("openai_messages", { messages, tool_labels: options.toolLabels });
+  }
+}
+
+/** Request settings. Any left out use the Rust defaults. */
+export interface Settings {
+  tenant?: string;
+  execution?: string;
+  stateRevision?: number;
+  contextWindow?: number;
+  budget?: number;
+  maxOutputTokens?: number;
+  thinkingBudget?: number;
+  /**
+   * Redacts web content. Set it for any run that can spend money, send messages or change
+   * data.
+   */
+  irreversibleActions?: boolean;
+  /** Other fields of the Rust `AttemptPolicy`. A field it does not have is an error. */
+  policy?: Record<string, unknown>;
+  contextProfile?: "standard" | "two_segment" | Record<string, unknown>;
+  temperature?: number;
+  topP?: number;
+  stopSequences?: readonly string[];
+  extraParams?: Record<string, unknown>;
+}
+
+/** Everything that could go into a request. */
+export class ContextBuilder extends Turn {
+  private readonly units: object[] = [];
+  private readonly settings: object;
+
+  constructor(provider: Provider, model: string, settings: Settings = {}) {
+    super();
+    // Settings are single words or camelCase; the Rust side refuses any it does not know.
+    const snakeCase = Object.entries(settings).map(([key, value]) => [
+      key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`),
+      value,
+    ]);
+    this.settings = { ...Object.fromEntries(snakeCase), provider, model };
+  }
+
+  private unit(op: string, fields: object): this {
+    this.units.push({ op, ...fields });
+    return this;
+  }
+
+  /** Your own system prompt. */
+  system(id: string, text: string): this {
+    return this.unit("system", { id, text });
+  }
+
+  /** Tenant or organization rules. */
+  orgPolicy(id: string, text: string): this {
+    return this.unit("org_policy", { id, text });
+  }
+
+  /** Instructions for the role the agent plays. */
+  playbook(id: string, text: string): this {
+    return this.unit("playbook", { id, text });
+  }
+
+  /** A fact your application has checked. */
+  fact(id: string, statement: string, status: FactStatus = "Verified"): this {
+    return this.unit("fact", { id, statement, status });
+  }
+
+  /** A tool definition, with a JSON Schema for its input. */
+  tool(name: string, description: string, inputSchema: object): this {
+    return this.unit("tool", { name, description, input_schema: inputSchema });
+  }
+
+  /** Memory your application wrote. Dropped by priority when the budget is tight. */
+  memory(id: string, content: Content, priority: Priority = "P2Normal"): this {
+    return this.unit("memory", { id, content: contentSpec(content), priority });
+  }
+
+  /** Search results, pages or documents. Use `"ExternalWeb"` for anything from the web. */
+  retrieved(
+    id: string,
+    content: Content,
+    provenance: Provenance,
+    priority: Priority = "P2Normal",
+  ): this {
+    return this.unit("retrieved", { id, content: contentSpec(content), provenance, priority });
+  }
+
+  /**
+   * Compiles the request. `tokenScale` corrects the token estimate, in thousandths; see
+   * `calibrationPermille`. The layout keeps using it.
+   */
+  compile(options: { tokenScale?: number } = {}): Compiled {
+    const context = { ...this.settings, units: this.units, history: this.history };
+    return toCompiled(
+      call("compile", { context, token_scale: options.tokenScale }),
+      options.tokenScale,
+    );
+  }
+}
+
+/**
+ * A compiled context to continue from. Store it with `toJson`, somewhere only you can
+ * write: ctx-ir detects damage, not forgery.
+ */
+export class Layout {
+  readonly #json: string;
+  readonly tokenScale: number | undefined;
+
+  private constructor(json: string, tokenScale?: number) {
+    this.#json = json;
+    this.tokenScale = tokenScale;
+  }
+
+  /** The layout as JSON text. Store the text itself; do not parse and re-write it. */
+  toJson(): string {
+    return this.#json;
+  }
+
+  /** A layout from `toJson`. It is checked when it is next used. */
+  static fromJson(json: string, options: { tokenScale?: number | undefined } = {}): Layout {
+    return new Layout(json, options.tokenScale);
+  }
+
+  /**
+   * Adds turns, then deltas, leaving the cached prefix untouched. Throws a `budget` error
+   * when they do not fit; `compact` first.
+   */
+  append(turn?: Turn, options: { deltas?: readonly Delta[] } = {}): Compiled {
+    if (turn instanceof ContextBuilder) {
+      throw new TypeError("append takes a Turn, not a ContextBuilder");
+    }
+    return this.#next("append", {
+      ops: turn?.history,
+      deltas: options.deltas?.map((d) => ({ ...d, content: contentSpec(d.content) })),
+    });
+  }
+
+  /**
+   * Replaces the oldest `turns` turns with a summary you wrote. The summary inherits the
+   * taint of what it replaces.
+   */
+  compact(
+    turns: number,
+    summaryId: string,
+    summary: string,
+    options: { facts?: readonly Fact[] } = {},
+  ): Compiled {
+    return this.#next("compact", {
+      turns,
+      summary_id: summaryId,
+      summary,
+      facts: options.facts?.map((f) => ({ status: "Verified", ...f })),
+    });
+  }
+
+  /** The request for this layout again, for example after loading it. */
+  lower(): Compiled {
+    return this.#next("lower", {});
+  }
+
+  #next(name: string, args: object): Compiled {
+    const request = { layout: this.#json, token_scale: this.tokenScale, ...args };
+    return toCompiled(call(name, request), this.tokenScale);
+  }
+}
+
+/** A provider request, and what is needed to continue from it. */
+export interface Compiled {
+  /**
+   * The exact request body. Send this string: re-serializing it can break the prompt cache
+   * and no longer matches `digest`.
+   */
+  body: string;
+  /** SHA-256 of `body` as UTF-8. */
+  digest: string;
+  /** Estimated input tokens of the final request. */
+  measuredTokens: number;
+  /** Keep this to add the next turn. */
+  layout: Layout;
+  /** Prompt-cache fingerprint, for `explainCache`. */
+  cache: CacheFingerprint;
+  /** What was kept, redacted and dropped, and why. Only a full compile has one. */
+  receipt: Receipt | null;
+  /** IDs of deltas the policy left out. */
+  omittedDeltas: string[];
+}
+
+/** The Rust `CacheFingerprint`. */
+export interface CacheFingerprint {
+  provider: Provider;
+  model_id: string;
+  settings_digest: string;
+  zone_digests: string[];
+  history_digests: string[];
+}
+
+/** The Rust `CompilationReceipt`; the most used fields are typed. */
+export interface Receipt {
+  kept_units: { unit_id: string; zone: string; token_cost: number; redacted: boolean }[];
+  kept_turns: number;
+  redacted_turn_parts: number;
+  measured_wire_tokens: number;
+  budget_retries: number;
+  [field: string]: unknown;
+}
+
+interface WireCompiled {
+  body: string;
+  digest: string;
+  measured_tokens: number;
+  layout: string;
+  cache: CacheFingerprint;
+  receipt: Receipt | null;
+  omitted_deltas: string[];
+}
+
+function toCompiled(result: WireCompiled, tokenScale: number | undefined): Compiled {
+  return {
+    body: result.body,
+    digest: result.digest,
+    measuredTokens: result.measured_tokens,
+    layout: Layout.fromJson(result.layout, { tokenScale }),
+    cache: result.cache,
+    receipt: result.receipt,
+    omittedDeltas: result.omitted_deltas,
+  };
+}
+
+export interface CacheExplanation {
+  prefixPreserved: boolean;
+  summary: string;
+  unchangedPrefixZones: number;
+  unchangedHistoryEntries: number;
+  appendedHistoryEntries: number;
+  firstBreak: unknown;
+}
+
+/** Says why a prompt cache stopped hitting, given two `Compiled.cache` values. */
+export function explainCache(previous: CacheFingerprint, next: CacheFingerprint): CacheExplanation {
+  const result = call<Record<string, never>>("explain_cache", { previous, next });
+  return {
+    prefixPreserved: result["prefix_preserved"]!,
+    summary: result["summary"]!,
+    unchangedPrefixZones: result["unchanged_prefix_zones"]!,
+    unchangedHistoryEntries: result["unchanged_history_entries"]!,
+    appendedHistoryEntries: result["appended_history_entries"]!,
+    firstBreak: result["first_break"],
+  };
+}
+
+/**
+ * The `tokenScale` that maps `Compiled.measuredTokens` onto the input tokens the provider
+ * billed. Use the largest value seen over recent requests.
+ */
+export function calibrationPermille(estimated: number, actual: number): number {
+  return call("calibration_permille", { estimated, actual });
+}

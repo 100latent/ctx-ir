@@ -1,5 +1,7 @@
 /target/
 Cargo.lock
+!/bindings/Cargo.lock
+__pycache__/
 .DS_Store
 **/*.rs.bk
 *.swp

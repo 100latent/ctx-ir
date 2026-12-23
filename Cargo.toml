@@ -11,7 +11,7 @@ readme = "README.md"
 license = "MIT OR Apache-2.0"
 keywords = ["llm", "agents", "compiler-ir", "context-ir", "prompt-cache"]
 categories = ["compilers", "data-structures", "encoding"]
-exclude = [".github/", ".DS_Store"]
+exclude = [".github/", ".DS_Store", "bindings/"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

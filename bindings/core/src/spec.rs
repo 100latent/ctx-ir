@@ -1,0 +1,421 @@
+//! The JSON form of a [`ContextBuilder`] call sequence.
+
+use crate::{overlay, BindingError};
+use ctx_ir::{
+    builder::ContextBuilder,
+    import::{import_anthropic_messages, import_openai_chat, ImportLabels},
+    l0::{
+        AttemptPolicy, AuthorityTier, ContentAtom, FactBlock, FactStatus, L0ContextInput,
+        PriorityTier, ProvenanceOrigin, ProviderTarget, SecurityLabel, TurnGroup,
+    },
+    l2::TailDeltaInput,
+    profile::ContextProfile,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Settings plus the content, in call order.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContextSpec {
+    provider: ProviderTarget,
+    model: String,
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    execution: Option<String>,
+    #[serde(default)]
+    state_revision: Option<u64>,
+    #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
+    budget: Option<u32>,
+    #[serde(default)]
+    max_output_tokens: Option<u32>,
+    #[serde(default)]
+    thinking_budget: Option<u32>,
+    #[serde(default)]
+    irreversible_actions: Option<bool>,
+    /// Fields of [`AttemptPolicy`] to change from its default.
+    #[serde(default)]
+    policy: Option<Value>,
+    /// `"standard"`, `"two_segment"` or a full [`ContextProfile`].
+    #[serde(default)]
+    context_profile: Option<Value>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    top_p: Option<f64>,
+    #[serde(default)]
+    stop_sequences: Option<Vec<String>>,
+    #[serde(default)]
+    extra_params: BTreeMap<String, Value>,
+    #[serde(default)]
+    units: Vec<UnitOp>,
+    #[serde(default)]
+    history: Vec<HistoryOp>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum UnitOp {
+    System {
+        id: String,
+        text: String,
+    },
+    OrgPolicy {
+        id: String,
+        text: String,
+    },
+    Playbook {
+        id: String,
+        text: String,
+    },
+    Fact {
+        id: String,
+        statement: String,
+        status: FactStatus,
+    },
+    Tool {
+        name: String,
+        description: String,
+        input_schema: Value,
+    },
+    Memory {
+        id: String,
+        content: Content,
+        priority: PriorityTier,
+    },
+    Retrieved {
+        id: String,
+        content: Content,
+        provenance: ProvenanceOrigin,
+        priority: PriorityTier,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum HistoryOp {
+    User {
+        text: String,
+        #[serde(default)]
+        label: Option<Value>,
+    },
+    UserImage {
+        image: Image,
+        #[serde(default)]
+        label: Option<Value>,
+    },
+    Assistant {
+        text: String,
+    },
+    ToolCall {
+        call_id: String,
+        tool_name: String,
+        arguments: Value,
+    },
+    ToolResult {
+        call_id: String,
+        tool_name: String,
+        content: Content,
+        #[serde(default)]
+        is_error: bool,
+        #[serde(default)]
+        label: Option<Value>,
+    },
+    Reasoning {
+        origin: ProviderTarget,
+        text: String,
+        #[serde(default)]
+        signature: Option<String>,
+        #[serde(default)]
+        redacted: bool,
+    },
+    AnthropicMessages {
+        messages: Value,
+        #[serde(default)]
+        system: Option<Value>,
+        #[serde(default)]
+        tool_labels: BTreeMap<String, Value>,
+    },
+    OpenaiMessages {
+        messages: Value,
+        #[serde(default)]
+        tool_labels: BTreeMap<String, Value>,
+    },
+}
+
+/// Tagged, so JSON content that happens to look like an image stays JSON.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Content {
+    Text(String),
+    Json(Value),
+    Image(Image),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Image {
+    Base64 {
+        mime_type: String,
+        data: String,
+    },
+    Url {
+        url: String,
+        #[serde(default)]
+        mime_type: Option<String>,
+        #[serde(default)]
+        dimensions: Option<(u32, u32)>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeltaSpec {
+    id: String,
+    content: Content,
+    label: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FactSpec {
+    pub(crate) id: String,
+    statement: String,
+    status: FactStatus,
+}
+
+impl FactSpec {
+    pub(crate) fn into_block(self) -> FactBlock {
+        FactBlock {
+            fact_id: self.id,
+            statement: self.statement,
+            status: self.status,
+            standing_score_bp: None,
+            metadata: serde_json::json!({}),
+        }
+    }
+}
+
+impl DeltaSpec {
+    pub(crate) fn into_input(self) -> Result<TailDeltaInput, BindingError> {
+        Ok(TailDeltaInput {
+            display_name: self.id.clone(),
+            delta_id: self.id,
+            label: label(self.label)?,
+            atom: self.content.into_atom()?,
+        })
+    }
+}
+
+impl Image {
+    fn into_atom(self) -> Result<ContentAtom, BindingError> {
+        Ok(match self {
+            Self::Base64 { mime_type, data } => ContentAtom::image_base64(&mime_type, &data)?,
+            Self::Url {
+                url,
+                mime_type,
+                dimensions,
+            } => ContentAtom::image_url(&url, mime_type.as_deref(), dimensions)?,
+        })
+    }
+}
+
+impl Content {
+    fn into_atom(self) -> Result<ContentAtom, BindingError> {
+        Ok(match self {
+            Self::Text(text) => ContentAtom::Text(text),
+            Self::Json(value) => ContentAtom::TypedJson(value),
+            Self::Image(image) => image.into_atom()?,
+        })
+    }
+}
+
+/// A preset name, or an object with `authority`, `provenance` and any other
+/// [`SecurityLabel`] fields to change from the preset constructor's defaults.
+fn label(spec: Value) -> Result<SecurityLabel, BindingError> {
+    if let Value::String(name) = &spec {
+        return match name.as_str() {
+            "external_web" => Ok(SecurityLabel::external_web()),
+            "tool_output" => Ok(SecurityLabel::tool_output()),
+            "user_input" => Ok(SecurityLabel::sender_supplied(AuthorityTier::UserInput)),
+            "app_state" => Ok(SecurityLabel::trusted(AuthorityTier::MemoryItem)),
+            _ => Err(BindingError::request(format!(
+                "unknown label `{name}`; use external_web, tool_output, user_input, app_state or a label object"
+            ))),
+        };
+    }
+    for key in ["authority", "provenance"] {
+        if spec.get(key).is_none() {
+            return Err(BindingError::request(format!("label needs `{key}`")));
+        }
+    }
+    overlay(SecurityLabel::external_web(), spec, "label")
+}
+
+fn import_labels(tools: BTreeMap<String, Value>) -> Result<ImportLabels, BindingError> {
+    let mut labels = ImportLabels::default();
+    for (tool, spec) in tools {
+        labels = labels.with_tool_label(tool, label(spec)?);
+    }
+    Ok(labels)
+}
+
+impl UnitOp {
+    fn apply(self, b: ContextBuilder) -> Result<ContextBuilder, BindingError> {
+        Ok(match self {
+            Self::System { id, text } => b.system(id, text),
+            Self::OrgPolicy { id, text } => b.org_policy(id, text),
+            Self::Playbook { id, text } => b.playbook(id, text),
+            Self::Fact {
+                id,
+                statement,
+                status,
+            } => b.fact(id, statement, status),
+            Self::Tool {
+                name,
+                description,
+                input_schema,
+            } => b.tool(name, description, input_schema),
+            Self::Memory {
+                id,
+                content,
+                priority,
+            } => b.memory(id, content.into_atom()?, priority),
+            Self::Retrieved {
+                id,
+                content,
+                provenance,
+                priority,
+            } => b.retrieved(id, content.into_atom()?, provenance, priority),
+        })
+    }
+}
+
+impl HistoryOp {
+    fn apply(self, b: ContextBuilder) -> Result<ContextBuilder, BindingError> {
+        Ok(match self {
+            Self::User { text, label: None } => b.user(text),
+            Self::User {
+                text,
+                label: Some(l),
+            } => b.user_with_label(text, label(l)?),
+            Self::UserImage { image, label: None } => b.user_image(image.into_atom()?),
+            Self::UserImage {
+                image,
+                label: Some(l),
+            } => b.user_image_with_label(image.into_atom()?, label(l)?),
+            Self::Assistant { text } => b.assistant(text),
+            Self::ToolCall {
+                call_id,
+                tool_name,
+                arguments,
+            } => b.tool_call(call_id, tool_name, arguments),
+            Self::ToolResult {
+                call_id,
+                tool_name,
+                content,
+                is_error,
+                label: spec,
+            } => {
+                let content = content.into_atom()?;
+                match spec {
+                    None => b.tool_result(call_id, tool_name, content, is_error),
+                    Some(l) => {
+                        b.tool_result_with_label(call_id, tool_name, content, is_error, label(l)?)
+                    }
+                }
+            }
+            Self::Reasoning {
+                origin,
+                text,
+                signature,
+                redacted,
+            } => b.reasoning(origin, text, signature, redacted),
+            Self::AnthropicMessages {
+                messages,
+                system,
+                tool_labels,
+            } => b.import(import_anthropic_messages(
+                &messages,
+                system.as_ref(),
+                &import_labels(tool_labels)?,
+            )?),
+            Self::OpenaiMessages {
+                messages,
+                tool_labels,
+            } => b.import(import_openai_chat(&messages, &import_labels(tool_labels)?)?),
+        })
+    }
+}
+
+impl ContextSpec {
+    pub(crate) fn into_input(self) -> Result<L0ContextInput, BindingError> {
+        let mut b = ContextBuilder::new(self.provider, self.model);
+        macro_rules! set {
+            ($($field:ident => $method:ident),* $(,)?) => {
+                $(if let Some(v) = self.$field { b = b.$method(v); })*
+            };
+        }
+        if let Some(policy) = self.policy {
+            b = b.policy(overlay(AttemptPolicy::default(), policy, "policy")?);
+        }
+        set! {
+            tenant => tenant,
+            execution => execution,
+            state_revision => state_revision,
+            context_window => context_window,
+            budget => budget,
+            max_output_tokens => max_output_tokens,
+            thinking_budget => thinking_budget,
+            irreversible_actions => irreversible_actions,
+            temperature => temperature,
+            top_p => top_p,
+            stop_sequences => stop_sequences,
+        }
+        if let Some(profile) = self.context_profile {
+            b = b.context_profile(match profile.as_str() {
+                Some("standard") => ContextProfile::standard(),
+                Some("two_segment") => ContextProfile::two_segment(),
+                _ => serde_json::from_value(profile)
+                    .map_err(|e| BindingError::request(format!("context_profile: {e}")))?,
+            });
+        }
+        for (key, value) in self.extra_params {
+            b = b.extra_param(key, value);
+        }
+        for op in self.units {
+            b = op.apply(b)?;
+        }
+        for op in self.history {
+            b = op.apply(b)?;
+        }
+        Ok(b.build()?)
+    }
+}
+
+/// Builds history turns with the builder's labels, numbered from `first_index`.
+pub(crate) fn turns(ops: Vec<HistoryOp>, first_index: u32) -> Result<Vec<TurnGroup>, BindingError> {
+    // The provider and model are unused: only the history is taken from this builder.
+    let mut b = ContextBuilder::new(ProviderTarget::Anthropic, "");
+    for op in ops {
+        b = op.apply(b)?;
+    }
+    let input = b.build()?;
+    if !input.units.is_empty() {
+        return Err(BindingError::request(
+            "system instructions cannot be appended to a compiled layout; compile a new context",
+        ));
+    }
+    let mut turns = input.history;
+    for turn in &mut turns {
+        turn.turn_index += first_index;
+        for (n, part) in turn.parts.iter_mut().enumerate() {
+            part.id = format!("t{}-p{}", turn.turn_index, n + 1);
+        }
+    }
+    Ok(turns)
+}

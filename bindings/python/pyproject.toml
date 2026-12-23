@@ -1,0 +1,27 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "ctx-ir"
+description = "Context compiler for LLM agents: labelled inputs in, a budgeted, cache-stable provider request out"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT OR Apache-2.0"
+dynamic = ["version"]
+# PyPI refuses uploads that carry this classifier. Remove it to publish.
+classifiers = ["Private :: Do Not Upload", "Typing :: Typed"]
+
+[project.urls]
+Repository = "https://github.com/100latent/ctx-ir"
+
+[dependency-groups]
+dev = ["mypy>=1.11", "pytest>=8"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "ctx_ir._native"
+features = ["pyo3/extension-module"]
+
+[tool.mypy]
+strict = true

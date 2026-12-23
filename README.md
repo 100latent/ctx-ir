@@ -102,6 +102,12 @@ multi-turn agent loops with `append_delta`, budgets and tokenizers, persisting l
 and moving an existing context pipeline onto ctx-ir. The lower-level types
 (`L0ContextInput`, `SourceUnit`, `TurnGroup`) stay available when you need full control.
 
+### Python and TypeScript
+
+[`bindings/python`](./bindings/python) and [`bindings/js`](./bindings/js) wrap the same
+builder, agent loop and diagnostics. Neither is on PyPI or npm yet; their READMEs show how
+to install them from this repository.
+
 Run the end-to-end demo across all four provider targets:
 
 ```bash

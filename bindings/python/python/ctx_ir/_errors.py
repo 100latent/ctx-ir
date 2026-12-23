@@ -1,0 +1,30 @@
+from typing import Literal
+
+ErrorKind = Literal[
+    "request", "input", "import", "policy", "budget", "compaction", "state", "lowering"
+]
+
+
+class CtxIrError(Exception):
+    """A context that ctx-ir refused. Branch on ``kind``.
+
+    - ``request``: a setting or argument is misspelled or has the wrong type
+    - ``input``: the content breaks a rule, such as an unanswered tool call or a bad image
+    - ``import``: a provider message list could not be imported
+    - ``policy``: the attempt policy refuses content that is required
+    - ``budget``: the required content does not fit; compact the history or raise the budget
+    - ``compaction``: the compaction is invalid or its result does not fit
+    - ``state``: a stored layout is damaged or was edited
+    - ``lowering``: the provider would reject the request
+    """
+
+    kind: ErrorKind
+    message: str
+
+    def __init__(self, kind: ErrorKind, message: str) -> None:
+        super().__init__(kind, message)
+        self.kind = kind
+        self.message = message
+
+    def __str__(self) -> str:
+        return f"{self.kind}: {self.message}"
