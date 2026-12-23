@@ -22,12 +22,12 @@ flowchart LR
 | `src/builder.rs` | `ContextBuilder`: fluent, validated construction of `L0ContextInput` with labelled defaults. |
 | `src/import.rs` | Importers from Anthropic Messages and OpenAI Chat Completions JSON into `TurnGroup` history. |
 | `src/l0.rs` | Canonical semantic inputs (`L0ContextInput`, `SourceUnit`, `FactBlock`, `TurnGroup`, `SecurityLabel`), `validate_l0_input`, RFC 8785 JCS `canonical_json_l0`, and SHA-256 `digest_l0`. |
-| `src/ifc.rs` | Finite product information-flow control lattice (`evaluate_ifc`, `project_atom`), `ToolDefinition` provenance gating, caveat enforcement, irreversible-action web taint stripping, blind-evaluation elision, and exhaustive Cartesian tests. |
+| `src/ifc.rs` | Finite product information-flow control lattice (`evaluate_ifc`, `project_atom`), `ToolDefinition` provenance gating, caveat enforcement (`Secret` never admitted, disclosure and provenance caps, hired-delegation side choice, attempt-level `check_attempt_taint`), irreversible-action web taint stripping, blind-evaluation elision, and exhaustive Cartesian tests. |
 | `src/l1.rs` | Headroom deduction (`min(requested, context_window) - output_headroom - thinking_budget`), `MeasureOracle` / `FramingAwareOracle`, fail-closed required-unit checks, 4-way strictly monotonic integer water-filling, and narrow digest-verified boxes-and-glue. |
 | `src/tokens.rs` | Pluggable `TokenCounter`, per-provider `HeuristicCounter` (OpenAI, Anthropic, Gemini, conservative) and `WireFraming`, `count_wire_body` for final requests, and usage calibration. |
 | `src/l2.rs` | Explicit 6-zone prefix layout (`ToolCatalog -> TenantPolicy -> RolePlaybook -> FrozenFacts -> MissionMemory -> HistoryAndDeltas`), strict `TrustedDeterministic` gating on Zones 0–3, injective data escaping, chronological `TailEntry` `append_delta`, and IFC-enforced `compact_turns`. |
 | `src/media.rs` | Image payloads for `MediaRef` (`MediaSource::{Base64, Url}`), descriptor checks (digest, size, format, dimensions), and per-image token budgeting. |
-| `src/l3.rs` | Pure provider wire lowering (`Anthropic`, `OpenAI`, `OpenAiResponses`, `Gemini`) keeping untrusted Zone 4 / deltas out of `system`/`developer`/`systemInstruction`, invertible `EnvelopeTemplate` lens (`materialize()`, `lift_envelope()`), and `validate_wire_artifact()`. |
+| `src/l3.rs` | Pure provider wire lowering (`Anthropic`, `OpenAI`, `OpenAiResponses`, `Gemini`) keeping untrusted Zone 4 / deltas out of `system`/`developer`/`systemInstruction` (OpenAI instruction role selectable for vLLM and other chat-template servers), invertible `EnvelopeTemplate` lens (`materialize()`, `lift_envelope()`), and `validate_wire_artifact()`. |
 
 ## Quickstart
 
