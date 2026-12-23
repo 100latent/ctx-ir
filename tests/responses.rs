@@ -1162,3 +1162,34 @@ fn a_reply_without_its_tool_outputs_leaves_the_session_unchanged() {
     assert!(err.budget_shortfall().is_none());
     assert_eq!(session.layout(), &before);
 }
+
+/// Only Claude ties reasoning to the history before it: Gemini still needs the signatures
+/// of an open tool loop after compaction.
+#[test]
+fn compaction_keeps_gemini_signatures() {
+    let (provider, model) = ALL[3];
+    let input = builder(provider, model)
+        .user("Hello")
+        .assistant("Hi, how can I help?")
+        .user("Weather in Oslo?")
+        .build()
+        .unwrap();
+    let (mut session, first, _) = Session::start(&input, FramingAwareOracle::default()).unwrap();
+    assert!(!first.wire_body.is_empty());
+    let response = session.response_context().parse(&gemini_body()).unwrap();
+    let outputs = outputs_for(&response, "Rain");
+    session.append_response(&response, &outputs).unwrap();
+    let before = signatures(&mut session);
+    assert!(before > 0);
+    session
+        .compact(1, "sum", "Greetings.", &SecurityLabel::bottom(), vec![])
+        .unwrap();
+    assert_eq!(signatures(&mut session), before);
+}
+
+fn signatures(session: &mut Session<FramingAwareOracle>) -> usize {
+    let (request, _) = session.render().unwrap();
+    let body = String::from_utf8(request.wire_body).unwrap();
+    assert!(!body.contains("skip_thought_signature_validator"));
+    body.matches("thoughtSignature").count()
+}

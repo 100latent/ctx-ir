@@ -55,13 +55,12 @@
 
 mod sse;
 
-use crate::ifc::{evaluate_ifc, AtomClass, IfcDecision, RetentionClass};
 use crate::l0::{
     validate_turn_group_with_seen, AuthorityTier, ContentAtom, DisclosureScope, L0Error,
-    ProvenanceOrigin, ProviderTarget, SecurityLabel, TurnGroup, TurnPartNode, TurnPartRole,
+    ProviderTarget, SecurityLabel, TurnGroup, TurnPartNode, TurnPartRole,
 };
 use crate::l1::MeasureOracle;
-use crate::l2::{L2Layout, TailEntry};
+use crate::l2::L2Layout;
 use crate::l3::{measure_artifact, L3WireArtifact};
 use crate::providers::{self, anthropic, gemini, openai};
 use serde::{Deserialize, Serialize};
@@ -277,63 +276,14 @@ pub(crate) fn parse_arguments(raw: &str) -> Result<Value, String> {
 
 // ----- Labels ----------------------------------------------------------------------------
 
-/// The label for anything a model writes after reading `layout`: the join of the labels of
-/// all content it could read, and at least user-level authority and provenance (a model's
-/// words are never trusted instructions).
-///
-/// Content IFC redacted reached the model only as digests and shape, so it does not make
-/// the output web content. The rest of its label still counts.
+/// The label for anything a model writes after reading `layout`:
+/// [`L2Layout::visible_label`] with at least user-level authority and provenance, because
+/// a model's words are never trusted instructions.
 pub fn output_label(layout: &L2Layout) -> SecurityLabel {
-    let mut acc = SecurityLabel {
+    layout.visible_label().join(&SecurityLabel {
         disclosure: DisclosureScope::Public,
         ..SecurityLabel::sender_supplied(AuthorityTier::UserInput)
-    };
-    let mut read = |label: &SecurityLabel, atom: &ContentAtom| {
-        let redacted = matches!(
-            evaluate_ifc(
-                layout.policy(),
-                label,
-                AtomClass::from_atom(atom, false),
-                RetentionClass::Optional,
-            ),
-            IfcDecision::AdmitRedactedProjection { .. }
-        );
-        if redacted {
-            acc = acc.join(&SecurityLabel {
-                provenance: ProvenanceOrigin::TrustedDeterministic,
-                ..label.clone()
-            });
-        } else {
-            acc = acc.join(label);
-        }
-    };
-    let none = ContentAtom::Text(String::new());
-    for s in layout.zone0_tool_catalog() {
-        read(&s.label, &none);
-    }
-    for s in layout.zone1_tenant_policy() {
-        read(&s.label, &none);
-    }
-    for s in layout.zone2_role_playbook() {
-        read(&s.label, &none);
-    }
-    for s in layout.zone3_frozen_facts() {
-        read(&s.label, &none);
-    }
-    for s in layout.zone4_mission_memory() {
-        read(&s.label, &s.atom);
-    }
-    for entry in &layout.zone5_history_and_deltas().entries {
-        match entry {
-            TailEntry::Turn(turn) => {
-                for part in &turn.parts {
-                    read(&part.label, &part.atom);
-                }
-            }
-            TailEntry::Delta(delta) => read(&delta.label, &delta.atom),
-        }
-    }
-    acc
+    })
 }
 
 /// Raises the label of every assistant part in a stored conversation to the join of all
@@ -584,6 +534,10 @@ impl ModelResponse {
     }
 
     /// The tool calls to run, in order.
+    ///
+    /// They are not checked against [`crate::permissions`]: call
+    /// [`L2Layout::authorize_tool_call`] on the layout the request was lowered from just
+    /// before running each one.
     pub fn tool_calls(&self) -> impl Iterator<Item = ToolCall<'_>> {
         self.parts.iter().filter_map(|p| match &p.role {
             TurnPartRole::AssistantToolUse {

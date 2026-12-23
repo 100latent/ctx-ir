@@ -2,12 +2,13 @@
 
 use super::admit::{omitted_turn, Admission, OptionalCandidate};
 use super::{AdmittedTurn, AdmittedUnit, CompileError, MeasureOracle, OmissionRecord};
+use crate::compaction::without_reasoning;
 use crate::ifc::{
     evaluate_ifc, project_atom, AtomClass, IfcDecision, OmissionReason, RetentionClass,
 };
 use crate::l0::{
     canonical_atom_digest, AlternateForm, AttemptPolicy, L0ContextInput, OptionalZone,
-    PriorityTier, Retention, SecurityLabel, TurnPartRole,
+    PriorityTier, Retention, SecurityLabel,
 };
 use std::cmp::Reverse;
 
@@ -134,9 +135,9 @@ pub(super) fn select(
         // The budget keeps counting what is removed here, so what is kept never depends on
         // how much reasoning a dropped turn takes with it.
         for turn in &mut kept_rev {
-            turn.group
-                .parts
-                .retain(|p| !matches!(p.role, TurnPartRole::AssistantReasoning { .. }));
+            if let Some(stripped) = without_reasoning(&turn.group) {
+                turn.group = stripped;
+            }
         }
     }
     dropped_turns.sort_by_key(|o| o.score_bp);

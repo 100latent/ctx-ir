@@ -551,6 +551,13 @@ impl L1Plan {
             return bad("attempt_taint does not cover every admitted label".into());
         }
         validate_policy(&self.policy)?;
+        let tools = self
+            .admitted_units
+            .iter()
+            .filter_map(|u| u.effective_tool.as_ref());
+        if let Some(tool) = self.policy.unlisted_tool(tools.map(|t| t.name.as_str())) {
+            return Err(L0Error::ToolWithoutPermission(tool.to_string()).into());
+        }
         check_attempt_taint(&self.policy, &self.attempt_taint)
             .map_err(CompileError::AttemptRefusedByPolicy)?;
         Ok(())
@@ -808,6 +815,7 @@ mod tests {
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
+                tool_permissions: None,
             },
             state_revision: 1,
             units: vec![SourceUnit {
@@ -844,6 +852,7 @@ mod tests {
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
+                tool_permissions: None,
             },
             state_revision: 1,
             units: vec![SourceUnit {
@@ -991,6 +1000,7 @@ mod tests {
                     disclosure_caveats: vec![],
                     blind_evaluation: false,
                     hired_delegation: false,
+                    tool_permissions: None,
                 },
                 state_revision: 1,
                 units: units.clone(),
@@ -1068,6 +1078,7 @@ mod tests {
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
+                tool_permissions: None,
             },
             state_revision: 1,
             units: vec![SourceUnit {

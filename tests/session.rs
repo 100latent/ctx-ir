@@ -2,6 +2,7 @@
 
 use ctx_ir::{
     builder::ContextBuilder,
+    compaction::CompactionSettings,
     compile,
     l0::{
         Caveat, L0ContextInput, ProviderTarget, SecurityLabel, TargetModelSpec, ToolDefinition,
@@ -254,4 +255,33 @@ fn a_request_serializes_near_its_own_size_and_old_arrays_still_load() {
     old["decoded_segments"] = json!(artifact.decoded_segments);
     let from_old: L3WireArtifact = serde_json::from_value(old).unwrap();
     assert_eq!(from_old, artifact);
+}
+
+#[test]
+fn compaction_advice_keeps_a_long_session_going() {
+    let input = input(ProviderTarget::Anthropic, 8_000);
+    let oracle = FramingAwareOracle::for_target(&input.target_model);
+    let (mut session, ..) = Session::start(&input, oracle).unwrap();
+    let settings = CompactionSettings::default();
+    let mut compactions = 0;
+    for i in 0..30 {
+        let turn = tool_turn(&session, &format!("c{i}"), &"shipped ".repeat(300));
+        let incoming = session.oracle().measure_turn(&turn);
+        let advice = session.compaction_advice(&settings, incoming).unwrap();
+        if let Some(plan) = advice.plan {
+            session
+                .compact(
+                    plan.compact_count,
+                    format!("s{i}"),
+                    "The user asked where order 7 is.",
+                    &SecurityLabel::bottom(),
+                    vec![],
+                )
+                .unwrap();
+            compactions += 1;
+        }
+        session.append(turn, vec![]).unwrap();
+        session.render().unwrap();
+    }
+    assert!(compactions > 1);
 }

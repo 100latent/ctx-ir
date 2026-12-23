@@ -49,7 +49,10 @@
 
 use crate::builder::TurnBuilder;
 use crate::cache::{plan_cache, CachePlan};
-use crate::l0::{L0ContextInput, ProviderTarget, SecurityLabel, TurnGroup, TurnPartRole};
+use crate::compaction::{
+    compaction_advice, without_reasoning, CompactionAdvice, CompactionSettings,
+};
+use crate::l0::{L0ContextInput, ProviderTarget, SecurityLabel, TurnGroup};
 use crate::l1::{CompileError, MeasureOracle};
 use crate::l2::{
     append_delta, compact_turns_with_sources, FactSegmentInput, KeptPrefixReport, L2Layout,
@@ -212,10 +215,25 @@ impl<O: MeasureOracle> Session<O> {
         if self.changed_since_request
             && crate::replay::needs_unchanged_history(self.layout.target_model())
         {
-            turn.parts
-                .retain(|p| !matches!(p.role, TurnPartRole::AssistantReasoning { .. }));
+            turn = without_reasoning(&turn).unwrap_or(turn);
         }
         self.append(turn, vec![])
+    }
+
+    /// Whether to compact before appending `incoming_tokens` more, and how (see
+    /// [`compaction_advice`]). Pass `session.oracle().measure_turn(&turn)`, or an allowance
+    /// for the next turn, then give the plan's `compact_count` to [`Session::compact`].
+    pub fn compaction_advice(
+        &self,
+        settings: &CompactionSettings,
+        incoming_tokens: u32,
+    ) -> Result<CompactionAdvice, CompilePipelineError> {
+        Ok(compaction_advice(
+            &self.layout,
+            settings,
+            incoming_tokens,
+            &self.oracle,
+        )?)
     }
 
     /// Replaces the oldest `turn_count` turns with a summary you wrote, and adds or

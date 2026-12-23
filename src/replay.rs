@@ -57,6 +57,7 @@ pub fn is_replayable(role: &TurnPartRole, atom: &ContentAtom, target: ProviderTa
 
 /// True when reasoning must not be sent once the history before it has changed. Recent
 /// Claude models tie each thinking block to everything before it and can answer with a 400.
+/// Anthropic's fix for a summary the caller writes is to remove the kept turns' thinking.
 /// They accept assistant messages without thinking in adaptive mode. Models with a fixed
 /// thinking budget do not check, and need the thinking of an open tool loop.
 pub(crate) fn needs_unchanged_history(target: &TargetModelSpec) -> bool {
