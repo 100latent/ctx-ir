@@ -407,3 +407,68 @@ fn invalid_settings_are_refused() {
         ));
     }
 }
+
+/// `tool_turn` with a signed thinking block in front of the call.
+fn thinking_turn(index: u32) -> TurnGroup {
+    let mut turn = tool_turn(index, 600, SecurityLabel::tool_output());
+    turn.parts.insert(
+        0,
+        TurnPartNode {
+            id: format!("t{index}-thinking"),
+            role: TurnPartRole::AssistantReasoning {
+                origin: ProviderTarget::Anthropic,
+                signature: Some("sig".repeat(100)),
+                redacted: false,
+            },
+            label: SecurityLabel::sender_supplied(AuthorityTier::UserInput),
+            atom: ContentAtom::Text("let me check ".repeat(100)),
+        },
+    );
+    turn
+}
+
+/// Claude models with adaptive thinking bind thinking to the history before it, so none may
+/// survive a compaction; fixed-budget models keep theirs. The projection counts both.
+#[test]
+fn compaction_drops_bound_thinking_from_kept_turns() {
+    let oracle = FramingAwareOracle::for_provider(ProviderTarget::Anthropic);
+    for (model, dropped) in [
+        ("claude-opus-5-6", true),
+        ("claude-sonnet-5-6", true),
+        ("claude-sonnet-4-5", false),
+    ] {
+        let input = ContextBuilder::new(ProviderTarget::Anthropic, model)
+            .tenant("acme")
+            .execution("run-1")
+            .context_window(200_000)
+            .budget(20_000)
+            .max_output_tokens(1_000)
+            .system("sys", "You are a support agent.")
+            .tool("lookup", "Look something up.", json!({"type": "object"}))
+            .user("Where is order 7?")
+            .build()
+            .unwrap();
+        let mut layout = compile_to_l2(&input, &oracle).unwrap();
+        for i in 1..=10 {
+            layout = append(&layout, thinking_turn(i), &oracle);
+        }
+        let wire = |l: &L2Layout| {
+            let artifact = compile_l2_to_l3(l).unwrap();
+            validate_wire_artifact(&artifact).unwrap();
+            String::from_utf8(artifact.wire_body).unwrap()
+        };
+        assert!(wire(&layout).contains(r#""type":"thinking""#));
+
+        let plan = advise(&layout, 2_000, &oracle).plan.unwrap();
+        assert_eq!(plan.drops_reasoning, dropped, "{model}");
+        let after = carry_out(&layout, &plan, &oracle);
+        assert_eq!(!wire(&after).contains(r#""type":"thinking""#), dropped);
+        assert!(size(&after) <= plan.projected_tokens, "{model}");
+        assert!(size(&after) + 50 >= plan.projected_tokens, "{model}");
+        after.verify().unwrap();
+
+        // Thinking produced after the compaction is bound to the new history and stays.
+        let next = append(&after, thinking_turn(11), &oracle);
+        assert!(wire(&next).contains(r#""type":"thinking""#));
+    }
+}

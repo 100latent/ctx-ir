@@ -33,7 +33,7 @@
 use crate::ifc::{evaluate_ifc, project_atom, AtomClass, IfcDecision, RetentionClass};
 use crate::l0::{ContentAtom, SecurityLabel, TurnGroup, TurnPartNode, TurnPartRole};
 use crate::l1::{CompileError, MeasureOracle};
-use crate::l2::{L2Layout, TailEntry};
+use crate::l2::{compaction_drops_reasoning, without_reasoning, L2Layout, TailEntry};
 use serde::{Deserialize, Serialize};
 
 /// Basis points in a whole.
@@ -149,6 +149,11 @@ pub struct CompactionPlan {
     /// request being worked on, so the summary has to restate it. Expected in a long tool
     /// loop that answers a single message.
     pub covers_latest_user_turn: bool,
+    /// Compacting removes thinking blocks from the kept turns, because this model refuses
+    /// them once the history before them has changed (see
+    /// [`compact_turns`](crate::l2::compact_turns)). Inside an open tool loop the model
+    /// continues without that reasoning, so prefer to compact between user requests.
+    pub drops_reasoning: bool,
 }
 
 /// The answer from [`compaction_advice`].
@@ -250,6 +255,7 @@ pub fn compaction_advice(
             makes_room: o.projected + incoming <= usable,
             summary: o.summary,
             covers_latest_user_turn: latest_user_turn.is_some_and(|idx| idx < o.count),
+            drops_reasoning: o.dropped_reasoning > 0,
         })
     };
 
@@ -268,6 +274,8 @@ struct CompactionOption {
     count: usize,
     compacted: u64,
     projected: u64,
+    /// Tokens of reasoning removed from the turns that are kept.
+    dropped_reasoning: u64,
     summary: SummaryOutcome,
 }
 
@@ -316,8 +324,24 @@ fn compaction_options(
     let mut options = Vec::new();
     let mut label = SecurityLabel::bottom();
     let mut compacted = 0u64;
-    for (entry, cost) in layout.zone5_history_and_deltas().entries.iter().zip(costs) {
+    let entries = &layout.zone5_history_and_deltas().entries;
+    let drops = compaction_drops_reasoning(layout.target_model());
+    let reasoning: Vec<u64> = entries
+        .iter()
+        .zip(costs)
+        .map(|(entry, cost)| match entry {
+            TailEntry::Turn(t) if drops => match without_reasoning(&t.original_turn) {
+                None => 0,
+                Some(turn) if turn.parts.is_empty() => *cost,
+                Some(turn) => cost.saturating_sub(u64::from(oracle.measure_turn(&turn))),
+            },
+            _ => 0,
+        })
+        .collect();
+    let mut kept_reasoning: u64 = reasoning.iter().sum();
+    for ((entry, cost), reasoning) in entries.iter().zip(costs).zip(&reasoning) {
         compacted += cost;
+        kept_reasoning -= reasoning;
         match entry {
             TailEntry::Delta(d) => {
                 label = label.join(&d.label);
@@ -351,7 +375,8 @@ fn compaction_options(
         options.push(CompactionOption {
             count: options.len() + 1,
             compacted,
-            projected: used - compacted + summary_cost,
+            projected: used - compacted - kept_reasoning + summary_cost,
+            dropped_reasoning: kept_reasoning,
             summary,
         });
     }

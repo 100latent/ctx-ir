@@ -1041,6 +1041,28 @@ pub fn append_delta(
     Ok((next, report))
 }
 
+/// True when compaction has to drop the reasoning blocks of the turns it keeps.
+///
+/// Recent Claude models bind each thinking block to everything before it and answer with a
+/// 400 once a summary has replaced that. Anthropic's fix for a summary the caller writes
+/// is to remove the kept turns' thinking, and an assistant message without thinking is
+/// valid in adaptive mode. Fixed-budget Claude models do not check the prefix and need the
+/// thinking of an open tool loop, so theirs stays.
+pub(crate) fn compaction_drops_reasoning(target: &TargetModelSpec) -> bool {
+    let capabilities = crate::profile::TargetCapabilities::for_target(target);
+    capabilities.replays_reasoning
+        && capabilities.thinking == crate::profile::ThinkingMode::Adaptive
+}
+
+/// `turn` without its reasoning parts, or `None` when it has none.
+pub(crate) fn without_reasoning(turn: &TurnGroup) -> Option<TurnGroup> {
+    let mut stripped = turn.clone();
+    stripped
+        .parts
+        .retain(|p| !matches!(p.role, TurnPartRole::AssistantReasoning { .. }));
+    (stripped.parts.len() < turn.parts.len()).then_some(stripped)
+}
+
 /// Compacts `compact_count` leading `TurnGroup`s (and any interleaved deltas up to that
 /// group boundary) into a single taint-preserving summary turn, applying `evaluate_ifc` +
 /// `project_atom` to both the summary text and all `reconciled_facts`, and re-checking budget.
@@ -1048,6 +1070,10 @@ pub fn append_delta(
 /// Compaction always runs under the layout's own `policy`. It cannot change policy: the
 /// retained turns were admitted under that policy, so a different (for example tighter)
 /// policy requires recompiling from L0 rather than relabelling an existing layout.
+///
+/// For Claude models with adaptive thinking, the thinking blocks of the kept turns are
+/// dropped: the model binds them to the history the summary replaces and would refuse the
+/// request. They are kept for every other target.
 ///
 /// The summary is labelled with the join of every compacted entry's label. If whoever
 /// wrote it read anything else (the uncompiled transcript, omitted units, another
@@ -1260,7 +1286,22 @@ pub fn compact_turns_with_sources(
 
     let mut new_entries = Vec::with_capacity(1 + remaining_slice.len());
     new_entries.push(TailEntry::Turn(summary_group));
-    new_entries.extend(remaining_slice.iter().cloned());
+    let drop_reasoning = compaction_drops_reasoning(&next.target_model);
+    for entry in remaining_slice {
+        let stripped = match entry {
+            TailEntry::Turn(t) if drop_reasoning => without_reasoning(&t.original_turn),
+            _ => None,
+        };
+        match stripped {
+            None => new_entries.push(entry.clone()),
+            // A turn that held nothing but reasoning goes with it.
+            Some(turn) if turn.parts.is_empty() => {}
+            Some(turn) => new_entries.push(TailEntry::Turn(lower_turn_group(
+                &turn,
+                &mut HashSet::new(),
+            )?)),
+        }
+    }
     next.zone5_history_and_deltas = HistoryAndTailZone {
         entries: new_entries,
     };

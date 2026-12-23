@@ -146,6 +146,10 @@ these fields of the plan:
 - `summary`: `Redacted` means the compacted turns hold web content and the policy allows
   irreversible actions, so the model will not see your summary. The advice avoids this
   when a smaller compaction is enough.
+- `drops_reasoning`: compacting removes thinking blocks from the turns it keeps. Recent
+  Claude models refuse them with a 400 once the history before them has changed, so
+  `compact_turns` drops them for every Claude model with adaptive thinking. In an open tool
+  loop the model goes on without that reasoning.
 - `makes_room`: false when compaction alone cannot fit the incoming content.
 
 `plan` is `None` over the trigger when compacting would free little, for example because
