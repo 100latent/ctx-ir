@@ -55,7 +55,8 @@ Rules of thumb:
   its results `external_web`. With `ImportLabels::with_tool_label` you can do this per tool
   when importing.
 - Turn on `irreversible_actions` for any attempt that can spend money, send messages or
-  change data. That is what makes web content get redacted.
+  change data. That is what makes web content get redacted. If the request also has tools
+  that need web text, see [Safe and risky tools](#safe-and-risky-tools-in-one-request).
 - `TurnGroup::aggregated_label` is a *floor*: every part in the group is judged at least
   that tainted. The builder and importers leave it at bottom. Raise it only when a whole
   turn should be treated as tainted.
@@ -84,6 +85,62 @@ The rules hold for the whole attempt, not just at first compile: alternate forms
 `append_delta`, `compact_turns` and every stored plan or layout are checked against them
 before lowering. If a compaction summary was written from more than the compacted turns,
 pass the label of what else it read to `compact_turns_with_sources`.
+
+## Safe and risky tools in one request
+
+`irreversible_actions` is one switch for the whole request: with it on, nothing may read
+web text. To let some tools use web text and keep others away from it, list every tool
+the request offers:
+
+```rust,ignore
+use ctx_ir::permissions::{MixedToolRule, ToolPermissions};
+
+let builder = builder.tool_permissions(
+    ToolPermissions::new()
+        .safe("search_web")     // may act on anything
+        .risky("send_payment")  // may not act on vendor or web content
+        .when_mixed(MixedToolRule::RefuseCalls),
+);
+```
+
+One model reads the whole request, so web text shown for `search_web` can also steer a
+call to `send_payment`. Marking the text as untrusted does not prevent that. When both are
+present, `when_mixed` picks what gives:
+
+| Rule | Web text | Risky tool | Enforced by |
+|---|---|---|---|
+| `RedactContent` (default) | redacted | callable | the compiler alone |
+| `RefuseCalls` | readable | refused | your code, by calling `authorize_tool_call` |
+
+Under `RefuseCalls`, ask before you run **every** tool call, on the layout that produced
+the response:
+
+```rust,ignore
+match layout.authorize_tool_call(&call.name) {
+    Ok(()) => run(call),
+    Err(refusal) => return_tool_error(call, refusal.to_string()),
+}
+let reply_label = layout.visible_label();            // for the reply and its tool calls
+let result_label = tool_label.join(&reply_label);    // for the tool's result
+```
+
+The tool definitions stay in the request when a call would be refused, so web text
+arriving mid-loop does not break the cached prefix. To act after reading, compile a new
+request with `RedactContent`, or ask a person to approve the call. The labels matter
+then: the model's notes on a web page are redacted in the new request only if they carry
+`visible_label`.
+
+This does not protect against:
+
+- code that skips the check, or asks a different layout from the one that produced the
+  response;
+- wrong labels, such as a model reply left at the builder's default label;
+- a tool wrongly marked safe. The limits cover what may influence a call, not what the
+  call sends out: a "safe" fetch can still leak private data in its URL;
+- tools the provider runs itself (for example ones enabled with `extra_param`), which run
+  before you see a response;
+- web text misleading a person who reads the answer;
+- the little a redacted stub keeps: digests, sizes, field counts and listed tool names.
 
 ## Importing existing conversations
 
