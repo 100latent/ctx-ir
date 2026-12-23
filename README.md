@@ -31,6 +31,7 @@ flowchart LR
 | `src/session.rs` | `Session`: one agent loop's context. Append turns, compact, and render the next request with a `StepReceipt`. |
 | `src/tokens.rs` | Pluggable `TokenCounter`, per-provider `HeuristicCounter` (OpenAI, Anthropic, Gemini, conservative) and `WireFraming`, `count_wire_body` for final requests, and usage calibration. |
 | `src/l2.rs` | Explicit 6-zone prefix layout (`ToolCatalog -> TenantPolicy -> RolePlaybook -> FrozenFacts -> MissionMemory -> HistoryAndDeltas`), strict `TrustedDeterministic` gating on Zones 0–3, injective data escaping, chronological `TailEntry` `append_delta`, and IFC-enforced `compact_turns`. |
+| `src/lineage.rs` | Source versions and dependencies: finds items that are out of date, and whatever was derived from them, and drops or flags them. |
 | `src/compaction.rs` | `compaction_advice`: whether to compact a layout before the next append, how many turns, and what policy will do to the summary. |
 | `src/media.rs` | Image payloads for `MediaRef` (`MediaSource::{Base64, Url}`), descriptor checks (digest, size, format, dimensions), and per-image token budgeting. |
 | `src/l3.rs` | Entry points for pure provider wire lowering (`Anthropic`, `OpenAI`, `OpenAiResponses`, `Gemini`) keeping untrusted Zone 4 / deltas out of `system`/`developer`/`systemInstruction` (OpenAI instruction role selectable for vLLM and other chat-template servers), invertible `EnvelopeTemplate` lens (`materialize()`, `lift_envelope()`), and `validate_wire_artifact()`. |

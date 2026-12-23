@@ -112,6 +112,10 @@ pub struct CompilationReceipt {
     pub redacted_turn_parts: usize,
     /// Every optional unit or turn left out, with its reason.
     pub omissions: Vec<OmissionRecord>,
+    /// Items that were out of date: dropped (units also appear in `omissions`) or flagged
+    /// to the model, with the reasons.
+    #[serde(default, skip_serializing_if = "crate::lineage::StaleReport::is_empty")]
+    pub stale: crate::lineage::StaleReport,
     /// The L1 budget split, from the final (successful) compile.
     pub budget: BudgetAllocation,
     /// The final request body measured with the oracle's `measure_wire`.
@@ -198,6 +202,7 @@ impl CompilationReceipt {
             kept_turns: layout.zone5_history_and_deltas().turn_count(),
             redacted_turn_parts: plan.admitted_turns().iter().map(|t| t.redacted_parts).sum(),
             omissions: plan.omissions().to_vec(),
+            stale: layout.stale_report(),
             budget: plan.budget().clone(),
             measured_wire_tokens,
             budget_retries,

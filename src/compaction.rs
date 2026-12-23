@@ -340,6 +340,7 @@ fn compaction_options(
         })
         .collect();
     let mut kept_reasoning: u64 = reasoning.iter().sum();
+    let notice = u64::from(crate::lineage::compaction_notice_tokens(layout, oracle));
     for ((entry, cost), reasoning) in entries.iter().zip(costs).zip(&reasoning) {
         compacted += cost;
         kept_reasoning -= reasoning;
@@ -376,7 +377,7 @@ fn compaction_options(
         options.push(CompactionOption {
             count: options.len() + 1,
             compacted,
-            projected: used - compacted - kept_reasoning + summary_cost,
+            projected: used - compacted - kept_reasoning + summary_cost + notice,
             dropped_reasoning: kept_reasoning,
             summary,
         });

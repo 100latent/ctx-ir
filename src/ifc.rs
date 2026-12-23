@@ -76,6 +76,8 @@ pub enum OmissionReason {
     SecretExcluded,
     /// Private content carrying outside provenance, under hired delegation.
     HiredDelegationMixBlocked,
+    /// Out of date: a source it came from has changed (see [`crate::lineage`]).
+    StaleSource,
 }
 
 /// Reasons a required unit fails compilation closed under IFC.

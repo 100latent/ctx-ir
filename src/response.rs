@@ -346,12 +346,7 @@ impl ResponseContext {
         Self {
             provider: layout.target_model().provider,
             label: output_label(layout),
-            turn_index: layout
-                .zone5_history_and_deltas()
-                .turns()
-                .map(|t| t.turn_index.saturating_add(1))
-                .max()
-                .unwrap_or(0),
+            turn_index: layout.next_turn_index(),
         }
     }
 

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Source versions and dependencies
+- **`lineage`** (new): `Lineage` records which source version each unit, history part or delta was read from and which items were derived from which. An item is stale when a source it was read from has a different current version or is gone, when it is invalidated by hand, or when something it was derived from is stale.
+- **`StaleAction::Drop`** (default) removes stale items: units and deltas are left out (`OmissionReason::StaleSource`) and history parts are replaced with a stub, so tool calls stay paired. A stale fact is dropped even when required; any other stale required unit fails with `CompileError::StaleRequired`. **`StaleAction::Flag`** keeps them and appends a notice naming them, which leaves the cached prefix intact.
+- **`l0`**: `L0ContextInput::lineage`, left out of the serialized form when empty, so existing digests do not change.
+- **`l2`**: `L2Layout::refresh_sources` applies new source versions and lineage to a layout mid-run and reports what it dropped or flagged. `append_delta` and `compact_turns` settle stale items too. A compaction summary is recorded as derived from what it replaces, and a reconciled fact with new content makes whatever was derived from the old one stale. `L2Layout::verify` refuses a stored layout that still holds unhandled stale content.
+- **`session`**: `Session::refresh_sources` and `StepReceipt::stale`. `next_turn` does not reuse the part IDs of compacted turns, so new parts cannot pick up old lineage.
+- **`builder`**: `read_from`, `derived_from`, `lineage` and `last_item_id`. **`receipt`**: `stale` lists dropped and flagged items with the reasons.
+
 ### Provider replies
 - **`response`** (new): `ResponseContext::from_layout` parses Anthropic, OpenAI Chat Completions, OpenAI Responses and Gemini replies, whole or streamed, into turn parts, a `StopReason` and `TokenUsage`. `ModelResponse::into_turn` adds the tool outputs and gives a `TurnGroup` for `append_delta`. Tool calls in a reply that was cut short or refused are discarded. Content ctx-ir does not model is refused.
 - **`response`**: replies are labelled with `output_label`, the join of everything the model could read, so a summary of a web page can no longer pass as user input in a later request. `label_model_output` does the same for imported or hand-built history. `Calibration` scales the token estimate from billed usage.

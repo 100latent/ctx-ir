@@ -13,6 +13,7 @@ use ctx_ir::{
     l1::FramingAwareOracle,
     l2::{append_delta, L2Layout, TailDeltaInput},
     l3::{compile_l2_to_l3_checked, validate_wire_artifact},
+    lineage::Lineage,
     response::{
         label_model_output, output_label, Calibration, ModelResponse, ResponseContext,
         ResponseError, StopReason, StreamDelta, ToolOutput,
@@ -1192,4 +1193,91 @@ fn signatures(session: &mut Session<FramingAwareOracle>) -> usize {
     let body = String::from_utf8(request.wire_body).unwrap();
     assert!(!body.contains("skip_thought_signature_validator"));
     body.matches("thoughtSignature").count()
+}
+
+/// Going stale removes a tool call's arguments and everything that carried them: the text
+/// OpenAI returned them in and Gemini's signature over them.
+#[test]
+fn a_stale_reply_loses_the_state_bound_to_it() {
+    for ((provider, model), body) in ALL.into_iter().zip(bodies()) {
+        let (mut session, _) = session(provider, model, 32_000);
+        let response = session.response_context().parse(&body).unwrap();
+        let outputs = outputs_for(&response, "Rain");
+        let turn = response.clone().into_turn(outputs.clone()).unwrap();
+        let call = turn
+            .parts
+            .iter()
+            .find(|p| matches!(p.role, TurnPartRole::AssistantToolUse { .. }))
+            .unwrap();
+        session.append_response(&response, &outputs).unwrap();
+        session
+            .refresh_sources(&Lineage::new().read(call.id.clone(), "atlas", "1"))
+            .unwrap();
+        let (kept, _) = session.render().unwrap();
+        assert!(!String::from_utf8(kept.wire_body)
+            .unwrap()
+            .contains("\"removed\""));
+
+        let report = session
+            .refresh_sources(&Lineage::new().current("atlas", "2"))
+            .unwrap();
+        assert_eq!(report.dropped.len(), 1, "{provider:?}");
+        let (request, _) = session.render().unwrap();
+        validate_wire_artifact(&request).unwrap();
+        let sent = String::from_utf8(request.wire_body).unwrap();
+        assert!(sent.contains("removed"), "{provider:?}");
+        assert!(!sent.contains("c2lnLTE="), "{provider:?}");
+        let stored = serde_json::to_string(session.layout()).unwrap();
+        assert!(!stored.contains("\\\"unit\\\""), "{provider:?}");
+    }
+}
+
+/// Claude ties a reply's thinking to the request it answered, so a refresh in between that
+/// removes something takes the thinking with it, and one that finds nothing does not.
+#[test]
+fn a_reply_after_a_refresh_keeps_thinking_only_if_nothing_changed() {
+    let (provider, model) = ALL[0];
+    for (version, keeps) in [("1", true), ("2", false)] {
+        let (mut session, _) = session(provider, model, 32_000);
+        let note = session.next_turn().assistant("It rained.").build();
+        let id = note.parts[0].id.clone();
+        session.append(note, vec![]).unwrap();
+        session
+            .append(session.next_turn().user("And now?").build(), vec![])
+            .unwrap();
+        session
+            .refresh_sources(&Lineage::new().read(id, "atlas", "1"))
+            .unwrap();
+        session.render().unwrap();
+        let response = session.response_context().parse(&anthropic_body()).unwrap();
+        session
+            .refresh_sources(&Lineage::new().current("atlas", version))
+            .unwrap();
+        let outputs = outputs_for(&response, "Rain");
+        session.append_response(&response, &outputs).unwrap();
+        let (request, _) = session.render().unwrap();
+        let sent = String::from_utf8(request.wire_body).unwrap();
+        assert_eq!(sent.contains("c2ln"), keeps, "version {version}");
+    }
+}
+
+#[test]
+fn a_parsed_reply_does_not_take_over_the_lineage_of_a_compacted_one() {
+    let (provider, model) = ALL[1];
+    let (mut session, _) = session(provider, model, 32_000);
+    let response = session.response_context().parse(&chat_body()).unwrap();
+    let outputs = outputs_for(&response, "Rain");
+    let turn = response.clone().into_turn(outputs.clone()).unwrap();
+    let old = turn.parts[0].id.clone();
+    session.append_response(&response, &outputs).unwrap();
+    session
+        .refresh_sources(&Lineage::new().read(old.clone(), "atlas", "1"))
+        .unwrap();
+    session
+        .compact(2, "sum", "Weather.", &SecurityLabel::bottom(), vec![])
+        .unwrap();
+    session.render().unwrap();
+    let next = session.response_context().parse(&chat_body()).unwrap();
+    let next = next.clone().into_turn(outputs_for(&next, "Sun")).unwrap();
+    assert_ne!(next.parts[0].id, old);
 }

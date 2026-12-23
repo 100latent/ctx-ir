@@ -59,6 +59,7 @@ use crate::l2::{
     TailDeltaInput,
 };
 use crate::l3::{compile_l2_to_l3_checked, measure_artifact, L3WireArtifact};
+use crate::lineage::{Lineage, StaleReport};
 use crate::receipt::{explain_cache, CacheExplanation, CacheFingerprint, CompilationReceipt};
 use crate::response::{ModelResponse, ResponseContext, ToolOutput};
 use crate::{compile, CompilePipelineError};
@@ -80,8 +81,9 @@ pub struct Session<O> {
 /// What one [`Session::render`] sent.
 ///
 /// The [`CompilationReceipt`] from [`Session::start`] says which units were kept, redacted
-/// and left out. Later steps cannot change that selection, so this records only what they
-/// can: the history, the size, the taint and the cache.
+/// and left out. Later steps change that selection only by dropping units that go stale or
+/// reconciling facts, so this records what they can change: the history, stale items, the
+/// size, the taint and the cache.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StepReceipt {
@@ -101,6 +103,9 @@ pub struct StepReceipt {
     pub turns: usize,
     /// Tail deltas in the request.
     pub deltas: usize,
+    /// Every item dropped or flagged as out of date up to now, with the reasons.
+    #[serde(default, skip_serializing_if = "StaleReport::is_empty")]
+    pub stale: StaleReport,
     /// Estimated tokens in Zones 0-4 and the fixed overhead.
     pub prefix_tokens: u32,
     /// Estimated tokens in Zone 5.
@@ -162,16 +167,10 @@ impl<O: MeasureOracle> Session<O> {
     }
 
     /// Starts building the turn that follows the last one, with its index and part IDs
-    /// filled in. Nothing changes until it is passed to [`Session::append`].
+    /// filled in. IDs of compacted parts that lineage still knows are not used again.
+    /// Nothing changes until it is passed to [`Session::append`].
     pub fn next_turn(&self) -> TurnBuilder {
-        let index = self
-            .layout
-            .zone5_history_and_deltas()
-            .turns()
-            .map(|t| t.turn_index.saturating_add(1))
-            .max()
-            .unwrap_or(0);
-        TurnBuilder::new(index)
+        TurnBuilder::new(self.layout.next_turn_index())
     }
 
     /// Adds a turn, state deltas or both, leaving Zones 0-4 as they were (see
@@ -263,6 +262,18 @@ impl<O: MeasureOracle> Session<O> {
         Ok(())
     }
 
+    /// Records source versions and dependencies, and drops or flags what is out of date
+    /// now (see [`L2Layout::refresh_sources`]). The report lists what this call changed.
+    pub fn refresh_sources(
+        &mut self,
+        update: &Lineage,
+    ) -> Result<StaleReport, CompilePipelineError> {
+        let (next, report) = self.layout.refresh_sources(update, &self.oracle)?;
+        self.layout = next;
+        self.changed_since_request |= report != StaleReport::default();
+        Ok(report)
+    }
+
     /// Lowers the current layout to a validated request that fits the budget, with a
     /// receipt that compares it to the previous one.
     pub fn render(&mut self) -> Result<(L3WireArtifact, StepReceipt), CompilePipelineError> {
@@ -290,6 +301,7 @@ impl<O: MeasureOracle> Session<O> {
             attempt_taint: artifact.attempt_taint.clone(),
             turns: history.turn_count(),
             deltas: history.delta_count(),
+            stale: layout.stale_report(),
             prefix_tokens: layout.prefix_tokens_used(),
             tail_tokens: layout.tail_tokens_used(),
             usable_input_budget: layout.usable_input_budget(),

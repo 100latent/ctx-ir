@@ -274,6 +274,61 @@ these fields of the plan:
 `plan` is `None` over the trigger when compacting would free little, for example because
 the prefix itself fills the budget.
 
+### Source versions and dependencies
+
+Tell ctx-ir which version of a source each item was read from, and what was derived from
+what, and it removes or flags content that has gone out of date. Versions are opaque
+strings: a content hash, an ETag or a commit all work.
+
+```rust
+use ctx_ir::builder::ContextBuilder;
+use ctx_ir::l0::{FactStatus, PriorityTier, ProviderTarget};
+use ctx_ir::l1::FramingAwareOracle;
+use ctx_ir::lineage::Lineage;
+
+let input = ContextBuilder::new(ProviderTarget::Anthropic, "claude-opus-5-5")
+    .fact("price", "The price is 10.", FactStatus::Verified)
+    .read_from("db/prices", "rev-1")
+    .memory("margin", "The margin is 3.", PriorityTier::P1High)
+    .derived_from(["price"])
+    .user("Can we discount?")
+    .build()?;
+let oracle = FramingAwareOracle::for_target(&input.target_model);
+let layout = ctx_ir::compile(&input, &oracle)?.layout;
+
+// Later in the run the prices change.
+let update = Lineage::new().current("db/prices", "rev-2");
+let (layout, report) = layout.refresh_sources(&update, &oracle)?;
+assert_eq!(report.dropped.len(), 2); // the price, and the margin derived from it
+# let _ = layout;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+If the current versions are known before compiling, pass them with
+`ContextBuilder::lineage`. After `append_delta`, call `refresh_sources` with
+`Lineage::read` for the new parts to record where they came from.
+
+`Session::refresh_sources` does the same for a session, and `StepReceipt::stale` lists what
+is dropped or flagged so far. If the notice does not fit, the error is an over-budget one
+(`budget_shortfall`), so compact and try again. If you use tool permissions, authorize the
+calls in a response before refreshing, on the layout that produced it.
+
+- `StaleAction::Drop` (the default) removes stale content, so the provider's cache is lost
+  from the first removed item on. Stale history parts become a short stub. Claude models
+  with adaptive thinking also lose the thinking blocks after that point, because they
+  refuse them once earlier content has changed. A stale
+  instruction, policy, tool or safety constraint fails with `CompileError::StaleRequired`
+  instead, because leaving it out silently would be worse.
+- `StaleAction::Flag` keeps the content and appends a notice that names it, so the cached
+  prefix survives. The model can still see the old content and has to heed the notice.
+
+ctx-ir does not work out dependencies itself. An assistant message is tied to a tool
+result only if you record it with `Lineage::derived`. The exception is a compaction
+summary, which is recorded as derived from everything it replaces, so it goes stale when
+one of those sources changes. A source whose current version you never set counts as
+unchanged. If you rebuild the input from scratch, start from `layout.lineage()` so that
+earlier invalidations carry over.
+
 ### Reasoning replay
 
 Providers want their own reasoning state back, unchanged, in the next request. Reasoning
@@ -491,8 +546,8 @@ between turns. Their fields are private: the only ways to get one are the compil
 deserialization. Every stage re-checks what it is given (`L1Plan::verify`,
 `L2Layout::verify`): redacted content must still be in redacted form, tool definitions and
 system zones must be trusted, the policy must match its digest, the prefix must match its
-digest, each history entry must match the source it was rendered from, and the attempt
-taint must cover every label.
+digest, each history entry must match the source it was rendered from, the attempt taint
+must cover every label, and no stale item may be left undealt with.
 
 These checks catch accidental or partial edits. They do not authenticate: someone who can
 rewrite a stored layout wholesale can make it consistent. Keep stored layouts where you

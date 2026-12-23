@@ -138,6 +138,15 @@ Pure incremental transitions:
 
 `compaction_advice(layout, settings, incoming_tokens, oracle)` is a read-only query over the same token counts. It returns `Required` exactly when appending `incoming_tokens` would exceed `usable_input_budget`, and `Recommended` from a configurable share of it, with the smallest `compact_count` that reaches the target size.
 
+### 4.3.1 Source Versions & Dependencies (`lineage`)
+
+`Lineage` maps item IDs (units, history parts, deltas) to the `(source, version)` pairs they were read from and the items they were derived from. `stale` is the least set that contains every invalidated item, every item with a source whose declared current version differs or is removed, and every item derived from a member. Versions compare by equality only; an undeclared current version counts as unchanged.
+
+- **`Drop`:** `compile_l0_to_l1` removes stale units and stubs stale history parts before IFC and budgeting, so they cost nothing. Required facts are dropped; other required units fail with `CompileError::StaleRequired`.
+- **`Flag`:** content stays and a trusted Zone 5 delta (`stale-notice`) names it, using only identifiers already reduced for the wire. L1 reserves the cost of naming every stale item, so admission stays monotone in the budget.
+- **Invariant:** no stale item in an `L2Layout` is left neither dropped nor flagged. `refresh_sources`, `append_delta` and `compact_turns` restore it, and `L2Layout::verify` checks it before every lowering.
+- **Compaction:** a summary is derived from the entries it replaces. A reconciled fact with changed content invalidates the dependents of the old version, except the summary written with it.
+
 ### 4.4 `L2 -> L3`: Provider Lowering & Invertible `EnvelopeTemplate` Lens
 
 `L3` lowers `L2Layout` into an `L3WireArtifact` containing:

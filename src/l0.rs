@@ -687,6 +687,10 @@ pub struct L0ContextInput {
     /// Counted in the fixed overhead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_turn: Option<String>,
+    /// Which source versions the units and history parts were read from, what was derived
+    /// from what, and what to do with items that are out of date (see [`crate::lineage`]).
+    #[serde(default, skip_serializing_if = "crate::lineage::Lineage::is_empty")]
+    pub lineage: crate::lineage::Lineage,
 }
 
 // Constructors for the input types. The types are `#[non_exhaustive]`, so callers build
@@ -804,6 +808,7 @@ impl L0ContextInput {
             request_params: RequestParams::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            lineage: Default::default(),
         }
     }
 }
@@ -945,6 +950,9 @@ pub enum L0Error {
     /// A hired-delegation policy admits both private and outside content; it must
     /// exclude one of them (see [`AttemptPolicy::hired_delegation`]).
     HiredDelegationSideUnchosen,
+    /// `ContextBuilder::read_from` or `derived_from` was called with no single item before
+    /// it to describe. Use `ContextBuilder::lineage` with the item's ID instead.
+    UnattachedLineage,
     /// The policy sets [`AttemptPolicy::tool_permissions`] but does not list this tool.
     ToolWithoutPermission(String),
 }
@@ -977,6 +985,10 @@ impl fmt::Display for L0Error {
                 write!(f, "turn {turn_index} has no parts")
             }
             Self::InvalidMedia { id, detail } => write!(f, "image in '{id}': {detail}"),
+            Self::UnattachedLineage => write!(
+                f,
+                "read_from or derived_from does not follow a single unit or history part"
+            ),
             Self::BlankOpeningTurn => write!(f, "opening_turn is empty or whitespace"),
             Self::HiredDelegationSideUnchosen => write!(
                 f,
