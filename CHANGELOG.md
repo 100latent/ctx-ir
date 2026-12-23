@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Interface
-- **`session`** (new): `Session` holds one agent loop's layout and token oracle. `start` compiles, `append` adds a turn, `compact` replaces old turns with a summary, and `render` returns the next request with a `StepReceipt` (size, taint, cache plan, and what the prompt cache can reuse from the previous request). A failed step leaves the session unchanged. `next_turn` returns a `builder::TurnBuilder` that numbers the turn and its parts.
+- **`session`** (new): `Session` holds one agent loop's layout and token oracle. `start` compiles, `append` adds a turn, `compact` replaces old turns with a summary, and `render` returns the next request with a `StepReceipt` (size, taint, cache plan, and what the prompt cache can reuse from the previous request). A failed step leaves the session unchanged. `next_turn` returns a `builder::TurnBuilder` that numbers the turn and its parts. `compaction_advice` says when to compact.
 - **Errors**: `append_delta` and `compact_turns` fail with `CompileError::TailBudgetExceeded { required_tokens, usable_budget }` when the result does not fit, instead of a message string. `CompilePipelineError::budget_shortfall` (also on `CompileError`) returns the numbers for every over-budget error and `None` for the rest.
 - **`l3`**: `L3WireArtifact::request` / `into_request` give a `WireRequest` with only the body, provider and digest.
 - **Serialization**: request bodies, decoded segments and envelope chunks serialize as text instead of arrays of numbers. The old form still loads.
