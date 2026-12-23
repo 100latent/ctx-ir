@@ -7,6 +7,7 @@ use std::fmt;
 
 /// Target LLM wire family supported by L3 lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ProviderTarget {
     Anthropic,
     OpenAI,
@@ -25,6 +26,7 @@ pub enum ProviderTarget {
 /// Qwen 3.5+ templates accept `system` only as the first message. Choose
 /// [`InstructionRole::System`] for those servers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum InstructionRole {
     /// One `developer` message per trusted block, each its own envelope slot. OpenAI's
     /// recommended role for its own models; the default.
@@ -45,6 +47,7 @@ impl InstructionRole {
 
 /// Target model capacity and token-headroom configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TargetModelSpec {
     pub provider: ProviderTarget,
     pub model_id: String,
@@ -77,6 +80,7 @@ pub struct TargetModelSpec {
 /// Ordered from highest authority (`SystemInstruction`) to lowest (`ExternalObservation`)
 /// so lattice joins take `max` to preserve the weakest authority bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum AuthorityTier {
     SystemInstruction,
     OrgPolicy,
@@ -119,6 +123,7 @@ impl AuthorityTier {
 ///   older history turn, with everything before it. A required unit, the newest history
 ///   turn or a compaction summary carrying `Secret` refuses the compile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum DisclosureScope {
     Public,
     Internal,
@@ -157,6 +162,7 @@ impl DisclosureScope {
 /// `OutsideSupplied` and `ExternalWeb` are *outside* content (see [`Self::is_outside`]):
 /// [`Caveat::NoExternalContent`] excludes both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ProvenanceOrigin {
     TrustedDeterministic,
     SenderSupplied,
@@ -190,6 +196,7 @@ impl ProvenanceOrigin {
 /// Key-destruction / cryptographic erasure scope.
 /// Forms a join-semilattice isomorphic to `(execution_scoped: bool, subjects: BTreeSet<String>)`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum EncryptionScope {
     Tenant,
     Execution,
@@ -327,6 +334,7 @@ impl SecurityLabel {
 /// and layouts again before they are lowered. A refused required item fails the
 /// compile; a refused optional item is omitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Caveat {
     /// Admit only content that may leave the organization: `Public` only. Same as
     /// `MaxDisclosure(Public)`.
@@ -342,6 +350,7 @@ pub enum Caveat {
 
 /// Security and evaluation policy governing a compilation attempt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AttemptPolicy {
     pub irreversible_actions: bool,
     pub disclosure_caveats: Vec<Caveat>,
@@ -404,6 +413,7 @@ pub fn validate_policy(policy: &AttemptPolicy) -> Result<(), L0Error> {
 
 /// Reason a unit is marked as required (fail-closed if refused or over budget).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum RequiredReason {
     SystemLayer,
     OrgPolicy,
@@ -415,6 +425,7 @@ pub enum RequiredReason {
 
 /// Priority tier for optional context units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum PriorityTier {
     P3Low,
     P2Normal,
@@ -424,6 +435,7 @@ pub enum PriorityTier {
 
 /// Target optional zone for water-filling budget distribution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum OptionalZone {
     DurableFacts,
     MissionMemory,
@@ -459,6 +471,7 @@ pub enum Retention {
 
 /// Verification status for structured domain facts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum FactStatus {
     Verified,
     Disputed,
@@ -467,6 +480,7 @@ pub enum FactStatus {
 
 /// Structured authoritative fact or claim block.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FactBlock {
     pub fact_id: String,
     pub statement: String,
@@ -477,6 +491,7 @@ pub struct FactBlock {
 
 /// Typed payload atom carried by a `SourceUnit` or `TurnPartNode`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ContentAtom {
     Text(String),
     TypedJson(serde_json::Value),
@@ -501,6 +516,7 @@ pub enum ContentAtom {
 
 /// Deterministic representation form for narrow boxes-and-glue degradation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum RepresentationForm {
     Pointer,
     ByteRangeExcerpt { offset: u64, len: u64 },
@@ -512,6 +528,7 @@ pub enum RepresentationForm {
 
 /// Pre-computed or producer-backed alternate representation for non-verifiable spans.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AlternateForm {
     pub form: RepresentationForm,
     pub atom: ContentAtom,
@@ -520,6 +537,7 @@ pub struct AlternateForm {
 
 /// Tool schema definition placed in Zone 0.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,
@@ -529,6 +547,7 @@ pub struct ToolDefinition {
 
 /// A single semantic input unit entering L0.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SourceUnit {
     pub id: String,
     pub display_name: String,
@@ -543,6 +562,7 @@ pub struct SourceUnit {
 
 /// Role of an individual part within an atomic `TurnGroup`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum TurnPartRole {
     UserText,
     AssistantText,
@@ -582,6 +602,7 @@ impl TurnPartRole {
 
 /// A part inside a `TurnGroup`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TurnPartNode {
     pub id: String,
     pub role: TurnPartRole,
@@ -591,6 +612,7 @@ pub struct TurnPartNode {
 
 /// Atomic conversation turn keeping assistant tool calls paired with their results.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TurnGroup {
     pub turn_index: u32,
     pub parts: Vec<TurnPartNode>,
@@ -619,6 +641,7 @@ impl TurnGroup {
 
 /// Complete L0 semantic input structure before IFC, budgeting, and layout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct L0ContextInput {
     pub schema_version: u32,
     pub tenant_id: String,
@@ -631,7 +654,7 @@ pub struct L0ContextInput {
     /// Sampling settings and extra request fields passed through to the provider.
     #[serde(default)]
     pub request_params: RequestParams,
-    /// How the zones group into cache segments (default: [`ContextProfile::standard`]).
+    /// How the zones group into cache segments (default: [`crate::profile::ContextProfile::standard`]).
     #[serde(
         default,
         skip_serializing_if = "crate::profile::ContextProfile::is_standard"
@@ -646,6 +669,125 @@ pub struct L0ContextInput {
     /// Counted in the fixed overhead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_turn: Option<String>,
+}
+
+// Constructors for the input types. The types are `#[non_exhaustive]`, so callers build
+// them here and set anything else by field; a field added later then breaks no one.
+
+impl FactBlock {
+    /// A fact with no standing score and no metadata.
+    pub fn new(
+        fact_id: impl Into<String>,
+        statement: impl Into<String>,
+        status: FactStatus,
+    ) -> Self {
+        Self {
+            fact_id: fact_id.into(),
+            statement: statement.into(),
+            status,
+            standing_score_bp: None,
+            metadata: serde_json::json!({}),
+        }
+    }
+}
+
+impl AlternateForm {
+    /// An alternate form of `atom`, with the digest the compiler checks it against.
+    pub fn new(form: RepresentationForm, atom: ContentAtom) -> Result<Self, L0Error> {
+        Ok(Self {
+            form,
+            producer_digest_sha256: canonical_atom_digest(&atom)?,
+            atom,
+        })
+    }
+}
+
+impl ToolDefinition {
+    /// A tool whose arguments follow the JSON Schema `input_schema`, not in strict mode.
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: serde_json::Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            input_schema,
+            strict: false,
+        }
+    }
+}
+
+impl SourceUnit {
+    /// A unit shown under its ID, with the authority its label carries, no alternate forms
+    /// and no tool definition. It is not marked as a verifiable claim.
+    pub fn new(
+        id: impl Into<String>,
+        label: SecurityLabel,
+        retention: Retention,
+        atom: impl Into<ContentAtom>,
+    ) -> Self {
+        let id = id.into();
+        Self {
+            display_name: id.clone(),
+            id,
+            authority: label.authority,
+            label,
+            retention,
+            verifiable_claim: false,
+            atom: atom.into(),
+            alternates: Vec::new(),
+            tool_definition: None,
+        }
+    }
+}
+
+impl TurnPartNode {
+    pub fn new(
+        id: impl Into<String>,
+        role: TurnPartRole,
+        label: SecurityLabel,
+        atom: impl Into<ContentAtom>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            role,
+            label,
+            atom: atom.into(),
+        }
+    }
+}
+
+impl TurnGroup {
+    /// A turn whose parts keep their own labels (`aggregated_label` is at its floor).
+    /// [`crate::builder::TurnBuilder`] is shorter for the usual kinds of part.
+    pub fn new(turn_index: u32, parts: Vec<TurnPartNode>) -> Self {
+        Self {
+            turn_index,
+            parts,
+            aggregated_label: SecurityLabel::bottom(),
+        }
+    }
+}
+
+impl L0ContextInput {
+    /// An empty input for `target_model` under the default policy, with tenant and
+    /// execution `"default"`.
+    pub fn new(target_model: TargetModelSpec) -> Self {
+        Self {
+            schema_version: 1,
+            tenant_id: "default".into(),
+            execution_id: "default".into(),
+            target_model,
+            policy: AttemptPolicy::default(),
+            state_revision: 0,
+            units: Vec::new(),
+            history: Vec::new(),
+            request_params: RequestParams::default(),
+            context_profile: Default::default(),
+            opening_turn: None,
+        }
+    }
 }
 
 impl TargetModelSpec {
@@ -725,6 +867,7 @@ impl From<serde_json::Value> for ContentAtom {
 /// (`model`, `messages`, `tools`, token limits, thinking settings and so on) is rejected
 /// at lowering time so passthrough cannot override a planned field.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RequestParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<serde_json::Number>,
@@ -748,6 +891,7 @@ impl RequestParams {
 
 /// Errors arising during L0 validation or canonical digest computation.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum L0Error {
     DuplicateUnitId(String),
     AuthorityMismatch {

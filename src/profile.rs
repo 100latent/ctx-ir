@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 /// How a target takes extended thinking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ThinkingMode {
     /// A fixed `budget_tokens` (Anthropic models before Claude 4.6).
     Budgeted,
@@ -35,6 +36,7 @@ pub enum ThinkingMode {
 
 /// What a provider and model support, as far as context layout is concerned.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TargetCapabilities {
     pub provider: ProviderTarget,
     /// Explicit cache breakpoints allowed per request (0 when caching is implicit).
@@ -80,6 +82,7 @@ impl TargetCapabilities {
 
 /// One cache segment: a run of consecutive zones that is cached, or not, as a unit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CacheSegment {
     pub name: String,
     pub first_zone: u8,
@@ -94,6 +97,7 @@ pub struct CacheSegment {
 
 /// How the six layout zones group into cache segments.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ContextProfile {
     pub name: String,
     pub segments: Vec<CacheSegment>,
@@ -105,17 +109,36 @@ impl Default for ContextProfile {
     }
 }
 
+impl CacheSegment {
+    /// Zones `first_zone` to `last_zone`, without a breakpoint and not stable.
+    pub fn new(name: impl Into<String>, first_zone: u8, last_zone: u8) -> Self {
+        Self {
+            name: name.into(),
+            first_zone,
+            last_zone,
+            breakpoint_rank: None,
+            stable: false,
+        }
+    }
+}
+
 fn seg(name: &str, first: u8, last: u8, rank: Option<u8>, stable: bool) -> CacheSegment {
     CacheSegment {
-        name: name.into(),
-        first_zone: first,
-        last_zone: last,
         breakpoint_rank: rank,
         stable,
+        ..CacheSegment::new(name, first, last)
     }
 }
 
 impl ContextProfile {
+    /// A profile of your own; [`ContextProfile::validate`] says what the segments must meet.
+    pub fn new(name: impl Into<String>, segments: Vec<CacheSegment>) -> Self {
+        Self {
+            name: name.into(),
+            segments,
+        }
+    }
+
     /// The default: breakpoints at the end of the system prompt (facts when present,
     /// otherwise instructions), then the end of the instructions (so a facts change
     /// keeps them cached), then the end of the data zone, then the tools. Tools and

@@ -203,32 +203,19 @@ fn invalid_profiles_are_rejected() {
         );
         assert!(matches!(err, Err(CompilePipelineError::Compile(_))));
     }
-    let custom = ContextProfile {
-        name: "tools-only".into(),
-        segments: vec![
-            CacheSegment {
-                name: "tools".into(),
-                first_zone: 0,
-                last_zone: 0,
-                breakpoint_rank: Some(1),
-                stable: true,
+    let custom = ContextProfile::new(
+        "tools-only",
+        vec![
+            {
+                let mut segment = CacheSegment::new("tools", 0, 0);
+                segment.breakpoint_rank = Some(1);
+                segment.stable = true;
+                segment
             },
-            CacheSegment {
-                name: "rest".into(),
-                first_zone: 1,
-                last_zone: 4,
-                breakpoint_rank: None,
-                stable: false,
-            },
-            CacheSegment {
-                name: "history".into(),
-                first_zone: 5,
-                last_zone: 5,
-                breakpoint_rank: None,
-                stable: false,
-            },
+            CacheSegment::new("rest", 1, 4),
+            CacheSegment::new("history", 5, 5),
         ],
-    };
+    );
     assert!(custom.validate().is_ok());
     let (body, _) =
         wire(base(ProviderTarget::Anthropic, "claude-sonnet-5-5").context_profile(custom));

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Interface
+- **`session`** (new): `Session` holds one agent loop's layout and token oracle. `start` compiles, `append` adds a turn, `compact` replaces old turns with a summary, and `render` returns the next request with a `StepReceipt` (size, taint, cache plan, and what the prompt cache can reuse from the previous request). A failed step leaves the session unchanged. `next_turn` returns a `builder::TurnBuilder` that numbers the turn and its parts.
+- **Errors**: `append_delta` and `compact_turns` fail with `CompileError::TailBudgetExceeded { required_tokens, usable_budget }` when the result does not fit, instead of a message string. `CompilePipelineError::budget_shortfall` (also on `CompileError`) returns the numbers for every over-budget error and `None` for the rest.
+- **`l3`**: `L3WireArtifact::request` / `into_request` give a `WireRequest` with only the body, provider and digest.
+- **Serialization**: request bodies, decoded segments and envelope chunks serialize as text instead of arrays of numbers. The old form still loads.
+- **`reasoning`** (new, breaking): `TargetModelSpec::reasoning` replaces `thinking_budget`. `Reasoning` is `ProviderDefault`, `Off`, `Effort(level)` or `Budget(tokens)`, mapped to the field each model takes. A setting the model cannot honour fails with `L3Error::UnsupportedReasoning`. `TargetCapabilities` gains `effort_levels` and `can_disable_reasoning`. The builder keeps `thinking_budget` and adds `reasoning_effort` and `reasoning_mode`. Stored inputs with `thinking_budget` still load, and requests that set a budget are unchanged. `CompileError::HeadroomExceedsWindow` names the amount `reasoning_reserve`.
+- **Non-exhaustive types** (breaking): most public structs and enums are `#[non_exhaustive]`, so later additions are not breaking. The input types have constructors: `SourceUnit::new`, `FactBlock::new`, `AlternateForm::new`, `ToolDefinition::new`, `TurnPartNode::new`, `TurnGroup::new`, `L0ContextInput::new`, `FactSegmentInput::new`, `TailDeltaInput::new`, `CacheSegment::new`, `ContextProfile::new`.
+- **`l1`**: `MeasureOracle` is implemented for `&T`, `Box<T>` and `Arc<T>`.
+- **Removed** (breaking), because nothing read them: `TargetModelSpec::durable_zone_quantum`, `AttemptPolicy::risk_level` (`RiskTier`) and `L0ContextInput::consumer` (`ConsumerProfile`, with `allow_narrowed_tools`). Stored inputs that hold them still load. The policy digest no longer covers `risk_level`, so a stored plan or layout from an earlier version fails `verify` and has to be recompiled from L0.
+
 ### Provider modules
 - **`providers`** (new, private): each provider's capability defaults, lowering, request checks and importer now live together in `src/providers/{anthropic,openai,gemini}/`, moved out of `l3.rs`, `profile.rs` and `import.rs`. Requests are byte-identical and every public path is unchanged.
 

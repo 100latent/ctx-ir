@@ -52,6 +52,7 @@ use std::fmt;
 
 /// Labels applied to imported parts.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ImportLabels {
     /// User text and images. Default: `UserInput`, sender-supplied.
     pub user: SecurityLabel,
@@ -92,6 +93,7 @@ impl ImportLabels {
 
 /// An imported conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ImportedConversation {
     /// System or developer instructions found in the messages, in order.
     pub system: Vec<String>,
@@ -100,6 +102,7 @@ pub struct ImportedConversation {
 
 /// Why a message list could not be imported.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ImportError {
     /// The JSON does not have the expected shape. `path` points at the offending value.
     Malformed { path: String, detail: String },

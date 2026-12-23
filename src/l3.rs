@@ -11,6 +11,7 @@ use std::fmt;
 
 /// Encoding strategy for a dynamic slot inside `EnvelopeTemplate`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum SlotEncoding {
     /// Decoded UTF-8 bytes encoded as a canonical JSON string literal `"..."`.
     JsonString,
@@ -36,12 +37,14 @@ pub struct EnvelopeSlot {
 pub struct EnvelopeTemplate {
     pub provider: ProviderTarget,
     pub model_id: String,
+    #[serde(with = "crate::text_bytes::list")]
     pub chunks: Vec<Vec<u8>>,
     pub slots: Vec<EnvelopeSlot>,
 }
 
 /// Exact byte-offset span and provenance attribution for one slot on the wire.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SegmentSpan {
     pub slot_index: usize,
     pub encoding: SlotEncoding,
@@ -58,6 +61,7 @@ pub struct SegmentSpan {
 /// text. The provider bills an image per image, not per byte, so [`measure_artifact`]
 /// measures the request with these slots emptied and adds `billed_tokens` for each.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MediaSlot {
     pub slot_index: usize,
     /// [`crate::media::billed_media_tokens`] of the image.
@@ -66,11 +70,14 @@ pub struct MediaSlot {
 
 /// Complete L3 output handed to a model gateway and audit verifier.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct L3WireArtifact {
     pub provider: ProviderTarget,
+    #[serde(with = "crate::text_bytes")]
     pub wire_body: Vec<u8>,
     pub whole_request_digest: String,
     pub envelope: EnvelopeTemplate,
+    #[serde(with = "crate::text_bytes::list")]
     pub decoded_segments: Vec<Vec<u8>>,
     pub segment_map: Vec<SegmentSpan>,
     pub attempt_taint: SecurityLabel,
@@ -80,8 +87,42 @@ pub struct L3WireArtifact {
     pub media_slots: Vec<MediaSlot>,
 }
 
+/// The request on its own, without the audit data an [`L3WireArtifact`] carries: what to
+/// send, log or pass across a process boundary. The body serializes as a string.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct WireRequest {
+    pub provider: ProviderTarget,
+    /// The exact bytes to send. Always UTF-8 JSON.
+    #[serde(with = "crate::text_bytes")]
+    pub body: Vec<u8>,
+    /// SHA-256 of `body`, as in the receipt.
+    pub digest: String,
+}
+
+impl L3WireArtifact {
+    /// Copies out the request.
+    pub fn request(&self) -> WireRequest {
+        WireRequest {
+            provider: self.provider,
+            body: self.wire_body.clone(),
+            digest: self.whole_request_digest.clone(),
+        }
+    }
+
+    /// Keeps the request and drops the audit data.
+    pub fn into_request(self) -> WireRequest {
+        WireRequest {
+            provider: self.provider,
+            body: self.wire_body,
+            digest: self.whole_request_digest,
+        }
+    }
+}
+
 /// Result of lifting an existing `wire_body` back through an `EnvelopeTemplate`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LiftedEnvelope {
     pub decoded_segments: Vec<Vec<u8>>,
     pub spans: Vec<SegmentSpan>,
@@ -89,6 +130,7 @@ pub struct LiftedEnvelope {
 
 /// Translation-validation audit report for an `L3WireArtifact`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ValidationReport {
     pub provider: ProviderTarget,
     pub byte_exact_rebuild: bool,
@@ -101,6 +143,7 @@ pub struct ValidationReport {
 
 /// Errors arising during L3 lowering, envelope materialization, lifting, or validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum L3Error {
     SerializationError(String),
     EmptyConversation,

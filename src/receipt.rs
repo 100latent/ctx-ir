@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Everything [`crate::compile`] produces for one request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CompilationResult {
     /// The validated provider request. Send `artifact.wire_body`.
     pub artifact: L3WireArtifact,
@@ -32,6 +33,7 @@ pub struct CompilationResult {
 
 /// The layout zone a kept unit was placed in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum LayoutZone {
     /// Zone 0: tool definitions.
     Tools,
@@ -71,6 +73,7 @@ impl LayoutZone {
 
 /// One source unit that made it into the request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct KeptUnit {
     pub unit_id: String,
     pub zone: LayoutZone,
@@ -86,6 +89,7 @@ pub struct KeptUnit {
 /// Everything here is derived from the compiler's own output. It is a record, not an
 /// attestation: it is not signed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CompilationReceipt {
     pub provider: ProviderTarget,
     pub model_id: String,
@@ -214,6 +218,7 @@ impl CompilationReceipt {
 /// Provider caches match on an exact byte prefix, so the first part that differs between
 /// two requests is where reuse ends. Compare two fingerprints with [`explain_cache`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CacheFingerprint {
     pub provider: ProviderTarget,
     pub model_id: String,
@@ -288,6 +293,7 @@ fn digest_value(value: &serde_json::Value) -> Result<String, CompileError> {
 
 /// Where two requests first differ, in request order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum CacheBreak {
     /// A different provider or model: nothing is shared.
     Target,
@@ -301,6 +307,7 @@ pub enum CacheBreak {
 
 /// The result of comparing the cache fingerprints of two requests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CacheExplanation {
     /// Prefix zones (0-5) identical in both, counted from Zone 0 up to the first change.
     pub unchanged_prefix_zones: u8,
