@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`providers::gemini`** (wire change): for Gemini 3 and later, function calls and responses carry `id`, and the first call of a step that has no thought signature carries `skip_thought_signature_validator`. Google documents a 400 for calls without one. Gemini 2.5 and earlier are unchanged.
 - **`l2`** (wire change): the assistant's own text is never wrapped in `<retrieved-data>`, whatever its label. It is still redacted where policy says so.
 - **`l0`**: a turn may hold assistant text or reasoning between and after parallel tool calls. Text between tool results is still refused. Chat Completions requests put such text in front of the calls.
+- **`l1`** (wire change): when a compile leaves out old turns, Claude models with adaptive thinking get the kept turns without thinking blocks. Anthropic documents a 400 for thinking whose earlier history changed.
 - **`tokens`** / **`l1`**: encrypted reasoning is counted by its length, not as text.
 
 ### Provider modules

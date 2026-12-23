@@ -1017,3 +1017,44 @@ fn junk_in_any_field_never_panics() {
         }
     }
 }
+
+/// Recent Claude models refuse thinking whose earlier history changed, so a compile that
+/// leaves turns out also leaves out the thinking after the cut.
+#[test]
+fn dropping_old_turns_drops_claude_thinking_after_them() {
+    let sent = |provider, model: &str, budget: u32, secret: bool| {
+        let mut b = builder(provider, model).budget(budget);
+        for i in 0..4 {
+            let label = if secret && i == 0 {
+                SecurityLabel {
+                    disclosure: DisclosureScope::Secret,
+                    ..SecurityLabel::sender_supplied(AuthorityTier::UserInput)
+                }
+            } else {
+                SecurityLabel::sender_supplied(AuthorityTier::UserInput)
+            };
+            b = b
+                .user_with_label(format!("Question {i}. {}", "word ".repeat(400)), label)
+                .reasoning(provider, "", Some(format!("SIG{i}")), false)
+                .assistant(format!("Answer {i}."));
+        }
+        let body = wire(&layout_of(&b.user("Last?").build().unwrap())).to_string();
+        let count = |what: &str| {
+            (0..4)
+                .filter(|i| body.contains(&format!("{what}{i}")))
+                .count()
+        };
+        (count("Question "), count("SIG"))
+    };
+    let (claude, fixed) = ("claude-sonnet-5-5", "claude-sonnet-4-5");
+    let anthropic = ProviderTarget::Anthropic;
+    assert_eq!(sent(anthropic, claude, 50_000, false), (4, 4));
+    assert_eq!(sent(anthropic, claude, 50_000, true), (3, 0));
+    let (kept, thinking) = sent(anthropic, claude, 6_500, false);
+    assert!((1..4).contains(&kept), "{kept}");
+    assert_eq!(thinking, 0);
+    // Models that do not check keep it, and so does Gemini.
+    for (provider, model) in [(anthropic, fixed), (ProviderTarget::Gemini, ALL[3].1)] {
+        assert_eq!(sent(provider, model, 50_000, true), (3, 3));
+    }
+}

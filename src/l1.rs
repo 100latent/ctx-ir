@@ -1253,6 +1253,15 @@ pub fn compile_l0_to_l1(
             OmissionReason::BudgetExceeded,
         ));
     }
+    if !dropped_turns.is_empty() && crate::replay::needs_unchanged_history(&input.target_model) {
+        // The budget keeps counting what is removed here, so what is kept never depends on
+        // how much reasoning a dropped turn takes with it.
+        for turn in &mut kept_rev {
+            turn.group
+                .parts
+                .retain(|p| !matches!(p.role, TurnPartRole::AssistantReasoning { .. }));
+        }
+    }
     dropped_turns.sort_by_key(|o| o.score_bp);
     omissions.extend(dropped_turns);
 

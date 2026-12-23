@@ -176,8 +176,11 @@ have to redact it. A readable summary with no provider state is kept for you but
 
 Claude and newer OpenAI models tie reasoning to everything before it. OpenAI drops reasoning
 after history that changed. Recent Claude models (Opus 5.6 and Sonnet 5.6 among them) can
-answer with a 400 instead, so `compact_turns` with thinking blocks left in the kept turns can
-fail there. ctx-ir does not handle that case yet.
+answer with a 400 instead, so when a compile leaves out old turns for budget or policy, the
+kept turns go to Claude models with adaptive thinking without their thinking blocks. Extending
+a layout with `append_delta` keeps them. Changing the system prompt, tools, facts or data
+between compiles of the same conversation has the same effect at the provider, and ctx-ir
+cannot see that: remove the earlier reasoning parts yourself when you do.
 
 ## Budgets and tokenizers
 

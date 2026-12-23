@@ -22,7 +22,8 @@
 //! [`crate::response`] builds these parts from provider replies, and
 //! [`crate::ifc::project_turn_group`] drops every part that [`is_replayable`] refuses.
 
-use crate::l0::{ContentAtom, ProviderTarget, TurnPartRole};
+use crate::l0::{ContentAtom, ProviderTarget, TargetModelSpec, TurnPartRole};
+use crate::profile::ThinkingMode;
 use serde_json::Value;
 
 /// True when a reasoning part has a shape that can be sent back to `target`: it came from
@@ -52,6 +53,15 @@ pub fn is_replayable(role: &TurnPartRole, atom: &ContentAtom, target: ProviderTa
             matches!(atom, ContentAtom::TypedJson(v) if is_signed_text_part(v))
         }
     }
+}
+
+/// True when reasoning must not be sent once the history before it has changed. Recent
+/// Claude models tie each thinking block to everything before it and can answer with a 400.
+/// They accept assistant messages without thinking in adaptive mode. Models with a fixed
+/// thinking budget do not check, and need the thinking of an open tool loop.
+pub(crate) fn needs_unchanged_history(target: &TargetModelSpec) -> bool {
+    target.provider == ProviderTarget::Anthropic
+        && target.effective_capabilities().thinking == ThinkingMode::Adaptive
 }
 
 /// The string that belongs on the next assistant part (a Gemini thought signature, or a
