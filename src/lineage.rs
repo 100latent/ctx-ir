@@ -346,8 +346,8 @@ impl LineageState {
         *self == Self::default()
     }
 
-    /// The first turn index from `index` on whose generated part IDs (`t<index>-p1`, ...)
-    /// are not in use here. Compaction removes turns from the layout but not from lineage,
+    /// The first turn index from `index` on whose generated part IDs (`t<index>-p1` from
+    /// the builder, `r<index>-p1` from a parsed reply) are not in use here. Compaction removes turns from the layout but not from lineage,
     /// so a new part that took over an old ID would take over its sources too.
     pub(crate) fn unused_turn_index(&self, index: u32) -> u32 {
         let l = &self.declared;
@@ -358,7 +358,7 @@ impl LineageState {
             .chain(&l.invalidated)
             .chain(&self.dropped);
         known
-            .filter_map(|id| id.strip_prefix('t')?.split_once("-p"))
+            .filter_map(|id| id.strip_prefix(['t', 'r'])?.split_once("-p"))
             .filter(|(_, part)| part.parse::<u32>().is_ok())
             .filter_map(|(turn, _)| turn.parse::<u32>().ok())
             .map(|turn| turn.saturating_add(1))
@@ -540,7 +540,7 @@ pub(crate) fn prepare_input<'a>(
     fresh.units = kept;
     let mut editor = HistoryEditor {
         stale: &stale,
-        binds_reasoning: crate::compaction::drops_reasoning(&input.target_model),
+        binds_reasoning: crate::replay::needs_unchanged_history(&input.target_model),
         // Units come before all history.
         changed: !out.omissions.is_empty(),
     };
@@ -598,7 +598,7 @@ fn omit_stale_unit(unit: &SourceUnit) -> Result<OmissionRecord, CompileError> {
 struct HistoryEditor<'a> {
     stale: &'a BTreeSet<String>,
     /// The target refuses thinking blocks once anything before them has changed (see
-    /// [`crate::compaction::drops_reasoning`]).
+    /// [`crate::replay::needs_unchanged_history`]).
     binds_reasoning: bool,
     /// Something before the current position was removed or replaced.
     changed: bool,
@@ -623,10 +623,21 @@ impl HistoryEditor<'_> {
             .parts
             .iter()
             .all(|p| matches!(p.role, TurnPartRole::AssistantReasoning { .. }));
+        // A signature or argument text that belongs to a stale part goes with it.
+        let mut orphaned: Vec<bool> = turn
+            .parts
+            .windows(2)
+            .map(|w| {
+                crate::replay::bound_state(&w[0].role).is_some() && self.stale.contains(&w[1].id)
+            })
+            .collect();
+        orphaned.push(false);
+        let mut orphaned = orphaned.into_iter();
         turn.parts.retain_mut(|part| {
             let is_reasoning = matches!(part.role, TurnPartRole::AssistantReasoning { .. });
+            let orphan = orphaned.next().unwrap_or(false);
             if !self.stale.contains(&part.id) {
-                let refused = is_reasoning && self.binds_reasoning && self.changed;
+                let refused = orphan || (is_reasoning && self.binds_reasoning && self.changed);
                 out.modified |= refused;
                 return !refused;
             }
@@ -668,7 +679,7 @@ fn longest_name(id: &str) -> String {
 fn part_name(turn_index: u32, part: &TurnPartNode, wire_id: String) -> serde_json::Value {
     match &part.role {
         TurnPartRole::ToolResult { .. } => json!({ "id": wire_id }),
-        _ if part.label.provenance.is_wrapped_data() => json!({ "id": wire_id }),
+        _ if part.role.wraps_as_data(part.label.provenance, &part.atom) => json!({ "id": wire_id }),
         TurnPartRole::AssistantToolUse { call_id, .. } => {
             json!({ "tool_call": safe_identifier(call_id) })
         }
@@ -921,7 +932,7 @@ fn drop_items(layout: &mut L2Layout, ids: &BTreeSet<String>) -> Result<bool, Com
 
     let mut editor = HistoryEditor {
         stale: ids,
-        binds_reasoning: crate::compaction::drops_reasoning(&layout.target_model),
+        binds_reasoning: crate::replay::needs_unchanged_history(&layout.target_model),
         changed: before != after,
     };
     let old = std::mem::take(&mut layout.zone5_history_and_deltas.entries);

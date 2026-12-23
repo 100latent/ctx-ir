@@ -20,6 +20,8 @@ flowchart LR
 | Module | Responsibility |
 |---|---|
 | `src/builder.rs` | `ContextBuilder`: fluent, validated construction of `L0ContextInput` with labelled defaults. |
+| `src/response.rs` | Provider replies, whole or streamed, back into labelled `TurnGroup`s, with stop reason, billed usage and calibration. |
+| `src/replay.rs` | Which reasoning state goes back to the provider that produced it, and in what shape. |
 | `src/import.rs` | Importers from Anthropic Messages and OpenAI Chat Completions JSON into `TurnGroup` history. |
 | `src/l0.rs` | Canonical semantic inputs (`L0ContextInput`, `SourceUnit`, `FactBlock`, `TurnGroup`, `SecurityLabel`), `validate_l0_input`, RFC 8785 JCS `canonical_json_l0`, and SHA-256 `digest_l0`. |
 | `src/ifc.rs` | Finite product information-flow control lattice (`evaluate_ifc`, `project_atom`), `ToolDefinition` provenance gating, caveat enforcement (`Secret` never admitted, disclosure and provenance caps, hired-delegation side choice, attempt-level `check_attempt_taint`), irreversible-action web taint stripping, blind-evaluation elision, and exhaustive Cartesian tests. |
@@ -33,7 +35,7 @@ flowchart LR
 | `src/compaction.rs` | `compaction_advice`: whether to compact a layout before the next append, how many turns, and what policy will do to the summary. |
 | `src/media.rs` | Image payloads for `MediaRef` (`MediaSource::{Base64, Url}`), descriptor checks (digest, size, format, dimensions), and per-image token budgeting. |
 | `src/l3.rs` | Entry points for pure provider wire lowering (`Anthropic`, `OpenAI`, `OpenAiResponses`, `Gemini`) keeping untrusted Zone 4 / deltas out of `system`/`developer`/`systemInstruction` (OpenAI instruction role selectable for vLLM and other chat-template servers), invertible `EnvelopeTemplate` lens (`materialize()`, `lift_envelope()`), and `validate_wire_artifact()`. |
-| `src/providers/` | One private module per provider (`anthropic/`, `openai/`, `gemini/`) holding its capability defaults, lowering, request checks and importer. Shared helpers are in `wire.rs` and `check.rs`. |
+| `src/providers/` | One private module per provider (`anthropic/`, `openai/`, `gemini/`) holding its capability defaults, lowering, request checks, importer and response parser. Shared helpers are in `wire.rs` and `check.rs`. |
 
 ## Quickstart
 

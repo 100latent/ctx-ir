@@ -17,7 +17,7 @@ pub(crate) fn capabilities(model: &str) -> TargetCapabilities {
             4_096
         },
         cache_key_param: false,
-        replays_reasoning: false,
+        replays_reasoning: true,
         thinking: ThinkingMode::GenerationConfig,
         effort_levels: effort_levels(model),
         // Gemini 3 and later always think, and so does 2.5 Pro.

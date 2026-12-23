@@ -367,6 +367,18 @@ impl MeasureOracle for FramingAwareOracle {
             };
             // Render the part the way L2 lowers it.
             let content_tokens = match render_turn_part(part) {
+                // An encrypted reasoning item: opaque bytes, not text.
+                Ok(text)
+                    if matches!(
+                        (&part.role, &part.atom),
+                        (
+                            TurnPartRole::AssistantReasoning { .. },
+                            ContentAtom::TypedJson(_)
+                        )
+                    ) =>
+                {
+                    (text.len() as u64).div_ceil(4)
+                }
                 Ok(text) => self.count(&text),
                 Err(_) => u64::from(u32::MAX),
             };
@@ -690,7 +702,7 @@ pub fn compile_l0_to_l1(
 
     let admission = admit::admit(input, oracle)?;
     let budget = budget::allocate(usable_input_budget, fixed_overhead, &admission)?;
-    let selection = select::select(&input.policy, oracle, admission, budget.zone_caps)?;
+    let selection = select::select(input, oracle, admission, budget.zone_caps)?;
 
     // Every item was judged on its own above; judge the attempt as a whole too.
     check_attempt_taint(&input.policy, &selection.attempt_taint)

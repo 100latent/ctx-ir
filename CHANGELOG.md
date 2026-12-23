@@ -15,6 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`session`**: `Session::refresh_sources` and `StepReceipt::stale`. `next_turn` does not reuse the part IDs of compacted turns, so new parts cannot pick up old lineage.
 - **`builder`**: `read_from`, `derived_from`, `lineage` and `last_item_id`. **`receipt`**: `stale` lists dropped and flagged items with the reasons.
 
+### Provider replies
+- **`response`** (new): `ResponseContext::from_layout` parses Anthropic, OpenAI Chat Completions, OpenAI Responses and Gemini replies, whole or streamed, into turn parts, a `StopReason` and `TokenUsage`. `ModelResponse::into_turn` adds the tool outputs and gives a `TurnGroup` for `append_delta`. Tool calls in a reply that was cut short or refused are discarded. Content ctx-ir does not model is refused.
+- **`response`**: replies are labelled with `output_label`, the join of everything the model could read, so a summary of a web page can no longer pass as user input in a later request. `label_model_output` does the same for imported or hand-built history. `Calibration` scales the token estimate from billed usage.
+- **`session`**: `Session::response_context` parses the reply to the last rendered request, and `Session::append_response` adds it with its tool outputs. Both arguments are borrowed, so a reply that does not fit can be appended again after `compact`. `CompilePipelineError` gains `Response`.
+- **`replay`** (new) / **`ifc`** (wire change): reasoning is sent back to OpenAI Responses (encrypted reasoning items, message phases, arguments as the model spelled them) and Gemini (thought signatures), not only Anthropic. `TargetCapabilities::replays_reasoning` is now true for both.
+- **`providers::gemini`** (wire change): for Gemini 3 and later, function calls and responses carry `id`, and the first call of a step that has no thought signature carries `skip_thought_signature_validator`. Google documents a 400 for calls without one. Gemini 2.5 and earlier are unchanged.
+- **`l2`** (wire change): the assistant's own text is never wrapped in `<retrieved-data>`, whatever its label. It is still redacted where policy says so.
+- **`l0`**: a turn may hold assistant text or reasoning between and after parallel tool calls. Text between tool results is still refused. Chat Completions requests put such text in front of the calls.
+- **`l1`** (wire change): when a compile leaves out old turns, Claude models with adaptive thinking get the kept turns without thinking blocks. Anthropic documents a 400 for thinking whose earlier history changed.
+- **`tokens`** / **`l1`**: encrypted reasoning is counted by its length, not as text.
+
 ### Interface
 - **`session`** (new): `Session` holds one agent loop's layout and token oracle. `start` compiles, `append` adds a turn, `compact` replaces old turns with a summary, and `render` returns the next request with a `StepReceipt` (size, taint, cache plan, and what the prompt cache can reuse from the previous request). A failed step leaves the session unchanged. `next_turn` returns a `builder::TurnBuilder` that numbers the turn and its parts. `compaction_advice` says when to compact.
 - **Errors**: `append_delta` and `compact_turns` fail with `CompileError::TailBudgetExceeded { required_tokens, usable_budget }` when the result does not fit, instead of a message string. `CompilePipelineError::budget_shortfall` (also on `CompileError`) returns the numbers for every over-budget error and `None` for the rest.

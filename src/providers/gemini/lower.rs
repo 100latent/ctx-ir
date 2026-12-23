@@ -1,11 +1,12 @@
 //! Lowers an `L2Layout` to a Gemini `generateContent` request.
 
 use crate::l0::{ContentAtom, ProvenanceOrigin, ProviderTarget, SecurityLabel, TurnPartRole};
-use crate::l2::{L2Layout, TailEntry};
+use crate::l2::{L2Layout, LoweredTurnPart, TailEntry};
 use crate::l3::{L3Error, L3WireArtifact};
 use crate::media::MediaSource;
 use crate::providers::wire::*;
 use crate::reasoning::ReasoningPlan;
+use crate::replay::bound_state;
 
 /// Top-level request keys this lowering writes itself; `RequestParams::extra` may not set
 /// them.
@@ -49,6 +50,46 @@ fn emit_gemini_image(
     Ok(())
 }
 
+/// Google's documented stand-in for a function call that has no thought signature because
+/// Gemini did not make it, or because it was made for another model.
+const NO_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// True for a versioned model ID below Gemini 3. Those models neither require thought
+/// signatures nor match calls by ID. Aliases and tuned models count as current.
+fn predates_gemini_3(model_id: &str) -> bool {
+    model_id
+        .to_ascii_lowercase()
+        .rsplit_once("gemini-")
+        .and_then(|(_, v)| {
+            let end = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
+            v[..end].parse::<u32>().ok()
+        })
+        .is_some_and(|major| major < 3)
+}
+
+fn part_meta(part: &LoweredTurnPart) -> SlotMeta {
+    SlotMeta {
+        origin: part.label.provenance,
+        producer_ref: part.part_id.clone(),
+        security_label: part.label.clone(),
+    }
+}
+
+fn call_id_meta(part: &LoweredTurnPart) -> SlotMeta {
+    SlotMeta {
+        producer_ref: format!("{}:call_id", part.part_id),
+        ..part_meta(part)
+    }
+}
+
+fn emit_signature(b: &mut WireJsonBuilder, part: Option<&LoweredTurnPart>) -> Result<(), L3Error> {
+    if let Some((part, signature)) = part.and_then(|p| Some((p, bound_state(&p.role)?))) {
+        b.push_literal(",\"thoughtSignature\":");
+        b.push_json_string_slot(signature, part_meta(part))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     if layout.target_model.output_headroom == 0 {
         return Err(L3Error::InvalidGenerationBudget(
@@ -58,6 +99,11 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
 
     let max_tokens = max_generated_tokens(layout)?;
     let mut b = WireJsonBuilder::new(ProviderTarget::Gemini, layout.target_model.model_id.clone());
+    let replays = layout
+        .target_model
+        .effective_capabilities()
+        .replays_reasoning;
+    let gemini_3 = !predates_gemini_3(&layout.target_model.model_id);
     let opening_label = SecurityLabel::bottom();
     // The opening turn is always text, so it never carries an image.
     let opening_atom = ContentAtom::Text(String::new());
@@ -91,10 +137,10 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     for entry in &layout.zone5_history_and_deltas.entries {
         match entry {
             TailEntry::Turn(turn) => {
-                for part in &turn.parts {
-                    // Gemini thought signatures are not modelled yet; reasoning from any
-                    // provider is dropped (L1 already drops reasoning from other providers).
-                    if matches!(part.role, TurnPartRole::AssistantReasoning { .. }) {
+                for (i, part) in turn.parts.iter().enumerate() {
+                    if matches!(part.role, TurnPartRole::AssistantReasoning { .. })
+                        && !(replays && sends_reasoning(part, turn.parts.get(i + 1)))
+                    {
                         continue;
                     }
                     let role = if part.role.is_assistant() {
@@ -126,8 +172,18 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
             b.push_literal(",");
         }
         b.push_literal("{\"parts\":[");
-        for (p_idx, item) in parts.iter().enumerate() {
-            if p_idx > 0 {
+        // The thought signature that belongs on the next part.
+        let mut signature: Option<&LoweredTurnPart> = None;
+        let mut first_call = true;
+        let mut first_part = true;
+        for item in parts {
+            if let UserOrTurnPart::TurnPart(part) = item {
+                if bound_state(&part.role).is_some() {
+                    signature = Some(part);
+                    continue;
+                }
+            }
+            if !std::mem::take(&mut first_part) {
                 b.push_literal(",");
             }
             if let Some((img, caption)) = user_item_image(item)? {
@@ -176,10 +232,15 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                     b.push_literal("}");
                 }
                 UserOrTurnPart::TurnPart(part) => match &part.role {
+                    // A signed part that goes back whole.
                     TurnPartRole::AssistantReasoning { .. } => {
-                        return Err(L3Error::ValidationFailed(
-                            "reasoning parts are not replayed to Gemini".into(),
-                        ));
+                        let ContentAtom::TypedJson(item) = &part.atom else {
+                            return Err(L3Error::ValidationFailed(format!(
+                                "reasoning part '{}' has no Gemini part to replay",
+                                part.part_id
+                            )));
+                        };
+                        b.push_raw_json_slot(item, part_meta(part))?;
                     }
                     TurnPartRole::UserText | TurnPartRole::AssistantText => {
                         b.push_literal("{\"text\":");
@@ -191,12 +252,13 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                                 security_label: part.label.clone(),
                             },
                         )?;
+                        emit_signature(&mut b, signature.take())?;
                         b.push_literal("}");
                     }
                     TurnPartRole::AssistantToolUse {
+                        call_id,
                         tool_name,
                         arguments,
-                        ..
                     } => {
                         b.push_literal("{\"functionCall\":{\"args\":");
                         b.push_raw_json_slot(
@@ -207,6 +269,10 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                                 security_label: part.label.clone(),
                             },
                         )?;
+                        if gemini_3 {
+                            b.push_literal(",\"id\":");
+                            b.push_json_string_slot(call_id, call_id_meta(part))?;
+                        }
                         b.push_literal(",\"name\":");
                         b.push_json_string_slot(
                             tool_name,
@@ -216,14 +282,31 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                                 security_label: part.label.clone(),
                             },
                         )?;
-                        b.push_literal("}}");
+                        b.push_literal("}");
+                        let is_first = std::mem::take(&mut first_call);
+                        match signature.take() {
+                            Some(sig) => emit_signature(&mut b, Some(sig))?,
+                            None if is_first && gemini_3 => {
+                                b.push_literal(",\"thoughtSignature\":");
+                                b.push_json_literal(NO_SIGNATURE)?;
+                            }
+                            None => {}
+                        }
+                        b.push_literal("}");
                     }
                     TurnPartRole::ToolResult {
+                        call_id,
                         tool_name,
                         is_error,
-                        ..
                     } => {
-                        b.push_literal("{\"functionResponse\":{\"name\":");
+                        b.push_literal("{\"functionResponse\":{");
+                        // Gemini 3 pairs a response with its call by ID.
+                        if gemini_3 {
+                            b.push_literal("\"id\":");
+                            b.push_json_string_slot(call_id, call_id_meta(part))?;
+                            b.push_literal(",");
+                        }
+                        b.push_literal("\"name\":");
                         b.push_json_string_slot(
                             tool_name,
                             SlotMeta {

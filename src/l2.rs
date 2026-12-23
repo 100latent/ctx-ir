@@ -468,6 +468,17 @@ impl L2Layout {
         &self.frozen_prefix_digest
     }
 
+    /// The index for the turn after the last one, such that its generated part IDs are new.
+    pub(crate) fn next_turn_index(&self) -> u32 {
+        let index = self
+            .zone5_history_and_deltas
+            .turns()
+            .map(|t| t.turn_index.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        self.lineage.unused_turn_index(index)
+    }
+
     /// The source versions and dependencies recorded so far. Pass a copy as
     /// [`crate::l0::L0ContextInput::lineage`] when recompiling from L0.
     pub fn lineage(&self) -> &Lineage {
@@ -1355,7 +1366,7 @@ pub fn compact_turns_with_sources(
 
     let mut new_entries = Vec::with_capacity(1 + remaining_slice.len());
     new_entries.push(TailEntry::Turn(summary_group));
-    let drop_reasoning = crate::compaction::drops_reasoning(&next.target_model);
+    let drop_reasoning = crate::replay::needs_unchanged_history(&next.target_model);
     for entry in remaining_slice {
         let stripped = match entry {
             TailEntry::Turn(t) if drop_reasoning => {

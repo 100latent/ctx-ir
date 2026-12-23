@@ -6,9 +6,7 @@
 //! [`crate::l2`].
 
 use crate::ifc::{opaque_handle, safe_identifier};
-use crate::l0::{
-    canonicalize_json_value, ContentAtom, L0Error, ProvenanceOrigin, TurnPartNode, TurnPartRole,
-};
+use crate::l0::{canonicalize_json_value, ContentAtom, L0Error, ProvenanceOrigin, TurnPartNode};
 
 /// Injectively escapes XML text content so untrusted data can never break out of
 /// `<retrieved-data ...>...</retrieved-data>` framing. Only `&`, `<` and `>` are escaped:
@@ -117,20 +115,12 @@ pub(crate) fn render_atom_payload(atom: &ContentAtom) -> Result<(String, bool), 
     }
 }
 
-/// The text of a history part as it goes on the wire. Tool results and web, tool or
-/// outside-supplied text are escaped into a `<retrieved-data>` wrapper; the rest goes as is.
+/// The text of a history part as it goes on the wire, escaped into a `<retrieved-data>`
+/// wrapper where [`TurnPartRole::wraps_as_data`](crate::l0::TurnPartRole) says so.
 pub(crate) fn render_turn_part(part: &TurnPartNode) -> Result<String, L0Error> {
     let (payload, _) = render_atom_payload(&part.atom)?;
     let provenance = part.label.provenance;
-    let wrapped = match &part.role {
-        // Signed reasoning is replayed byte-for-byte; wrapping it would break the
-        // provider's signature check. IFC only admits it unredacted (see
-        // `project_turn_group`).
-        TurnPartRole::AssistantReasoning { .. } => false,
-        TurnPartRole::ToolResult { .. } => true,
-        _ => provenance.is_wrapped_data(),
-    };
-    Ok(if wrapped {
+    Ok(if part.role.wraps_as_data(provenance, &part.atom) {
         escape_marked_data(&part.id, provenance, &payload)
     } else {
         payload

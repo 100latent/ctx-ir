@@ -582,12 +582,11 @@ pub enum TurnPartRole {
         is_error: bool,
     },
     /// Model reasoning from an earlier assistant turn, kept so it can be replayed to the
-    /// provider that produced it. The part's atom holds the reasoning text (or, when
-    /// `redacted`, the provider's opaque encrypted payload). Reasoning is signed by the
-    /// provider, so it is never rewritten: it is replayed verbatim to a target whose
-    /// provider equals `origin`, and dropped for any other target or when IFC would
-    /// redact it. Today only Anthropic `thinking` / `redacted_thinking` blocks are
-    /// replayed.
+    /// provider that produced it. The part's atom holds the reasoning text or, when
+    /// `redacted`, the provider's opaque payload. Reasoning is checked by the provider, so
+    /// it is never rewritten: it is replayed verbatim to a target whose provider equals
+    /// `origin`, and dropped for any other target or when IFC would redact it. See
+    /// [`crate::replay`] for the shape each provider uses.
     AssistantReasoning {
         origin: ProviderTarget,
         signature: Option<String>,
@@ -596,6 +595,20 @@ pub enum TurnPartRole {
 }
 
 impl TurnPartRole {
+    /// Whether a part's text is sent inside a `<retrieved-data>` wrapper: tool results,
+    /// and other text from tools or outside. Reasoning goes back exactly as it came. So
+    /// does the assistant's own text, whatever the model had read when it wrote it: the
+    /// wrapper would teach the model to write wrappers, and providers that check their
+    /// reasoning against the conversation reject history that changed.
+    pub(crate) fn wraps_as_data(&self, provenance: ProvenanceOrigin, atom: &ContentAtom) -> bool {
+        match self {
+            Self::ToolResult { .. } => true,
+            Self::AssistantReasoning { .. } => false,
+            Self::AssistantText if matches!(atom, ContentAtom::Text(_)) => false,
+            _ => provenance.is_wrapped_data(),
+        }
+    }
+
     /// True for parts the provider renders on the assistant side.
     pub fn is_assistant(&self) -> bool {
         matches!(
@@ -1139,6 +1152,10 @@ pub fn validate_turn_group_with_seen(
                     receiving_results = false;
                 }
             }
+            // A model may write text or reason between and after parallel calls. That is
+            // still its own message; only the results must not be interrupted.
+            TurnPartRole::AssistantText | TurnPartRole::AssistantReasoning { .. }
+                if !receiving_results => {}
             TurnPartRole::UserText
             | TurnPartRole::AssistantText
             | TurnPartRole::AssistantReasoning { .. } => {
