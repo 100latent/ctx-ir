@@ -1,0 +1,271 @@
+//! Checks an Anthropic Messages API request body.
+
+use super::capabilities::anthropic_model_uses_budget_thinking;
+use crate::l3::L3Error;
+use crate::providers::check::*;
+
+/// Most image blocks one Anthropic request may carry (100 on models with a 200k-token
+/// window; the API rejects more).
+const ANTHROPIC_MAX_IMAGES: usize = 600;
+
+/// Anthropic `image` block: base64 with an allowed `media_type` and data, or an https URL.
+fn validate_anthropic_image(block: &serde_json::Value) -> Result<(), L3Error> {
+    let src = &block["source"];
+    match src["type"].as_str() {
+        Some("base64") => {
+            check_image_mime(
+                src["media_type"].as_str(),
+                &crate::media::WIRE_IMAGE_MIME_TYPES,
+                "Anthropic image",
+            )?;
+            if src["data"].as_str().map_or(true, str::is_empty) {
+                return Err(L3Error::ValidationFailed(
+                    "Anthropic base64 image has no data".into(),
+                ));
+            }
+            Ok(())
+        }
+        Some("url") => check_image_url(src["url"].as_str(), false, "Anthropic image url"),
+        other => Err(L3Error::ValidationFailed(format!(
+            "Anthropic image source type {other:?} is not `base64` or `url`"
+        ))),
+    }
+}
+
+/// Counts Anthropic `cache_control` blocks ONLY at valid top-level provider breakpoint sites:
+/// `tools[*].cache_control`, `system[*].cache_control`, and `messages[*].content[*].cache_control`.
+fn count_anthropic_breakpoint_sites(obj: &serde_json::Map<String, serde_json::Value>) -> usize {
+    let mut count = 0usize;
+    if let Some(serde_json::Value::Array(tools)) = obj.get("tools") {
+        for tool in tools {
+            if tool
+                .as_object()
+                .is_some_and(|m| m.contains_key("cache_control"))
+            {
+                count += 1;
+            }
+        }
+    }
+    if let Some(serde_json::Value::Array(system)) = obj.get("system") {
+        for block in system {
+            if block
+                .as_object()
+                .is_some_and(|m| m.contains_key("cache_control"))
+            {
+                count += 1;
+            }
+        }
+    }
+    if let Some(serde_json::Value::Array(messages)) = obj.get("messages") {
+        for msg in messages {
+            if let Some(serde_json::Value::Array(content)) = msg.get("content") {
+                for block in content {
+                    if block
+                        .as_object()
+                        .is_some_and(|m| m.contains_key("cache_control"))
+                    {
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Checks the parsed request body. `reported_breakpoints` is the lowering's own count.
+pub(crate) fn validate(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    reported_breakpoints: usize,
+) -> Result<(), L3Error> {
+    if !obj.contains_key("model")
+        || !obj.contains_key("max_tokens")
+        || !obj.contains_key("system")
+        || !obj.contains_key("messages")
+    {
+        return Err(L3Error::ValidationFailed(
+            "Anthropic payload missing required top-level fields".into(),
+        ));
+    }
+    if obj
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .map_or(true, Vec::is_empty)
+    {
+        return Err(L3Error::EmptyConversation);
+    }
+    if let Some(thinking) = obj.get("thinking") {
+        match thinking.get("type").and_then(|v| v.as_str()) {
+            Some("adaptive") => {
+                if thinking.get("budget_tokens").is_some() {
+                    return Err(L3Error::ValidationFailed(
+                        "Anthropic adaptive thinking does not take `budget_tokens`".into(),
+                    ));
+                }
+            }
+            Some("disabled") => {}
+            Some("enabled") => {
+                let budget = thinking
+                    .get("budget_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let max_tokens = obj.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                if budget < 1024 {
+                    return Err(L3Error::InvalidGenerationBudget(format!(
+                        "Anthropic thinking.budget_tokens ({budget}) must be at least 1024"
+                    )));
+                }
+                if max_tokens <= budget {
+                    return Err(L3Error::InvalidGenerationBudget(format!(
+                                "Anthropic max_tokens ({max_tokens}) must exceed thinking.budget_tokens ({budget})"
+                            )));
+                }
+            }
+            other => {
+                return Err(L3Error::ValidationFailed(format!(
+                    "Anthropic thinking.type {other:?} is not `adaptive`, `enabled` or `disabled`"
+                )));
+            }
+        }
+    }
+    let thinks = obj
+        .get("thinking")
+        .is_some_and(|t| t["type"].as_str() != Some("disabled"));
+    if thinks
+        && obj
+            .get("temperature")
+            .is_some_and(|t| t.as_f64() != Some(1.0))
+    {
+        return Err(L3Error::ValidationFailed(
+            "Anthropic extended thinking requires temperature to be unset or 1".into(),
+        ));
+    }
+    validate_alternating_roles(
+        obj.get("messages"),
+        "role",
+        "user",
+        "assistant",
+        "Anthropic",
+    )?;
+    // Claude 4.6 and later reject a prefilled assistant message with a 400.
+    let model = obj["model"].as_str().unwrap_or("");
+    let last_role = obj["messages"]
+        .as_array()
+        .and_then(|m| m.last())
+        .and_then(|m| m["role"].as_str());
+    if last_role == Some("assistant") && !anthropic_model_uses_budget_thinking(model) {
+        return Err(L3Error::ValidationFailed(format!(
+                    "Anthropic conversation must end with a user message: '{model}' does not support assistant prefill"
+                )));
+    }
+    let mut image_count = 0usize;
+    for msg in obj["messages"].as_array().into_iter().flatten() {
+        let content = msg
+            .get("content")
+            .and_then(|v| v.as_array())
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| {
+                L3Error::ValidationFailed(
+                    "Anthropic message content must be a non-empty array".into(),
+                )
+            })?;
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        for block in content {
+            let nested = block
+                .get("content")
+                .and_then(|v| v.as_array())
+                .filter(|_| block["type"] == "tool_result");
+            let images = std::iter::once(block)
+                .chain(nested.into_iter().flatten())
+                .filter(|b| b["type"] == "image");
+            for image in images {
+                if role != "user" {
+                    return Err(L3Error::ValidationFailed(
+                        "Anthropic image blocks may only appear in user messages".into(),
+                    ));
+                }
+                validate_anthropic_image(image)?;
+                image_count += 1;
+            }
+            if let Some(nested) = nested {
+                for inner in nested {
+                    match inner["type"].as_str() {
+                                Some("image") => {}
+                                Some("text")
+                                    if inner["text"]
+                                        .as_str()
+                                        .is_some_and(|t| !t.trim().is_empty()) => {}
+                                _ => {
+                                    return Err(L3Error::ValidationFailed(
+                                        "Anthropic tool_result content holds only non-empty text and image blocks".into(),
+                                    ))
+                                }
+                            }
+                }
+            }
+            if block.get("type").and_then(|v| v.as_str()) == Some("tool_use")
+                && !block.get("input").is_some_and(|v| v.is_object())
+            {
+                return Err(L3Error::ValidationFailed(
+                    "Anthropic tool_use `input` must be a JSON object".into(),
+                ));
+            }
+            if block.get("type").and_then(|v| v.as_str()) == Some("text")
+                && block
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map_or(true, |t| t.trim().is_empty())
+            {
+                return Err(L3Error::ValidationFailed(
+                    "Anthropic text content blocks must contain non-whitespace text".into(),
+                ));
+            }
+        }
+    }
+    if image_count > ANTHROPIC_MAX_IMAGES {
+        return Err(L3Error::ValidationFailed(format!(
+            "Anthropic request carries {image_count} images; the limit is {ANTHROPIC_MAX_IMAGES}"
+        )));
+    }
+    let system_ok = match obj.get("system") {
+        Some(serde_json::Value::String(t)) => !t.trim().is_empty(),
+        Some(serde_json::Value::Array(blocks)) => blocks.iter().all(|blk| {
+            blk.get("text")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| !t.trim().is_empty())
+        }),
+        _ => false,
+    };
+    if !system_ok {
+        return Err(L3Error::ValidationFailed(
+            "Anthropic system blocks must contain non-whitespace text".into(),
+        ));
+    }
+    if let Some(tools_val) = obj.get("tools") {
+        let tools = tools_val.as_array().ok_or_else(|| {
+            L3Error::ValidationFailed("Anthropic `tools` must be an array".into())
+        })?;
+        let mut names = Vec::with_capacity(tools.len());
+        for tool in tools {
+            names.push(tool.get("name").and_then(|v| v.as_str()).unwrap_or(""));
+            validate_object_schema(
+                tool.get("input_schema"),
+                "Anthropic input_schema",
+                SchemaTypeCase::Exact,
+            )?;
+        }
+        validate_tool_names(&names, ToolNameRule::Standard, "Anthropic")?;
+    }
+    let bp = count_anthropic_breakpoint_sites(obj);
+    if bp > 4 {
+        return Err(L3Error::ValidationFailed(format!(
+            "Anthropic cache_control count ({bp}) exceeds limit of 4"
+        )));
+    }
+    if bp != reported_breakpoints {
+        return Err(L3Error::ValidationFailed(format!(
+            "Anthropic cache_breakpoints_used ({reported_breakpoints}) != actual ({bp})"
+        )));
+    }
+    Ok(())
+}

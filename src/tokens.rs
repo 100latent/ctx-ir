@@ -48,6 +48,7 @@ impl<T: TokenCounter + ?Sized> TokenCounter for Arc<T> {
 
 /// The tokenizer family a heuristic is tuned for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum TokenizerProfile {
     /// OpenAI `o200k`-family BPE (GPT-4o and later, the o-series, GPT-5 and later).
     OpenAi,
@@ -171,6 +172,7 @@ pub const OPAQUE_MIN_LEN: usize = 12;
 
 /// Deterministic run-based token estimator. See the [module docs](self).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct HeuristicCounter {
     pub params: HeuristicParams,
     name: &'static str,
@@ -366,6 +368,7 @@ impl TokenCounter for HeuristicCounter {
 /// The old estimate: one token per `bytes_per_token` bytes. Kept for comparison and for
 /// callers that relied on it.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct ByteRatioCounter {
     pub bytes_per_token: u32,
 }
@@ -388,6 +391,7 @@ impl TokenCounter for ByteRatioCounter {
 /// Scales another counter's counts, rounding up. Use it to correct an estimator from the
 /// `usage.input_tokens` a provider reports: see [`calibration_permille`].
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ScaledCounter {
     inner: Arc<dyn TokenCounter>,
     permille: u32,
@@ -527,6 +531,17 @@ const UNBILLED_TOP_LEVEL: &[&str] = &[
 /// Fields inside content that are opaque handles, not model-visible text.
 const UNBILLED_NESTED: &[&str] = &["cache_control", "signature", "thoughtSignature"];
 
+/// Fields whose value is JSON the caller or model wrote (tool arguments, results and
+/// schemas). Inside them a key such as `signature` is ordinary, billed content.
+const CALLER_JSON: &[&str] = &[
+    "args",
+    "input",
+    "input_schema",
+    "parameters",
+    "response",
+    "schema",
+];
+
 /// Counts a final provider request body: decoded string values and keys through
 /// `counter`, plus `framing` per request, message and tool. Message arrays are found
 /// under `messages` (Anthropic, OpenAI Chat), `input` (OpenAI Responses) and
@@ -538,7 +553,7 @@ pub fn count_wire_body(counter: &dyn TokenCounter, framing: &WireFraming, body: 
     };
     let mut total = u64::from(framing.per_request);
     let serde_json::Value::Object(top) = &value else {
-        return total + count_value(counter, framing, &value);
+        return total + count_value(counter, framing, &value, false);
     };
     for (key, v) in top {
         if UNBILLED_TOP_LEVEL.contains(&key.as_str()) {
@@ -563,26 +578,38 @@ pub fn count_wire_body(counter: &dyn TokenCounter, framing: &WireFraming, body: 
             _ => {}
         }
         total += counter.count_text(key) + u64::from(framing.per_key);
-        total += count_value(counter, framing, v);
+        total += count_value(counter, framing, v, false);
     }
     total
 }
 
-fn count_value(counter: &dyn TokenCounter, framing: &WireFraming, v: &serde_json::Value) -> u64 {
+/// `caller_json` is true inside a [`CALLER_JSON`] field, where every key is counted.
+fn count_value(
+    counter: &dyn TokenCounter,
+    framing: &WireFraming,
+    v: &serde_json::Value,
+    caller_json: bool,
+) -> u64 {
     match v {
         serde_json::Value::Null | serde_json::Value::Bool(_) => 1,
         serde_json::Value::Number(n) => counter.count_text(&n.to_string()).max(1),
         serde_json::Value::String(s) => counter.count_text(s),
-        serde_json::Value::Array(items) => {
-            items.iter().map(|i| count_value(counter, framing, i)).sum()
-        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|i| count_value(counter, framing, i, caller_json))
+            .sum(),
         serde_json::Value::Object(map) => map
             .iter()
-            .filter(|(k, _)| !UNBILLED_NESTED.contains(&k.as_str()))
+            .filter(|(k, _)| caller_json || !UNBILLED_NESTED.contains(&k.as_str()))
             .map(|(k, v)| {
                 counter.count_text(k)
                     + u64::from(framing.per_key)
-                    + count_value(counter, framing, v)
+                    + count_value(
+                        counter,
+                        framing,
+                        v,
+                        caller_json || CALLER_JSON.contains(&k.as_str()),
+                    )
             })
             .sum(),
     }

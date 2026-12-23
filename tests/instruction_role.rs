@@ -35,6 +35,7 @@ fn model_for(provider: ProviderTarget) -> &'static str {
         ProviderTarget::Anthropic => "claude-sonnet-5-5",
         ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => "glm-5.3-flash",
         ProviderTarget::Gemini => "gemini-4-neon",
+        _ => unreachable!("no such provider in these tests"),
     }
 }
 

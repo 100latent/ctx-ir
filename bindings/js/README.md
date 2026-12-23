@@ -46,8 +46,8 @@ const second = first.layout.append(
 - **Long conversations:** when `append` throws a `CtxIrError` whose `kind` is `"budget"`,
   call `layout.compact(turns, summaryId, summary)` and append again.
 - **Storage:** `layout.toJson()` and `Layout.fromJson(text)`.
-- **Diagnostics:** `first.receipt` says what was kept, redacted and dropped;
-  `explainCache(first.cache, second.cache)` says why a prompt cache stopped hitting.
+- **Diagnostics:** every result has a `receipt`; the first one says what was
+  kept, redacted and dropped. `explainCache(first.cache, second.cache)` says why a prompt cache stopped hitting.
 - **Token counts** are estimates that lean high. Correct them from billing with
   `calibrationPermille`. Custom tokenizers are only available from Rust.
 

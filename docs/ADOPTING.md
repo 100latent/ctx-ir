@@ -54,6 +54,9 @@ Rules of thumb:
 - If a tool can return text an outsider controls (web fetch, search, email, tickets), label
   its results `external_web`. With `ImportLabels::with_tool_label` you can do this per tool
   when importing.
+- When policy refuses an older history turn (for example web content under
+  `NoExternalContent`), that turn and everything before it are left out and listed in the
+  receipt. If it refuses the newest turn, the compile fails.
 - Turn on `irreversible_actions` for any attempt that can spend money, send messages or
   change data. That is what makes web content get redacted.
 - `TurnGroup::aggregated_label` is a *floor*: every part in the group is judged at least
@@ -117,11 +120,42 @@ nor their URL reach the request.
 
 ## Agent loops
 
-Compile the full input once, then add each new turn with `l2::append_delta`, and lower
-with `l3::compile_l2_to_l3_checked`. `append_delta` applies IFC to the new turn, leaves
-Zones 0-4 byte-identical (its `KeptPrefixReport` proves it) and fails if the budget would
-be exceeded. When history gets long, `l2::compact_turns` replaces the oldest turns with a
-summary you supply; the summary inherits the taint of what it replaces.
+`session::Session` holds the context of one loop:
+
+```rust,ignore
+let (mut session, request, receipt) = Session::start(&input, oracle)?;
+loop {
+    let reply = send(&request.wire_body)?;            // your HTTP client
+    let output = run_tool(&reply)?;
+    let turn = session
+        .next_turn()
+        .tool_call(&reply.call_id, &reply.tool, reply.arguments)
+        .tool_result(&reply.call_id, &reply.tool, output, false)
+        .build();
+    session.append(turn, vec![])?;
+    (request, step_receipt) = session.render()?;
+}
+```
+
+- `append` applies IFC to the new turn, leaves Zones 0-4 byte-identical (its
+  `KeptPrefixReport` proves it) and fails if the budget would be exceeded.
+- `compact` replaces the oldest turns with a summary you supply. The summary inherits the
+  taint of what it replaces. A reconciled fact replaces the earlier version with the same
+  fact or unit ID, unless that version is more trusted.
+- `render` lowers, validates and measures the request. Call it only when the model should
+  answer next: a conversation that ends with an assistant message is refused for Claude
+  4.6 and later. Its `StepReceipt` records the size, the taint and what the provider's
+  prompt cache can reuse from the request before.
+
+When the conversation no longer fits, `append` or `render` returns an error whose
+`budget_shortfall()` is `Some`, with the tokens needed and available. Compact and try
+again. Every other error is a failure to report. A step that fails leaves the session as
+it was, so a turn that failed to append has to be appended again after compacting.
+
+`session.layout()` is what to store between turns, and `Session::from_layout` resumes from
+it. The functions underneath (`l2::append_delta`, `l2::compact_turns`,
+`l3::compile_l2_to_l3_checked`) take and return layouts if you would rather manage them
+yourself.
 
 See `examples/agent_loop.rs`.
 
@@ -169,7 +203,29 @@ profile is held to at least 1.2x `o200k` on every sample. To tighten the estimat
 `compile_to_l3` uses it to recompile (up to `MAX_BUDGET_RETRIES` times) when the estimate
 was low. `tokens::ByteRatioCounter` keeps the old 4-bytes-per-token estimate.
 
-`max_output_tokens` and `thinking_budget` are reserved before anything else is admitted.
+`max_output_tokens` and the reasoning reserve (below) are set aside before anything else is
+admitted. The request's output limit is their sum on every provider, because providers
+count reasoning against it.
+
+## Reasoning
+
+`TargetModelSpec::reasoning` says how much the model should reason:
+
+| Setting | Builder | Reserved for reasoning |
+|---|---|---|
+| `Reasoning::ProviderDefault` | (default) | nothing |
+| `Reasoning::Off` | `reasoning_mode(Reasoning::Off)` | nothing |
+| `Reasoning::Effort(level)` | `reasoning_effort(level)` | 1,024 (minimal) to 65,536 (max) tokens |
+| `Reasoning::Budget(tokens)` | `thinking_budget(tokens)` | the budget |
+
+ctx-ir maps the setting to the field each model takes. A setting the model has no
+equivalent for, such as turning reasoning off on a model that always reasons, fails with
+`L3Error::UnsupportedReasoning` instead of being dropped or changed. What each model
+accepts is in `TargetCapabilities::{effort_levels, can_disable_reasoning}`; override those
+for a model ctx-ir has wrong.
+
+`ProviderDefault` reserves nothing, but many current models reason by default and count it
+against the output limit. Set an effort, or a larger `max_output_tokens`, for those.
 
 ## Receipts and cache diagnostics
 
@@ -196,7 +252,8 @@ rewritten history entry) and how much is still reusable. Appending turns with
 `append_delta` always preserves the prefix; recompiling from L0 preserves it only when
 nothing ahead of the new turn changed. Providers add their own rules (minimum cacheable
 length, breakpoints, expiry), so a preserved prefix is required for a hit, not a promise
-of one. For an `append_delta` layout, use `CacheFingerprint::of(&layout)`.
+of one. A `Session` makes this comparison for you (`StepReceipt::cache_change`); for a
+layout you manage yourself, use `CacheFingerprint::of(&layout)`.
 
 ## Cache profiles and target capabilities
 
@@ -212,7 +269,10 @@ is a useful baseline when measuring cache hit rates. Set one with
 `TargetCapabilities::for_target` holds the provider facts the planner needs: how many
 explicit breakpoints (Anthropic: 4, one kept for the rolling history breakpoint), the
 lookback window, the minimum cacheable prompt length per model, and whether the request
-takes a routing key. Override any field if a provider changes it.
+takes a routing key. If a provider changes a limit, or an OpenAI-compatible server lacks a
+feature, change the field and set the result with `ContextBuilder::capabilities` (stored as
+`TargetModelSpec::capabilities`). Lowering, the cache plan and the receipt then all use it.
+`validate_wire_artifact` still holds Anthropic requests to 4 breakpoints.
 
 `cache::plan_cache` combines the two into a `CachePlan`, which is also in every
 receipt (`receipt.cache_plan`). It keeps two digests apart: `content_digest` changes
@@ -281,6 +341,14 @@ The opening turn is a trusted user message sent only when there is no conversati
 including when budgeting dropped all of it. Its tokens are always counted in the fixed
 overhead.
 
+## Sending or storing a request
+
+`L3WireArtifact` holds the request and the data to audit it: the envelope, the decoded
+segments and where each one came from. To pass on only what is sent, use
+`artifact.request()` or `into_request()`, which give a `WireRequest` (provider, body,
+digest). Bodies and segments serialize as text. Artifacts stored by earlier versions, which
+wrote them as arrays of numbers, still load.
+
 ## Persisting plans and layouts
 
 `L1Plan` and `L2Layout` serialize with serde, so a long-running agent can store its layout
@@ -288,7 +356,8 @@ between turns. Their fields are private: the only ways to get one are the compil
 deserialization. Every stage re-checks what it is given (`L1Plan::verify`,
 `L2Layout::verify`): redacted content must still be in redacted form, tool definitions and
 system zones must be trusted, the policy must match its digest, the prefix must match its
-digest, and the attempt taint must cover every label.
+digest, each history entry must match the source it was rendered from, and the attempt
+taint must cover every label.
 
 These checks catch accidental or partial edits. They do not authenticate: someone who can
 rewrite a stored layout wholesale can make it consistent. Keep stored layouts where you
@@ -319,6 +388,11 @@ ctx-ir alongside, and compare:
 Switch when the comparison holds up, starting with one consumer.
 
 ## Stability
+
+Most public structs and enums are `#[non_exhaustive]`, so a new field or variant does not
+break you. Build inputs with `ContextBuilder`, or with a constructor (`SourceUnit::new`,
+`TurnGroup::new`, `L0ContextInput::new` and so on) and then set the fields you need. Give a
+`match` on one of the enums a `_` arm.
 
 `tests/golden/` holds the exact request each provider lowering produces for one
 representative input. A change to those files changes the bytes every caller sends, which

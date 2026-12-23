@@ -9,8 +9,9 @@ use ctx_ir::{
         InstructionRole, L0ContextInput, PriorityTier, ProvenanceOrigin, ProviderTarget,
         SecurityLabel, TurnGroup,
     },
-    l2::TailDeltaInput,
     profile::ContextProfile,
+    reasoning::{Reasoning, ReasoningEffort},
+    TailDeltaInput,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -35,7 +36,7 @@ pub(crate) struct ContextSpec {
     #[serde(default)]
     max_output_tokens: Option<u32>,
     #[serde(default)]
-    thinking_budget: Option<u32>,
+    reasoning: Option<ReasoningSpec>,
     #[serde(default)]
     irreversible_actions: Option<bool>,
     /// Disclosure tier of everything added without an explicit label.
@@ -63,6 +64,25 @@ pub(crate) struct ContextSpec {
     units: Vec<UnitOp>,
     #[serde(default)]
     history: Vec<HistoryOp>,
+}
+
+/// `"Off"`, `"ProviderDefault"`, an effort level such as `"High"`, or a token budget.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReasoningSpec {
+    Budget(u32),
+    Effort(ReasoningEffort),
+    Mode(Reasoning),
+}
+
+impl From<ReasoningSpec> for Reasoning {
+    fn from(spec: ReasoningSpec) -> Self {
+        match spec {
+            ReasoningSpec::Budget(tokens) => Self::Budget(tokens),
+            ReasoningSpec::Effort(effort) => Self::Effort(effort),
+            ReasoningSpec::Mode(mode) => mode,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -198,24 +218,17 @@ pub(crate) struct FactSpec {
 
 impl FactSpec {
     pub(crate) fn into_block(self) -> FactBlock {
-        FactBlock {
-            fact_id: self.id,
-            statement: self.statement,
-            status: self.status,
-            standing_score_bp: None,
-            metadata: serde_json::json!({}),
-        }
+        FactBlock::new(self.id, self.statement, self.status)
     }
 }
 
 impl DeltaSpec {
     pub(crate) fn into_input(self) -> Result<TailDeltaInput, BindingError> {
-        Ok(TailDeltaInput {
-            display_name: self.id.clone(),
-            delta_id: self.id,
-            label: label(self.label)?,
-            atom: self.content.into_atom()?,
-        })
+        Ok(TailDeltaInput::new(
+            self.id,
+            label(self.label)?,
+            self.content.into_atom()?,
+        ))
     }
 }
 
@@ -268,9 +281,8 @@ pub(crate) fn label(spec: Value) -> Result<SecurityLabel, BindingError> {
 /// Policy fields the bindings support. A new `AttemptPolicy` field is refused until it is
 /// added here: some rules only protect a caller who can also reach the method that enforces
 /// them, so passing one through unexposed would give false safety.
-const POLICY_FIELDS: [&str; 5] = [
+const POLICY_FIELDS: [&str; 4] = [
     "irreversible_actions",
-    "risk_level",
     "disclosure_caveats",
     "blind_evaluation",
     "hired_delegation",
@@ -403,7 +415,6 @@ impl ContextSpec {
             context_window => context_window,
             budget => budget,
             max_output_tokens => max_output_tokens,
-            thinking_budget => thinking_budget,
             irreversible_actions => irreversible_actions,
             disclosure => disclosure,
             instruction_role => instruction_role,
@@ -411,6 +422,9 @@ impl ContextSpec {
             temperature => temperature,
             top_p => top_p,
             stop_sequences => stop_sequences,
+        }
+        if let Some(reasoning) = self.reasoning {
+            b = b.reasoning_mode(reasoning.into());
         }
         if let Some(profile) = self.context_profile {
             b = b.context_profile(match profile.as_str() {

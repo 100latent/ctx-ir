@@ -1,0 +1,110 @@
+//! Checks a Gemini `generateContent` request.
+
+use crate::l3::{L3Error, L3WireArtifact};
+use crate::providers::check::*;
+
+/// Gemini's limit on a request that carries inline data.
+const GEMINI_MAX_INLINE_REQUEST_BYTES: usize = 20_000_000;
+
+/// Gemini caps the whole request at 20 MB when images go inline.
+pub(crate) fn validate_size(artifact: &L3WireArtifact) -> Result<(), L3Error> {
+    if !artifact.media_slots.is_empty()
+        && artifact.wire_body.len() > GEMINI_MAX_INLINE_REQUEST_BYTES
+    {
+        return Err(L3Error::ValidationFailed(format!(
+            "Gemini request with inline images is {} bytes; the limit is {GEMINI_MAX_INLINE_REQUEST_BYTES}",
+            artifact.wire_body.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Checks the parsed request body.
+pub(crate) fn validate(obj: &serde_json::Map<String, serde_json::Value>) -> Result<(), L3Error> {
+    if !obj.contains_key("systemInstruction")
+        || !obj.contains_key("contents")
+        || !obj.contains_key("generationConfig")
+    {
+        return Err(L3Error::ValidationFailed(
+            "Gemini GenerateContent payload missing required top-level fields".into(),
+        ));
+    }
+    if obj
+        .get("contents")
+        .and_then(|v| v.as_array())
+        .map_or(true, Vec::is_empty)
+    {
+        return Err(L3Error::EmptyConversation);
+    }
+    validate_alternating_roles(obj.get("contents"), "role", "user", "model", "Gemini")?;
+    for content in obj["contents"].as_array().into_iter().flatten() {
+        let parts = content
+            .get("parts")
+            .and_then(|v| v.as_array())
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                L3Error::ValidationFailed(
+                    "Gemini content entries must have non-empty `parts`".into(),
+                )
+            })?;
+        for part in parts {
+            let image = part.get("inlineData").or_else(|| part.get("fileData"));
+            let Some(image) = image else { continue };
+            if content["role"] != "user" {
+                return Err(L3Error::ValidationFailed(
+                    "Gemini image parts may only appear in user contents".into(),
+                ));
+            }
+            check_image_mime(
+                image["mimeType"].as_str(),
+                &[
+                    "image/png",
+                    "image/jpeg",
+                    "image/webp",
+                    "image/heic",
+                    "image/heif",
+                ],
+                "Gemini image part",
+            )?;
+            let payload = if part.get("inlineData").is_some() {
+                image["data"].as_str()
+            } else {
+                image["fileUri"].as_str()
+            };
+            if payload.map_or(true, str::is_empty) {
+                return Err(L3Error::ValidationFailed(
+                    "Gemini image part has no data or fileUri".into(),
+                ));
+            }
+        }
+    }
+    if let Some(tools_val) = obj.get("tools") {
+        let tools = tools_val
+            .as_array()
+            .ok_or_else(|| L3Error::ValidationFailed("Gemini `tools` must be an array".into()))?;
+        let mut names = Vec::new();
+        for tool in tools {
+            let decls = match tool.get("functionDeclarations") {
+                None => None,
+                Some(serde_json::Value::Array(d)) => Some(d),
+                Some(_) => {
+                    return Err(L3Error::ValidationFailed(
+                        "Gemini `functionDeclarations` must be an array".into(),
+                    ))
+                }
+            };
+            for decl in decls.into_iter().flatten() {
+                names.push(decl.get("name").and_then(|v| v.as_str()).unwrap_or(""));
+                if let Some(params) = decl.get("parameters") {
+                    validate_object_schema(
+                        Some(params),
+                        "Gemini function parameters",
+                        SchemaTypeCase::Insensitive,
+                    )?;
+                }
+            }
+        }
+        validate_tool_names(&names, ToolNameRule::Gemini, "Gemini")?;
+    }
+    Ok(())
+}

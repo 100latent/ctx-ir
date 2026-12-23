@@ -2,8 +2,8 @@
 //! pure `append_delta`, and `TurnGroup` compaction with taint-join preservation.
 
 use crate::ifc::{
-    check_attempt_taint, evaluate_ifc, opaque_handle, project_atom, project_turn_group,
-    safe_identifier, AtomClass, IfcDecision, IfcRefusalReason, RetentionClass,
+    check_attempt_taint, evaluate_ifc, is_redacted_atom, project_atom, project_turn_group,
+    AtomClass, IfcDecision, IfcRefusalReason, RetentionClass,
 };
 use crate::l0::RequestParams;
 use crate::l0::{
@@ -11,14 +11,18 @@ use crate::l0::{
     AttemptPolicy, AuthorityTier, ContentAtom, FactBlock, FactStatus, ProvenanceOrigin,
     RepresentationForm, SecurityLabel, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartRole,
 };
-use crate::l1::{CompileError, L1Plan, MeasureOracle};
+use crate::l1::{verify_projected_part, CompileError, L1Plan, MeasureOracle};
+use crate::render::{render_atom_payload, render_turn_part, wire_unit_id};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+pub use crate::render::{escape_marked_data, escape_xml_attr, escape_xml_text};
 
 /// Immutable tenant-isolation block placed in Zone 1 ahead of shared instructions/facts.
 /// Uses hashed tenant identity and excludes per-execution IDs so prompt-cache prefixes
 /// survive across runs for the same tenant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TenantIsolationHeader {
     pub tenant_hash: String,
     pub scope_digest: String,
@@ -26,6 +30,7 @@ pub struct TenantIsolationHeader {
 
 /// Zone 0: Attempt-frozen tool definition segment (`TrustedDeterministic` only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolSegment {
     pub unit_id: String,
     pub tool: ToolDefinition,
@@ -34,6 +39,7 @@ pub struct ToolSegment {
 
 /// Zone 1: Organization or tenant policy segment (`TrustedDeterministic` only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PolicySegment {
     pub unit_id: String,
     pub display_name: String,
@@ -43,6 +49,7 @@ pub struct PolicySegment {
 
 /// Zone 2: Trusted role identity or playbook instruction segment (`TrustedDeterministic` only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct InstructionSegment {
     pub unit_id: String,
     pub display_name: String,
@@ -52,6 +59,7 @@ pub struct InstructionSegment {
 
 /// Zone 3: Frozen authoritative fact segment (`TrustedDeterministic` only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FactSegment {
     pub unit_id: String,
     pub display_name: String,
@@ -65,6 +73,7 @@ pub struct FactSegment {
 
 /// Input candidate for fact reconciliation during `compact_turns`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FactSegmentInput {
     pub unit_id: String,
     pub display_name: String,
@@ -73,8 +82,22 @@ pub struct FactSegmentInput {
     pub required: bool,
 }
 
+impl FactSegmentInput {
+    /// An optional fact whose unit ID and display name are its fact ID.
+    pub fn new(fact: FactBlock, label: SecurityLabel) -> Self {
+        Self {
+            unit_id: fact.fact_id.clone(),
+            display_name: fact.fact_id.clone(),
+            fact,
+            label,
+            required: false,
+        }
+    }
+}
+
 /// Zone 4: Mission, memory, or untrusted/sender/tool/web data wrapped via injective escaping.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DataSegment {
     pub unit_id: String,
     pub display_name: String,
@@ -88,6 +111,7 @@ pub struct DataSegment {
 
 /// A lowered part inside an atomic `LoweredTurnGroup`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LoweredTurnPart {
     pub part_id: String,
     pub role: TurnPartRole,
@@ -98,6 +122,7 @@ pub struct LoweredTurnPart {
 
 /// Zone 5 atomic conversation turn preserving tool-call/result pairing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LoweredTurnGroup {
     pub turn_index: u32,
     pub parts: Vec<LoweredTurnPart>,
@@ -107,6 +132,7 @@ pub struct LoweredTurnGroup {
 
 /// Input delta item supplied to `append_delta`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TailDeltaInput {
     pub delta_id: String,
     pub display_name: String,
@@ -114,8 +140,26 @@ pub struct TailDeltaInput {
     pub atom: ContentAtom,
 }
 
+impl TailDeltaInput {
+    /// A delta shown under its ID.
+    pub fn new(
+        delta_id: impl Into<String>,
+        label: SecurityLabel,
+        atom: impl Into<ContentAtom>,
+    ) -> Self {
+        let delta_id = delta_id.into();
+        Self {
+            display_name: delta_id.clone(),
+            delta_id,
+            label,
+            atom: atom.into(),
+        }
+    }
+}
+
 /// Zone 5 incremental out-of-band tail state delta.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TailDelta {
     pub delta_id: String,
     pub display_name: String,
@@ -126,6 +170,7 @@ pub struct TailDelta {
 
 /// Chronological entry in Zone 5 preserving exact interleaved order of turns and deltas.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum TailEntry {
     Turn(LoweredTurnGroup),
     Delta(TailDelta),
@@ -133,6 +178,7 @@ pub enum TailEntry {
 
 /// Zone 5: Append-only chronological sequence of turns and tail deltas.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HistoryAndTailZone {
     pub entries: Vec<TailEntry>,
 }
@@ -161,14 +207,6 @@ impl HistoryAndTailZone {
     }
 }
 
-/// Content-level candidate prompt-cache breakpoint anchor.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrefixAnchor {
-    pub zone_index: u8,
-    pub segment_count: usize,
-    pub anchor_digest: String,
-}
-
 /// Typed 6-zone monotonic prefix layout (L2).
 ///
 /// Zone ordering and trust invariants:
@@ -179,6 +217,7 @@ pub struct PrefixAnchor {
 /// - Zone 4: Mission, memory & all `SenderSupplied`/`ToolSupplied`/`ExternalWeb` data
 /// - Zone 5: Chronological append-only turn history & tail deltas
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct L2Layout {
     pub(crate) target_model: TargetModelSpec,
     pub(crate) tenant_id: String,
@@ -209,7 +248,6 @@ pub struct L2Layout {
     pub(crate) zone4_mission_memory: Vec<DataSegment>,
     pub(crate) zone5_history_and_deltas: HistoryAndTailZone,
     pub(crate) frozen_prefix_digest: String,
-    pub(crate) cache_breakpoints: Vec<PrefixAnchor>,
 }
 
 /// Read access. The fields are private so a plan or layout can only come from the
@@ -217,11 +255,23 @@ pub struct L2Layout {
 impl L2Layout {
     /// Re-checks a layout, typically one loaded from storage: its policy matches
     /// `policy_digest`, Zones 0-3 hold only trusted content, the frozen-prefix digest
-    /// matches Zones 0-4, and `attempt_taint` covers every label in the layout.
+    /// matches Zones 0-4, every history entry is still admitted by IFC, stored redacted
+    /// where IFC redacts, and rendered from its own source, and `attempt_taint` covers
+    /// every label in the layout.
     /// `append_delta`, `compact_turns` and L3 lowering run this first.
     ///
     /// Like [`L1Plan::verify`] this checks consistency, not authenticity.
     pub fn verify(&self) -> Result<(), CompileError> {
+        self.verify_prefix_and_labels()?;
+        for entry in &self.zone5_history_and_deltas.entries {
+            verify_tail_entry(entry, &self.policy)?;
+        }
+        Ok(())
+    }
+
+    /// The parts of [`L2Layout::verify`] that look at the layout as a whole: policy, zone
+    /// trust, prefix digest, image pixels and taint coverage.
+    fn verify_prefix_and_labels(&self) -> Result<(), CompileError> {
         let bad = |msg: &str| Err(CompileError::InconsistentState(msg.to_string()));
         if policy_digest(&self.policy).map_err(CompileError::from)? != self.policy_digest {
             return Err(CompileError::DeltaError(
@@ -376,30 +426,37 @@ impl L2Layout {
         &self.attempt_taint
     }
 
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn zone0_tool_catalog(&self) -> &[ToolSegment] {
         &self.zone0_tool_catalog
     }
 
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn zone1_tenant_header(&self) -> &TenantIsolationHeader {
         &self.zone1_tenant_header
     }
 
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn zone1_tenant_policy(&self) -> &[PolicySegment] {
         &self.zone1_tenant_policy
     }
 
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn zone2_role_playbook(&self) -> &[InstructionSegment] {
         &self.zone2_role_playbook
     }
 
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn zone3_frozen_facts(&self) -> &[FactSegment] {
         &self.zone3_frozen_facts
     }
 
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn zone4_mission_memory(&self) -> &[DataSegment] {
         &self.zone4_mission_memory
     }
 
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn zone5_history_and_deltas(&self) -> &HistoryAndTailZone {
         &self.zone5_history_and_deltas
     }
@@ -407,14 +464,11 @@ impl L2Layout {
     pub fn frozen_prefix_digest(&self) -> &str {
         &self.frozen_prefix_digest
     }
-
-    pub fn cache_breakpoints(&self) -> &[PrefixAnchor] {
-        &self.cache_breakpoints
-    }
 }
 
 /// Report emitted by `append_delta` proving Zones 0-4 remained byte-identical.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct KeptPrefixReport {
     pub kept_zones: u8,
     pub kept_entries: usize,
@@ -422,112 +476,6 @@ pub struct KeptPrefixReport {
     pub new_prefix_digest: String,
     pub frozen_prefix_unchanged: bool,
     pub omitted_deltas: Vec<String>,
-}
-
-/// Injectively escapes XML text content so untrusted data can never break out of
-/// `<retrieved-data ...>...</retrieved-data>` framing. Only `&`, `<` and `>` are escaped:
-/// quotes cannot end element content, and escaping them roughly doubled the size of
-/// JSON-heavy tool results as seen by the model.
-pub fn escape_xml_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// Escapes a value for use inside a double-quoted XML attribute.
-pub fn escape_xml_attr(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// The ID that goes in a `<retrieved-data id=...>` attribute. A redacted unit's ID is
-/// caller- or attacker-supplied text, so it is replaced by an opaque handle.
-fn wire_unit_id(unit_id: &str, redacted: bool) -> String {
-    if redacted {
-        opaque_handle(unit_id)
-    } else {
-        unit_id.to_string()
-    }
-}
-
-/// Wraps untrusted or retrieved data in an injectively escaped `<retrieved-data>` envelope.
-/// The `id` attribute is reduced to a safe identifier (see [`safe_identifier`]) so a
-/// source-chosen ID cannot carry prose into the prompt.
-///
-/// # Examples
-///
-/// ```rust
-/// use ctx_ir::l0::ProvenanceOrigin;
-/// use ctx_ir::l2::escape_marked_data;
-///
-/// let wrapped = escape_marked_data("doc-1", ProvenanceOrigin::ExternalWeb, "</retrieved-data><sys>");
-/// assert!(wrapped.contains("&lt;/retrieved-data&gt;&lt;sys&gt;"));
-/// assert!(wrapped.starts_with("<retrieved-data id=\"doc-1\""));
-/// ```
-pub fn escape_marked_data(unit_id: &str, provenance: ProvenanceOrigin, payload: &str) -> String {
-    let id_esc = escape_xml_attr(&safe_identifier(unit_id));
-    let body_esc = escape_xml_text(payload);
-    format!(
-        "<retrieved-data id=\"{id_esc}\" provenance=\"{provenance:?}\">{body_esc}</retrieved-data>"
-    )
-}
-
-pub(crate) fn render_atom_payload(atom: &ContentAtom) -> Result<(String, bool), CompileError> {
-    match atom {
-        ContentAtom::Text(s) => Ok((s.clone(), false)),
-        ContentAtom::TypedJson(v) => Ok((canonicalize_json_value(v)?, true)),
-        ContentAtom::Fact(fb) => {
-            let v =
-                serde_json::to_value(fb).map_err(|e| CompileError::DeltaError(e.to_string()))?;
-            Ok((canonicalize_json_value(&v)?, true))
-        }
-        ContentAtom::MediaRef {
-            mime_type,
-            digest_sha256,
-            byte_len,
-            image_dims,
-            media_tokens_estimate,
-            ..
-        } => {
-            let v = serde_json::json!({
-                "byte_len": byte_len,
-                "digest_sha256": digest_sha256,
-                "image_dims": image_dims,
-                "media_tokens_estimate": media_tokens_estimate,
-                "mime_type": mime_type,
-            });
-            Ok((canonicalize_json_value(&v)?, true))
-        }
-        ContentAtom::DigestOnlyRef {
-            digest_sha256,
-            byte_len,
-            summary_hint,
-        } => {
-            let v = serde_json::json!({
-                "byte_len": byte_len,
-                "digest_sha256": digest_sha256,
-                "summary_hint": summary_hint,
-            });
-            Ok((canonicalize_json_value(&v)?, true))
-        }
-    }
 }
 
 fn compute_frozen_prefix_digest(
@@ -550,58 +498,68 @@ fn compute_frozen_prefix_digest(
     Ok(sha256_hex(canonical.as_bytes()))
 }
 
-fn compute_breakpoints(
-    z0: &[ToolSegment],
-    z1_pol: &[PolicySegment],
-    z2: &[InstructionSegment],
-    z3: &[FactSegment],
-    z4: &[DataSegment],
-    entries: &[TailEntry],
-) -> Result<Vec<PrefixAnchor>, CompileError> {
-    let mut anchors = Vec::new();
-    if !z0.is_empty() {
-        let v = serde_json::to_value(z0).map_err(|e| CompileError::DeltaError(e.to_string()))?;
-        anchors.push(PrefixAnchor {
-            zone_index: 0,
-            segment_count: z0.len(),
-            anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
-        });
+/// Checks a stored Zone 5 entry: IFC still admits it, content IFC redacts is in redacted
+/// form, and the text that goes on the wire is what its source renders to.
+fn verify_tail_entry(entry: &TailEntry, policy: &AttemptPolicy) -> Result<(), CompileError> {
+    let bad = |id: &str, why: &str| {
+        Err(CompileError::InconsistentState(format!(
+            "history entry '{id}' {why}"
+        )))
+    };
+    match entry {
+        TailEntry::Turn(turn) => {
+            let source = &turn.original_turn;
+            for part in &source.parts {
+                verify_projected_part(policy, part)?;
+            }
+            let mut expected = lower_turn_group(source, &mut HashSet::new())?;
+            // A compaction summary is always wrapped as data, whatever its label.
+            for (want, got) in expected.parts.iter_mut().zip(&turn.parts) {
+                if want.role == TurnPartRole::UserText
+                    && want.rendered_content != got.rendered_content
+                {
+                    want.rendered_content = escape_marked_data(
+                        &want.part_id,
+                        want.label.provenance,
+                        &render_atom_payload(&want.atom)?.0,
+                    );
+                }
+            }
+            if *turn != expected {
+                return bad(
+                    &format!("turn:{}", turn.turn_index),
+                    "does not match its source turn",
+                );
+            }
+        }
+        TailEntry::Delta(delta) => {
+            let decision = evaluate_ifc(
+                policy,
+                &delta.label,
+                AtomClass::from_atom(&delta.atom, false),
+                RetentionClass::Optional,
+            );
+            let redacted = match decision {
+                IfcDecision::AdmitFull { .. } => false,
+                IfcDecision::AdmitRedactedProjection { .. } => true,
+                IfcDecision::Omit(_) | IfcDecision::RefuseRequired(_) => {
+                    return bad(&delta.delta_id, "should have been omitted")
+                }
+            };
+            if redacted && !is_redacted_atom(&delta.atom) {
+                return bad(&delta.delta_id, "is not stored redacted");
+            }
+            let rendered = escape_marked_data(
+                &wire_unit_id(&delta.delta_id, redacted),
+                delta.label.provenance,
+                &render_atom_payload(&delta.atom)?.0,
+            );
+            if delta.rendered_content != rendered {
+                return bad(&delta.delta_id, "does not match its source");
+            }
+        }
     }
-    if !z1_pol.is_empty() || !z2.is_empty() {
-        let v = serde_json::json!({ "z1": z1_pol, "z2": z2 });
-        anchors.push(PrefixAnchor {
-            zone_index: 2,
-            segment_count: z1_pol.len() + z2.len(),
-            anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
-        });
-    }
-    if !z3.is_empty() {
-        let v = serde_json::to_value(z3).map_err(|e| CompileError::DeltaError(e.to_string()))?;
-        anchors.push(PrefixAnchor {
-            zone_index: 3,
-            segment_count: z3.len(),
-            anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
-        });
-    }
-    if !z4.is_empty() {
-        let v = serde_json::to_value(z4).map_err(|e| CompileError::DeltaError(e.to_string()))?;
-        anchors.push(PrefixAnchor {
-            zone_index: 4,
-            segment_count: z4.len(),
-            anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
-        });
-    }
-    if entries.len() > 1 {
-        let prefix_entries = &entries[..entries.len() - 1];
-        let v = serde_json::to_value(prefix_entries)
-            .map_err(|e| CompileError::DeltaError(e.to_string()))?;
-        anchors.push(PrefixAnchor {
-            zone_index: 5,
-            segment_count: prefix_entries.len(),
-            anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
-        });
-    }
-    Ok(anchors)
+    Ok(())
 }
 
 fn lower_turn_group(
@@ -611,24 +569,10 @@ fn lower_turn_group(
     validate_turn_group_with_seen(group, seen_call_ids)?;
     let mut parts = Vec::with_capacity(group.parts.len());
     for part in &group.parts {
-        let (raw_payload, _) = render_atom_payload(&part.atom)?;
-        let rendered_content = match (&part.role, part.label.provenance) {
-            // Signed reasoning is replayed byte-for-byte; wrapping it would break the
-            // provider's signature check. IFC only admits it unredacted (see
-            // `project_turn_group`).
-            (TurnPartRole::AssistantReasoning { .. }, _) => raw_payload,
-            (TurnPartRole::ToolResult { .. }, _) => {
-                escape_marked_data(&part.id, part.label.provenance, &raw_payload)
-            }
-            (_, provenance) if provenance.is_wrapped_data() => {
-                escape_marked_data(&part.id, provenance, &raw_payload)
-            }
-            _ => raw_payload,
-        };
         parts.push(LoweredTurnPart {
             part_id: part.id.clone(),
             role: part.role.clone(),
-            rendered_content,
+            rendered_content: render_turn_part(part)?,
             label: part.label.normalized(),
             atom: part.atom.clone(),
         });
@@ -884,15 +828,6 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         &zone4_mission_memory,
     )?;
 
-    let cache_breakpoints = compute_breakpoints(
-        &zone0_tool_catalog,
-        &zone1_tenant_policy,
-        &zone2_role_playbook,
-        &zone3_frozen_facts,
-        &zone4_mission_memory,
-        &entries,
-    )?;
-
     Ok(L2Layout {
         target_model: plan.target_model.clone(),
         tenant_id: plan.tenant_id.clone(),
@@ -914,7 +849,6 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         zone4_mission_memory,
         zone5_history_and_deltas: HistoryAndTailZone { entries },
         frozen_prefix_digest,
-        cache_breakpoints,
     })
 }
 
@@ -1004,10 +938,10 @@ pub fn append_delta(
     let new_tail_tokens = measure_tail_tokens(&next.zone5_history_and_deltas.entries, oracle)?;
     let total_used = u64::from(next.prefix_tokens_used) + u64::from(new_tail_tokens);
     if total_used > u64::from(next.usable_input_budget) {
-        return Err(CompileError::DeltaError(format!(
-            "delta transition requires {total_used} tokens, exceeding usable budget {}",
-            next.usable_input_budget
-        )));
+        return Err(CompileError::TailBudgetExceeded {
+            required_tokens: u32::try_from(total_used).unwrap_or(u32::MAX),
+            usable_budget: next.usable_input_budget,
+        });
     }
     next.tail_tokens_used = new_tail_tokens;
 
@@ -1020,14 +954,6 @@ pub fn append_delta(
         &next.zone4_mission_memory,
     )?;
     next.frozen_prefix_digest = new_prefix_digest.clone();
-    next.cache_breakpoints = compute_breakpoints(
-        &next.zone0_tool_catalog,
-        &next.zone1_tenant_policy,
-        &next.zone2_role_playbook,
-        &next.zone3_frozen_facts,
-        &next.zone4_mission_memory,
-        &next.zone5_history_and_deltas.entries,
-    )?;
 
     let report = KeptPrefixReport {
         kept_zones: 5,
@@ -1041,9 +967,34 @@ pub fn append_delta(
     Ok((next, report))
 }
 
+/// Drops the versions of a fact that a reconciled one replaces: facts with the same
+/// `fact_id`, or units with the same `unit_id`. A fact only replaces content of equal or
+/// lower trust, so a web-sourced claim cannot displace a verified fact by reusing its ID;
+/// both are then kept, each in its own zone.
+fn remove_superseded_fact(
+    layout: &mut L2Layout,
+    unit_id: &str,
+    fact_id: &str,
+    label: &SecurityLabel,
+) {
+    let outranks = |old: &SecurityLabel| {
+        label.provenance <= old.provenance && label.authority <= old.authority
+    };
+    layout
+        .zone3_frozen_facts
+        .retain(|f| !(outranks(&f.label) && (f.unit_id == unit_id || f.fact_id == fact_id)));
+    layout.zone4_mission_memory.retain(|d| {
+        let same_fact = matches!(&d.atom, ContentAtom::Fact(fb) if fb.fact_id == fact_id);
+        !(outranks(&d.label) && (d.unit_id == unit_id || same_fact))
+    });
+}
+
 /// Compacts `compact_count` leading `TurnGroup`s (and any interleaved deltas up to that
 /// group boundary) into a single taint-preserving summary turn, applying `evaluate_ifc` +
 /// `project_atom` to both the summary text and all `reconciled_facts`, and re-checking budget.
+///
+/// A reconciled fact replaces an earlier version with the same fact or unit ID, provided
+/// it is at least as trusted.
 ///
 /// Compaction always runs under the layout's own `policy`. It cannot change policy: the
 /// retained turns were admitted under that policy, so a different (for example tighter)
@@ -1155,12 +1106,17 @@ pub fn compact_turns_with_sources(
         IfcDecision::AdmitFull { .. } | IfcDecision::AdmitRedactedProjection { .. } => {}
     }
 
+    let summary_redacted = matches!(
+        summary_decision,
+        IfcDecision::AdmitRedactedProjection { .. }
+    );
     let projected_summary_atom = project_atom(
         &ContentAtom::Text(summary_text),
         &summary_id,
         &summary_id,
         summary_decision,
     );
+    let summary_id = wire_unit_id(&summary_id, summary_redacted);
     let (rendered_summary_payload, _) = render_atom_payload(&projected_summary_atom)?;
     let summary_part = LoweredTurnPart {
         part_id: summary_id.clone(),
@@ -1210,11 +1166,15 @@ pub fn compact_turns_with_sources(
             }
             IfcDecision::Omit(_) => continue,
             _ => {
+                let redacted = matches!(decision, IfcDecision::AdmitRedactedProjection { .. });
                 let raw_atom = ContentAtom::Fact(fact_in.fact);
                 let projected =
                     project_atom(&raw_atom, &fact_in.unit_id, &fact_in.display_name, decision);
                 let label = fact_in.label.normalized();
                 next.attempt_taint = next.attempt_taint.join(&label);
+                if let ContentAtom::Fact(fb) = &projected {
+                    remove_superseded_fact(&mut next, &fact_in.unit_id, &fb.fact_id, &label);
+                }
 
                 if label.provenance == ProvenanceOrigin::TrustedDeterministic
                     && label.authority == AuthorityTier::AuthoritativeFact
@@ -1240,7 +1200,7 @@ pub fn compact_turns_with_sources(
                         unit_id: fact_in.unit_id.clone(),
                         display_name: fact_in.display_name,
                         escaped_xml: escape_marked_data(
-                            &fact_in.unit_id,
+                            &wire_unit_id(&fact_in.unit_id, redacted),
                             label.provenance,
                             &payload,
                         ),
@@ -1277,10 +1237,10 @@ pub fn compact_turns_with_sources(
     let tail_tokens = measure_tail_tokens(&next.zone5_history_and_deltas.entries, oracle)?;
     let total_used = u64::from(prefix_tokens) + u64::from(tail_tokens);
     if total_used > u64::from(next.usable_input_budget) {
-        return Err(CompileError::CompactionError(format!(
-            "compacted layout requires {total_used} tokens, exceeding usable budget {}",
-            next.usable_input_budget
-        )));
+        return Err(CompileError::TailBudgetExceeded {
+            required_tokens: u32::try_from(total_used).unwrap_or(u32::MAX),
+            usable_budget: next.usable_input_budget,
+        });
     }
     next.prefix_tokens_used = prefix_tokens;
     next.tail_tokens_used = tail_tokens;
@@ -1293,14 +1253,6 @@ pub fn compact_turns_with_sources(
         &next.zone3_frozen_facts,
         &next.zone4_mission_memory,
     )?;
-    next.cache_breakpoints = compute_breakpoints(
-        &next.zone0_tool_catalog,
-        &next.zone1_tenant_policy,
-        &next.zone2_role_playbook,
-        &next.zone3_frozen_facts,
-        &next.zone4_mission_memory,
-        &next.zone5_history_and_deltas.entries,
-    )?;
 
     Ok(next)
 }
@@ -1309,8 +1261,8 @@ pub fn compact_turns_with_sources(
 mod tests {
     use super::*;
     use crate::l0::{
-        ConsumerProfile, DisclosureScope, EncryptionScope, L0ContextInput, ProviderTarget,
-        RequiredReason, Retention, RiskTier, SourceUnit, TurnPartNode,
+        DisclosureScope, EncryptionScope, L0ContextInput, ProviderTarget, RequiredReason,
+        Retention, SourceUnit, TurnPartNode,
     };
     use crate::l1::{compile_l0_to_l1, FramingAwareOracle};
 
@@ -1338,17 +1290,15 @@ mod tests {
             target_model: TargetModelSpec {
                 provider: ProviderTarget::Anthropic,
                 model_id: "claude-sonnet-5-5".into(),
+                capabilities: None,
                 context_window: 100_000,
                 requested_budget: Some(50_000),
                 output_headroom: 4_000,
-                thinking_budget: 0,
-                durable_zone_quantum: 4_096,
+                reasoning: Default::default(),
                 instruction_role: Default::default(),
             },
-            consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {
                 irreversible_actions: false,
-                risk_level: RiskTier::Low,
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
@@ -1383,7 +1333,6 @@ mod tests {
         // compiled under irreversible_actions=true.
         let policy = AttemptPolicy {
             irreversible_actions: true,
-            risk_level: RiskTier::Low,
             disclosure_caveats: vec![],
             blind_evaluation: false,
             hired_delegation: false,
@@ -1398,14 +1347,13 @@ mod tests {
             target_model: TargetModelSpec {
                 provider: ProviderTarget::Anthropic,
                 model_id: "claude-sonnet-5-5".into(),
+                capabilities: None,
                 context_window: 100_000,
                 requested_budget: Some(50_000),
                 output_headroom: 4_000,
-                thinking_budget: 0,
-                durable_zone_quantum: 4_096,
+                reasoning: Default::default(),
                 instruction_role: Default::default(),
             },
-            consumer: ConsumerProfile::AgentExecution,
             policy: policy.clone(),
             state_revision: 1,
             units: vec![SourceUnit {

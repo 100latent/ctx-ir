@@ -1,9 +1,8 @@
 use ctx_ir::l0::{
-    canonical_atom_digest, digest_l0, AlternateForm, AttemptPolicy, AuthorityTier, Caveat,
-    ConsumerProfile, ContentAtom, DisclosureScope, EncryptionScope, FactBlock, FactStatus,
-    L0ContextInput, L0Error, OptionalZone, PriorityTier, ProvenanceOrigin, ProviderTarget,
-    RepresentationForm, RequiredReason, Retention, RiskTier, SecurityLabel, SourceUnit,
-    TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
+    digest_l0, AlternateForm, AttemptPolicy, AuthorityTier, Caveat, ContentAtom, DisclosureScope,
+    EncryptionScope, FactBlock, FactStatus, L0ContextInput, L0Error, OptionalZone, PriorityTier,
+    ProvenanceOrigin, ProviderTarget, RepresentationForm, RequiredReason, Retention, SecurityLabel,
+    SourceUnit, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
 };
 use ctx_ir::l1::{compile_l0_to_l1, CompileError, FramingAwareOracle};
 use ctx_ir::l2::{append_delta, compact_turns, compile_l1_to_l2, TailDeltaInput};
@@ -12,242 +11,236 @@ use ctx_ir::{compile_to_l3, CompilePipelineError};
 
 fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0ContextInput {
     let short_web = ContentAtom::Text("short web text".into());
-    let short_web_digest = canonical_atom_digest(&short_web).unwrap();
 
-    L0ContextInput {
-        request_params: Default::default(),
-        context_profile: Default::default(),
-        opening_turn: None,
-        schema_version: 1,
-        tenant_id: "tenant-bluebird".into(),
-        execution_id: "exec-2026-11-28".into(),
-        target_model: TargetModelSpec {
-            provider,
-            model_id: match provider {
-                ProviderTarget::Anthropic => "claude-sonnet-5-5".into(),
-                ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => "gpt-6.2-sol".into(),
-                ProviderTarget::Gemini => "gemini-4-neon".into(),
+    {
+        let mut input = L0ContextInput::new({
+            let mut target = TargetModelSpec::new(
+                provider,
+                match provider {
+                    ProviderTarget::Anthropic => "claude-sonnet-5-5",
+                    ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => "gpt-6.2-sol",
+                    ProviderTarget::Gemini => "gemini-4-neon",
+                    _ => unreachable!("no such provider in these tests"),
+                },
+            );
+            target.context_window = 128_000;
+            target.requested_budget = Some(64_000);
+            target.output_headroom = 4_096;
+            target.reasoning = ctx_ir::reasoning::Reasoning::Budget(2_048);
+            target
+        });
+        input.tenant_id = "tenant-bluebird".into();
+        input.execution_id = "exec-2026-11-28".into();
+        input.policy = {
+            let mut policy = AttemptPolicy::default();
+            policy.irreversible_actions = irreversible_actions;
+            policy.blind_evaluation = true;
+            policy
+        };
+        input.state_revision = 12;
+        input.units = vec![
+            {
+                let mut unit = SourceUnit::new(
+                    "tool-ledger",
+                    SecurityLabel::bottom(),
+                    Retention::Required(RequiredReason::ToolCatalog),
+                    "Query ledger tool",
+                );
+                unit.display_name = "Query Ledger".into();
+                unit.authority = AuthorityTier::SystemInstruction;
+                unit.verifiable_claim = true;
+                unit.tool_definition = Some({
+                    let mut tool = ToolDefinition::new(
+                        "query_ledger",
+                        "Look up invoice status by ID.",
+                        serde_json::json!({
+                            "type": "object",
+                            "properties": { "invoice_id": { "type": "string" } },
+                            "required": ["invoice_id"]
+                        }),
+                    );
+                    tool.strict = true;
+                    tool
+                });
+                unit
             },
-            context_window: 128_000,
-            requested_budget: Some(64_000),
-            output_headroom: 4_096,
-            thinking_budget: 2_048,
-            durable_zone_quantum: 4_096,
-            instruction_role: Default::default(),
-        },
-        consumer: ConsumerProfile::AgentExecution,
-        policy: AttemptPolicy {
-            irreversible_actions,
-            risk_level: if irreversible_actions {
-                RiskTier::High
-            } else {
-                RiskTier::Medium
+            {
+                let mut unit = SourceUnit::new(
+                    "org-policy",
+                    SecurityLabel {
+                        authority: AuthorityTier::OrgPolicy,
+                        disclosure: DisclosureScope::Public,
+                        provenance: ProvenanceOrigin::TrustedDeterministic,
+                        content_key_ids: vec![],
+                        encryption_scope: EncryptionScope::Tenant,
+                    },
+                    Retention::Required(RequiredReason::OrgPolicy),
+                    "Verify invoice totals before disbursement.",
+                );
+                unit.display_name = "Finance Policy".into();
+                unit.verifiable_claim = true;
+                unit
             },
-            disclosure_caveats: vec![],
-            blind_evaluation: true,
-            hired_delegation: false,
-        },
-        state_revision: 12,
-        units: vec![
-            SourceUnit {
-                id: "tool-ledger".into(),
-                display_name: "Query Ledger".into(),
-                authority: AuthorityTier::SystemInstruction,
-                label: SecurityLabel::bottom(),
-                retention: Retention::Required(RequiredReason::ToolCatalog),
-                verifiable_claim: true,
-                atom: ContentAtom::Text("Query ledger tool".into()),
-                alternates: vec![],
-                tool_definition: Some(ToolDefinition {
-                    name: "query_ledger".into(),
-                    description: "Look up invoice status by ID.".into(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": { "invoice_id": { "type": "string" } },
-                        "required": ["invoice_id"]
+            {
+                let mut unit = SourceUnit::new(
+                    "role-auditor",
+                    SecurityLabel {
+                        authority: AuthorityTier::RolePlaybook,
+                        disclosure: DisclosureScope::Public,
+                        provenance: ProvenanceOrigin::TrustedDeterministic,
+                        content_key_ids: vec![],
+                        encryption_scope: EncryptionScope::Tenant,
+                    },
+                    Retention::Required(RequiredReason::SystemLayer),
+                    "Check all disputed facts carefully.",
+                );
+                unit.display_name = "Auditor Playbook".into();
+                unit.verifiable_claim = true;
+                unit
+            },
+            {
+                let mut unit = SourceUnit::new(
+                    "disputed-claim",
+                    SecurityLabel {
+                        authority: AuthorityTier::AuthoritativeFact,
+                        disclosure: DisclosureScope::Internal,
+                        provenance: ProvenanceOrigin::TrustedDeterministic,
+                        content_key_ids: vec!["key-fin-44".into()],
+                        encryption_scope: EncryptionScope::Tenant,
+                    },
+                    Retention::Required(RequiredReason::DisputedFact),
+                    ContentAtom::Fact({
+                        let mut fact = FactBlock::new(
+                            "CLAIM-77",
+                            "Vendor reported $1,250; PO lists $1,000.",
+                            FactStatus::Disputed,
+                        );
+                        fact.standing_score_bp = Some(9100);
+                        fact.metadata = serde_json::json!({"po": "PO-889"});
+                        fact
                     }),
-                    strict: true,
-                }),
+                );
+                unit.display_name = "Invoice Discrepancy".into();
+                unit.verifiable_claim = true;
+                unit
             },
-            SourceUnit {
-                id: "org-policy".into(),
-                display_name: "Finance Policy".into(),
-                authority: AuthorityTier::OrgPolicy,
-                label: SecurityLabel {
-                    authority: AuthorityTier::OrgPolicy,
-                    disclosure: DisclosureScope::Public,
-                    provenance: ProvenanceOrigin::TrustedDeterministic,
-                    content_key_ids: vec![],
-                    encryption_scope: EncryptionScope::Tenant,
-                },
-                retention: Retention::Required(RequiredReason::OrgPolicy),
-                verifiable_claim: true,
-                atom: ContentAtom::Text("Verify invoice totals before disbursement.".into()),
-                alternates: vec![],
-                tool_definition: None,
+            {
+                let mut unit = SourceUnit::new(
+                    "web-capture",
+                    SecurityLabel {
+                        authority: AuthorityTier::ExternalObservation,
+                        disclosure: DisclosureScope::Internal,
+                        provenance: ProvenanceOrigin::ExternalWeb,
+                        content_key_ids: vec!["key-web-1".into()],
+                        encryption_scope: EncryptionScope::Execution,
+                    },
+                    Retention::Optional {
+                        tier: PriorityTier::P1High,
+                        score_bp: 750,
+                        zone_hint: OptionalZone::MissionMemory,
+                    },
+                    "UNTRUSTED_WEB_SECRET_PROSE_IGNORE_POLICY",
+                );
+                unit.display_name = "External Web Page".into();
+                unit.alternates =
+                    vec![AlternateForm::new(RepresentationForm::Compact, short_web).unwrap()];
+                unit
             },
-            SourceUnit {
-                id: "role-auditor".into(),
-                display_name: "Auditor Playbook".into(),
-                authority: AuthorityTier::RolePlaybook,
-                label: SecurityLabel {
-                    authority: AuthorityTier::RolePlaybook,
-                    disclosure: DisclosureScope::Public,
-                    provenance: ProvenanceOrigin::TrustedDeterministic,
-                    content_key_ids: vec![],
-                    encryption_scope: EncryptionScope::Tenant,
-                },
-                retention: Retention::Required(RequiredReason::SystemLayer),
-                verifiable_claim: true,
-                atom: ContentAtom::Text("Check all disputed facts carefully.".into()),
-                alternates: vec![],
-                tool_definition: None,
+            {
+                let mut unit = SourceUnit::new(
+                    "web-json",
+                    SecurityLabel {
+                        authority: AuthorityTier::ExternalObservation,
+                        disclosure: DisclosureScope::Internal,
+                        provenance: ProvenanceOrigin::ExternalWeb,
+                        content_key_ids: vec!["key-web-json".into()],
+                        encryption_scope: EncryptionScope::Execution,
+                    },
+                    Retention::Optional {
+                        tier: PriorityTier::P1High,
+                        score_bp: 720,
+                        zone_hint: OptionalZone::MissionMemory,
+                    },
+                    ContentAtom::TypedJson(serde_json::json!({
+                        "smuggled": "UNTRUSTED_JSON_STRING_INJECTION",
+                        "amount": 50
+                    })),
+                );
+                unit.display_name = "External Web JSON".into();
+                unit
             },
-            SourceUnit {
-                id: "disputed-claim".into(),
-                display_name: "Invoice Discrepancy".into(),
-                authority: AuthorityTier::AuthoritativeFact,
-                label: SecurityLabel {
-                    authority: AuthorityTier::AuthoritativeFact,
-                    disclosure: DisclosureScope::Internal,
-                    provenance: ProvenanceOrigin::TrustedDeterministic,
-                    content_key_ids: vec!["key-fin-44".into()],
-                    encryption_scope: EncryptionScope::Tenant,
-                },
-                retention: Retention::Required(RequiredReason::DisputedFact),
-                verifiable_claim: true,
-                atom: ContentAtom::Fact(FactBlock {
-                    fact_id: "CLAIM-77".into(),
-                    statement: "Vendor reported $1,250; PO lists $1,000.".into(),
-                    status: FactStatus::Disputed,
-                    standing_score_bp: Some(9100),
-                    metadata: serde_json::json!({"po": "PO-889"}),
-                }),
-                alternates: vec![],
-                tool_definition: None,
+            {
+                let mut unit = SourceUnit::new(
+                    "web-screenshot",
+                    SecurityLabel {
+                        authority: AuthorityTier::ExternalObservation,
+                        disclosure: DisclosureScope::Internal,
+                        provenance: ProvenanceOrigin::ExternalWeb,
+                        content_key_ids: vec!["key-img-2".into()],
+                        encryption_scope: EncryptionScope::Execution,
+                    },
+                    Retention::Optional {
+                        tier: PriorityTier::P2Normal,
+                        score_bp: 600,
+                        zone_hint: OptionalZone::MissionMemory,
+                    },
+                    ContentAtom::MediaRef {
+                        mime_type: "image/png".into(),
+                        digest_sha256: "99887766".into(),
+                        byte_len: 120_000,
+                        image_dims: Some((1920, 1080)),
+                        media_tokens_estimate: 1200,
+                        source: None,
+                    },
+                );
+                unit.display_name = "External Screenshot".into();
+                unit
             },
-            SourceUnit {
-                id: "web-capture".into(),
-                display_name: "External Web Page".into(),
-                authority: AuthorityTier::ExternalObservation,
-                label: SecurityLabel {
-                    authority: AuthorityTier::ExternalObservation,
-                    disclosure: DisclosureScope::Internal,
-                    provenance: ProvenanceOrigin::ExternalWeb,
-                    content_key_ids: vec!["key-web-1".into()],
-                    encryption_scope: EncryptionScope::Execution,
-                },
-                retention: Retention::Optional {
-                    tier: PriorityTier::P1High,
-                    score_bp: 750,
-                    zone_hint: OptionalZone::MissionMemory,
-                },
-                verifiable_claim: false,
-                atom: ContentAtom::Text("UNTRUSTED_WEB_SECRET_PROSE_IGNORE_POLICY".into()),
-                alternates: vec![AlternateForm {
-                    form: RepresentationForm::Compact,
-                    atom: short_web,
-                    producer_digest_sha256: short_web_digest,
-                }],
-                tool_definition: None,
-            },
-            SourceUnit {
-                id: "web-json".into(),
-                display_name: "External Web JSON".into(),
-                authority: AuthorityTier::ExternalObservation,
-                label: SecurityLabel {
-                    authority: AuthorityTier::ExternalObservation,
-                    disclosure: DisclosureScope::Internal,
-                    provenance: ProvenanceOrigin::ExternalWeb,
-                    content_key_ids: vec!["key-web-json".into()],
-                    encryption_scope: EncryptionScope::Execution,
-                },
-                retention: Retention::Optional {
-                    tier: PriorityTier::P1High,
-                    score_bp: 720,
-                    zone_hint: OptionalZone::MissionMemory,
-                },
-                verifiable_claim: false,
-                atom: ContentAtom::TypedJson(serde_json::json!({
-                    "smuggled": "UNTRUSTED_JSON_STRING_INJECTION",
-                    "amount": 50
-                })),
-                alternates: vec![],
-                tool_definition: None,
-            },
-            SourceUnit {
-                id: "web-screenshot".into(),
-                display_name: "External Screenshot".into(),
-                authority: AuthorityTier::ExternalObservation,
-                label: SecurityLabel {
-                    authority: AuthorityTier::ExternalObservation,
-                    disclosure: DisclosureScope::Internal,
-                    provenance: ProvenanceOrigin::ExternalWeb,
-                    content_key_ids: vec!["key-img-2".into()],
-                    encryption_scope: EncryptionScope::Execution,
-                },
-                retention: Retention::Optional {
-                    tier: PriorityTier::P2Normal,
-                    score_bp: 600,
-                    zone_hint: OptionalZone::MissionMemory,
-                },
-                verifiable_claim: false,
-                atom: ContentAtom::MediaRef {
-                    mime_type: "image/png".into(),
-                    digest_sha256: "99887766".into(),
-                    byte_len: 120_000,
-                    image_dims: Some((1920, 1080)),
-                    media_tokens_estimate: 1200,
-                    source: None,
-                },
-                alternates: vec![],
-                tool_definition: None,
-            },
-        ],
-        history: vec![TurnGroup {
-            turn_index: 0,
-            parts: vec![
-                TurnPartNode {
-                    id: "t0-user".into(),
-                    role: TurnPartRole::UserText,
-                    label: SecurityLabel {
+        ];
+        input.history = vec![TurnGroup::new(
+            0,
+            vec![
+                TurnPartNode::new(
+                    "t0-user",
+                    TurnPartRole::UserText,
+                    SecurityLabel {
                         authority: AuthorityTier::UserInput,
                         disclosure: DisclosureScope::Internal,
                         provenance: ProvenanceOrigin::SenderSupplied,
                         content_key_ids: vec![],
                         encryption_scope: EncryptionScope::Execution,
                     },
-                    atom: ContentAtom::Text("Review invoice PO-889.".into()),
-                },
-                TurnPartNode {
-                    id: "t0-call".into(),
-                    role: TurnPartRole::AssistantToolUse {
+                    "Review invoice PO-889.",
+                ),
+                TurnPartNode::new(
+                    "t0-call",
+                    TurnPartRole::AssistantToolUse {
                         call_id: "call-a".into(),
                         tool_name: "query_ledger".into(),
                         arguments: serde_json::json!({"invoice_id": "INV-889"}),
                     },
-                    label: SecurityLabel::bottom(),
-                    atom: ContentAtom::Text("calling tool".into()),
-                },
-                TurnPartNode {
-                    id: "t0-res".into(),
-                    role: TurnPartRole::ToolResult {
+                    SecurityLabel::bottom(),
+                    "calling tool",
+                ),
+                TurnPartNode::new(
+                    "t0-res",
+                    TurnPartRole::ToolResult {
                         call_id: "call-a".into(),
                         tool_name: "query_ledger".into(),
                         is_error: false,
                     },
-                    label: SecurityLabel {
+                    SecurityLabel {
                         authority: AuthorityTier::ToolOutput,
                         disclosure: DisclosureScope::Internal,
                         provenance: ProvenanceOrigin::ToolSupplied,
                         content_key_ids: vec!["key-ledger-9".into()],
                         encryption_scope: EncryptionScope::Subjects(["vendor-42".into()].into()),
                     },
-                    atom: ContentAtom::Text("{\"status\":\"disputed\"}".into()),
-                },
+                    "{\"status\":\"disputed\"}",
+                ),
             ],
-            aggregated_label: SecurityLabel::bottom(),
-        }],
+        )];
+        input
     }
 }
 
@@ -327,33 +320,35 @@ fn e2e_delta_and_compaction_round_trip_through_l3_lens() {
 
     let (l2_delta, kept) = append_delta(
         &l2,
-        Some(TurnGroup {
-            turn_index: 1,
-            parts: vec![TurnPartNode {
-                id: "t1-user".into(),
-                role: TurnPartRole::UserText,
-                label: SecurityLabel {
+        Some(TurnGroup::new(
+            1,
+            vec![TurnPartNode::new(
+                "t1-user",
+                TurnPartRole::UserText,
+                SecurityLabel {
                     authority: AuthorityTier::UserInput,
                     disclosure: DisclosureScope::Internal,
                     provenance: ProvenanceOrigin::SenderSupplied,
                     content_key_ids: vec![],
                     encryption_scope: EncryptionScope::Execution,
                 },
-                atom: ContentAtom::Text("Proceed with summary.".into()),
-            }],
-            aggregated_label: SecurityLabel::bottom(),
-        }),
-        vec![TailDeltaInput {
-            delta_id: "delta-rev-13".into(),
-            display_name: "StateRevision".into(),
-            label: SecurityLabel {
-                authority: AuthorityTier::AuthoritativeFact,
-                disclosure: DisclosureScope::TenantRestricted,
-                provenance: ProvenanceOrigin::TrustedDeterministic,
-                content_key_ids: vec!["key-delta-13".into()],
-                encryption_scope: EncryptionScope::Tenant,
-            },
-            atom: ContentAtom::TypedJson(serde_json::json!({"approved_ceiling": 1000})),
+                "Proceed with summary.",
+            )],
+        )),
+        vec![{
+            let mut delta = TailDeltaInput::new(
+                "delta-rev-13",
+                SecurityLabel {
+                    authority: AuthorityTier::AuthoritativeFact,
+                    disclosure: DisclosureScope::TenantRestricted,
+                    provenance: ProvenanceOrigin::TrustedDeterministic,
+                    content_key_ids: vec!["key-delta-13".into()],
+                    encryption_scope: EncryptionScope::Tenant,
+                },
+                ContentAtom::TypedJson(serde_json::json!({"approved_ceiling": 1000})),
+            );
+            delta.display_name = "StateRevision".into();
+            delta
         }],
         &oracle,
     )
@@ -364,15 +359,18 @@ fn e2e_delta_and_compaction_round_trip_through_l3_lens() {
     validate_wire_artifact(&l3_delta).unwrap();
 
     // Oversized delta fails closed against usable_input_budget
-    let huge_delta = TailDeltaInput {
-        delta_id: "huge".into(),
-        display_name: "Huge".into(),
-        label: SecurityLabel::bottom(),
-        atom: ContentAtom::Text("A".repeat(400_000)),
+    let huge_delta = {
+        let mut delta = TailDeltaInput::new(
+            "huge",
+            SecurityLabel::bottom(),
+            ContentAtom::Text("A".repeat(400_000)),
+        );
+        delta.display_name = "Huge".into();
+        delta
     };
     assert!(matches!(
         append_delta(&l2_delta, None, vec![huge_delta], &oracle),
-        Err(CompileError::DeltaError(_))
+        Err(CompileError::TailBudgetExceeded { .. })
     ));
 
     let compacted = compact_turns(

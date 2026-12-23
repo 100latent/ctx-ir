@@ -110,7 +110,8 @@ test("an agent loop keeps the cached prefix", () => {
   assert.match(second.body, /📦/);
   assert.equal(explainCache(first.cache, second.cache).prefixPreserved, true);
   assert.equal(second.layout.lower().body, second.body);
-  assert.equal(first.receipt?.kept_turns, 1);
+  assert.equal(first.receipt.kept_turns, 1);
+  assert.equal(second.receipt.turns, 3);
 
   const third = second.layout.append(undefined, {
     deltas: [{ id: "eta", content: { days: 2 }, label: "app_state" }],
@@ -141,6 +142,7 @@ test("errors say what kind they are", () => {
   kind("request", () => agent({ policy: { irreversible_action: true } }).compile());
   kind("budget", () => agent({ contextWindow: 5_000, maxOutputTokens: 4_900 }).compile());
   kind("input", () => agent().toolCall("c1", "lookup", {}).compile());
+  kind("budget", () => agent({ reasoning: 500_000 }).compile());
   kind("import", () => agent().openaiMessages([{ role: "robot" }]).compile());
   kind("budget", () => layout.append(new Turn().user("x ".repeat(400_000))));
   kind("compaction", () => layout.compact(9, "s", "x"));

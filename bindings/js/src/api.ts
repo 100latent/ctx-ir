@@ -171,6 +171,16 @@ export class Turn {
   }
 }
 
+export type Reasoning =
+  | "ProviderDefault"
+  | "Off"
+  | "Minimal"
+  | "Low"
+  | "Medium"
+  | "High"
+  | "XHigh"
+  | "Max";
+
 /** Request settings. Any left out use the Rust defaults. */
 export interface Settings {
   tenant?: string;
@@ -179,7 +189,8 @@ export interface Settings {
   contextWindow?: number;
   budget?: number;
   maxOutputTokens?: number;
-  thinkingBudget?: number;
+  /** A level or a token budget. Its room is reserved on top of `maxOutputTokens`. */
+  reasoning?: Reasoning | number;
   /**
    * Redacts web content. Set it for any run that can spend money, send messages or change
    * data.
@@ -361,8 +372,11 @@ export interface Compiled {
   layout: Layout;
   /** Prompt-cache fingerprint, for `explainCache`. */
   cache: CacheFingerprint;
-  /** What was kept, redacted and dropped, and why. Only a full compile has one. */
-  receipt: Receipt | null;
+  /**
+   * What happened. A full compile returns the Rust `CompilationReceipt`: what was kept,
+   * redacted and dropped, and why. Later steps return the shorter `StepReceipt`.
+   */
+  receipt: Receipt;
   /** IDs of deltas the policy left out. */
   omittedDeltas: string[];
 }
@@ -376,13 +390,17 @@ export interface CacheFingerprint {
   history_digests: string[];
 }
 
-/** The Rust `CompilationReceipt`; the most used fields are typed. */
+/** A receipt; the most used fields are typed. */
 export interface Receipt {
-  kept_units: { unit_id: string; zone: string; token_cost: number; redacted: boolean }[];
-  kept_turns: number;
-  redacted_turn_parts: number;
   measured_wire_tokens: number;
-  budget_retries: number;
+  whole_request_digest: string;
+  policy_digest: string;
+  /** Only from a full compile, like the next two. */
+  kept_units?: { unit_id: string; zone: string; token_cost: number; redacted: boolean }[];
+  omissions?: Record<string, unknown>[];
+  kept_turns?: number;
+  /** Turns in the request. Only from a later step. */
+  turns?: number;
   [field: string]: unknown;
 }
 
@@ -392,7 +410,7 @@ interface WireCompiled {
   measured_tokens: number;
   layout: string;
   cache: CacheFingerprint;
-  receipt: Receipt | null;
+  receipt: Receipt;
   omitted_deltas: string[];
 }
 

@@ -128,7 +128,8 @@ def test_agent_loop_keeps_the_cached_prefix():
     assert two["messages"][-1]["content"][-1]["text"] == "When does it arrive?"
     assert explain_cache(first.cache, second.cache)["prefix_preserved"]
     assert second.layout.lower().body == second.body
-    assert second.receipt is None and first.receipt is not None
+    assert [u["unit_id"] for u in first.receipt["kept_units"]] == ["tool:lookup", "sys"]
+    assert second.receipt["turns"] == 3
 
     third = second.layout.append(deltas=[Delta("eta", {"days": 2}, "app_state")])
     assert b"eta" in third.body
@@ -169,7 +170,8 @@ def kind(call):
 def test_errors_say_what_kind_they_are():
     layout = agent().compile().layout
     assert kind(agent(policy={"irreversible_action": True}).compile) == "request"
-    assert kind(agent(policy={"risk_level": "Extreme"}).compile) == "request"
+    assert kind(agent(policy={"blind_evaluation": "yes"}).compile) == "request"
+    assert kind(agent(reasoning="Hard").compile) == "request"
     assert kind(agent(context_window=5_000, max_output_tokens=4_900).compile) == "budget"
     assert kind(agent().tool_call("c1", "lookup", {}).compile) == "input"
     assert kind(agent().openai_messages([{"role": "robot"}]).compile) == "import"
@@ -216,6 +218,17 @@ def test_disclosure_holds_for_the_whole_conversation():
     # A summary written from private material cannot carry it out.
     sources = ["app_state"]
     assert kind(lambda: second.layout.compact(1, "s", "Asked.", sources=sources)) == "policy"
+
+
+def test_reasoning_takes_a_level_or_a_budget():
+    def body(reasoning):
+        return json.loads(agent(reasoning=reasoning).compile().body)
+
+    assert "output_config" not in body(None)
+    assert body("Low")["output_config"]["effort"] == "low"
+    # This model always reasons, so turning it off is refused rather than ignored.
+    assert kind(lambda: body("Off")) == "lowering"
+    assert body(2_000)["max_tokens"] == body(None)["max_tokens"] + 2_000
 
 
 def test_open_model_settings():

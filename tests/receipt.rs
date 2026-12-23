@@ -35,16 +35,15 @@ fn base() -> ContextBuilder {
 }
 
 fn user_turn(index: u32, text: &str) -> TurnGroup {
-    TurnGroup {
-        turn_index: index,
-        parts: vec![TurnPartNode {
-            id: format!("u{index}"),
-            role: TurnPartRole::UserText,
-            label: SecurityLabel::bottom(),
-            atom: ContentAtom::Text(text.into()),
-        }],
-        aggregated_label: SecurityLabel::bottom(),
-    }
+    TurnGroup::new(
+        index,
+        vec![TurnPartNode::new(
+            format!("u{index}"),
+            TurnPartRole::UserText,
+            SecurityLabel::bottom(),
+            ContentAtom::Text(text.into()),
+        )],
+    )
 }
 
 #[test]
@@ -120,16 +119,15 @@ fn appending_a_turn_preserves_the_cached_prefix() {
     let input = base().build().unwrap();
     let first = compile(&input, &oracle).unwrap();
 
-    let assistant = TurnGroup {
-        turn_index: 1,
-        parts: vec![TurnPartNode {
-            id: "a1".into(),
-            role: TurnPartRole::AssistantText,
-            label: SecurityLabel::bottom(),
-            atom: ContentAtom::Text("It was a duplicate.".into()),
-        }],
-        aggregated_label: SecurityLabel::bottom(),
-    };
+    let assistant = TurnGroup::new(
+        1,
+        vec![TurnPartNode::new(
+            "a1",
+            TurnPartRole::AssistantText,
+            SecurityLabel::bottom(),
+            "It was a duplicate.",
+        )],
+    );
     let (layout, _) = append_delta(&first.layout, Some(assistant), vec![], &oracle).unwrap();
     let (layout, _) = append_delta(
         &layout,

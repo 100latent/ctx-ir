@@ -13,9 +13,22 @@ keywords = ["llm", "agents", "compiler-ir", "context-ir", "prompt-cache"]
 categories = ["compilers", "data-structures", "encoding"]
 exclude = [".github/", ".DS_Store", "bindings/"]
 
+[features]
+# Makes the compiler stages (`ifc`, `l1`, `l2`, `l3`) public. They change in any release;
+# see STABILITY.md.
+unstable-internals = []
+
+[package.metadata.docs.rs]
+features = ["unstable-internals"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 # Digests cover floats inside tool schemas and facts, so a saved layout must parse back to
 # exactly the same numbers.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
+
+[dev-dependencies]
+# Tests and examples may reach the compiler stages. `bindings/core` builds without the
+# feature, which checks that the stable interface is enough on its own.
+ctx-ir = { path = ".", features = ["unstable-internals"] }

@@ -6,7 +6,7 @@
 //! parse failure. Recompile from L0 when that happens.
 //!
 //! ```rust
-//! use ctx_ir::{builder::ContextBuilder, compile, l0::ProviderTarget, l1::FramingAwareOracle, stored};
+//! use ctx_ir::{builder::ContextBuilder, compile, l0::ProviderTarget, FramingAwareOracle, stored};
 //!
 //! let input = ContextBuilder::new(ProviderTarget::Anthropic, "claude-sonnet-5-5")
 //!     .user("Where is order 7?")

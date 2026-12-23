@@ -50,6 +50,10 @@ Provenance = Literal["TrustedDeterministic", "SenderSupplied", "ToolSupplied", "
 Disclosure = Literal["Public", "Internal", "TenantRestricted", "Confidential", "Secret"]
 FactStatus = Literal["Verified", "Disputed", "Provisional"]
 
+Reasoning = Literal[
+    "ProviderDefault", "Off", "Minimal", "Low", "Medium", "High", "XHigh", "Max"
+]
+
 Label = Union[
     Literal["external_web", "outside_supplied", "tool_output", "user_input", "app_state"],
     Mapping[str, Any],
@@ -220,7 +224,7 @@ class ContextBuilder(Turn):
         context_window: int | None = None,
         budget: int | None = None,
         max_output_tokens: int | None = None,
-        thinking_budget: int | None = None,
+        reasoning: Reasoning | int | None = None,
         irreversible_actions: bool | None = None,
         policy: Mapping[str, Any] | None = None,
         disclosure: Disclosure | None = None,
@@ -238,7 +242,8 @@ class ContextBuilder(Turn):
         sensitivity of everything added without a label (``Internal`` by default), here and
         in later turns; imported messages keep ``Internal``. Use ``instruction_role="System"``
         for OpenAI-compatible servers that run open models. ``opening_turn`` is sent as the
-        user message when there is no conversation."""
+        user message when there is no conversation. ``reasoning`` is a level or a token
+        budget; its room is reserved on top of ``max_output_tokens``."""
         super().__init__()
         self._units: list[dict[str, Any]] = []
         self._settings: dict[str, Any] = {
@@ -250,7 +255,7 @@ class ContextBuilder(Turn):
             "context_window": context_window,
             "budget": budget,
             "max_output_tokens": max_output_tokens,
-            "thinking_budget": thinking_budget,
+            "reasoning": reasoning,
             "irreversible_actions": irreversible_actions,
             "policy": policy,
             "disclosure": disclosure,
@@ -393,8 +398,9 @@ class Compiled:
     """Keep this to add the next turn."""
     cache: dict[str, Any]
     """Prompt-cache fingerprint, for :func:`explain_cache`."""
-    receipt: dict[str, Any] | None
-    """What was kept, redacted and dropped, and why. Only a full compile has one."""
+    receipt: dict[str, Any]
+    """What happened. A full compile returns the Rust ``CompilationReceipt``: what was kept,
+    redacted and dropped, and why. Later steps return the shorter ``StepReceipt``."""
     omitted_deltas: list[str]
     """IDs of deltas the policy left out."""
 
