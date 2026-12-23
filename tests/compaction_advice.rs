@@ -338,10 +338,54 @@ fn redacted_summaries_are_avoided_or_reported() {
     let reported = advise(&layout, 1_000, &oracle).plan.unwrap();
     assert_eq!(reported.summary, SummaryOutcome::Redacted);
     let after = carry_out(&layout, &reported, &oracle);
-    assert!(size(&after) <= reported.projected_tokens);
-    assert!(size(&after) + 50 >= reported.projected_tokens);
     let first = after.zone5_history_and_deltas().turns().next().unwrap();
     assert!(!first.parts[0].rendered_content.contains("done"));
+}
+
+/// Opaque handles tokenize differently from one summary ID to the next; the projection
+/// holds for all of them.
+#[test]
+fn redacted_projection_is_an_upper_bound_for_any_summary_id() {
+    for provider in PROVIDERS {
+        let oracle = FramingAwareOracle::for_provider(provider);
+        let mut layout = start(provider, 6_000, true);
+        layout = append(
+            &layout,
+            tool_turn(1, 1_500, SecurityLabel::external_web()),
+            &oracle,
+        );
+        for i in 2..=3 {
+            layout = append(
+                &layout,
+                tool_turn(i, 600, SecurityLabel::external_web()),
+                &oracle,
+            );
+        }
+        let mut settings = CompactionSettings::default();
+        settings.keep_recent_turns = 1;
+        let incoming = layout.usable_input_budget();
+        let plan = compaction_advice(&layout, &settings, incoming, &oracle)
+            .unwrap()
+            .plan
+            .unwrap();
+        assert_eq!(plan.summary, SummaryOutcome::Redacted);
+        for n in 0..100 {
+            let after = compact_turns(
+                &layout,
+                plan.compact_count,
+                format!("summary-{n}"),
+                "Anything.".into(),
+                vec![],
+                &oracle,
+            )
+            .unwrap();
+            assert!(
+                size(&after) <= plan.projected_tokens,
+                "{provider:?} summary-{n}"
+            );
+            assert!(size(&after) + 100 >= plan.projected_tokens);
+        }
+    }
 }
 
 #[test]

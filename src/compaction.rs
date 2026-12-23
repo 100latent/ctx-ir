@@ -42,6 +42,10 @@ const FULL_BP: u16 = 10_000;
 /// Stand-in for the caller's summary ID, as long as an opaque handle.
 const SUMMARY_ID_PLACEHOLDER: &str = "h-0123456789abcdef0123456789abcdef";
 
+/// Allowance for a redacted summary, which holds up to three opaque handles. A handle's
+/// token count depends on its random digits, by up to 10 tokens above the placeholder's.
+const REDACTED_SUMMARY_MARGIN: u64 = 32;
+
 /// When to compact and how far. Start from `Default` and change the public fields.
 /// Shares are basis points (1/100 of a percent) of the layout's usable input budget.
 #[non_exhaustive]
@@ -328,9 +332,11 @@ fn compaction_options(
             AtomClass::FreeText,
             RetentionClass::Required,
         );
-        let (summary, text_tokens) = match decision {
+        let (summary, extra_tokens) = match decision {
             IfcDecision::AdmitFull { .. } => (SummaryOutcome::Readable, u64::from(summary_tokens)),
-            IfcDecision::AdmitRedactedProjection { .. } => (SummaryOutcome::Redacted, 0),
+            IfcDecision::AdmitRedactedProjection { .. } => {
+                (SummaryOutcome::Redacted, REDACTED_SUMMARY_MARGIN)
+            }
             // Labels only grow as more turns are added, so no longer run is allowed.
             IfcDecision::Omit(_) | IfcDecision::RefuseRequired(_) => break,
         };
@@ -341,7 +347,7 @@ fn compaction_options(
             decision,
         );
         let summary_cost = u64::from(oracle.measure_turn(&summary_turn(empty_summary, &label)))
-            .saturating_add(text_tokens);
+            .saturating_add(extra_tokens);
         options.push(CompactionOption {
             count: options.len() + 1,
             compacted,
