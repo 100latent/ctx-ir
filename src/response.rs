@@ -282,8 +282,7 @@ pub(crate) fn parse_arguments(raw: &str) -> Result<Value, String> {
 /// words are never trusted instructions).
 ///
 /// Content IFC redacted reached the model only as digests and shape, so it does not make
-/// the output web content. Its disclosure tier, content keys and encryption scope still
-/// count.
+/// the output web content. The rest of its label still counts.
 pub fn output_label(layout: &L2Layout) -> SecurityLabel {
     let mut acc = SecurityLabel {
         disclosure: DisclosureScope::Public,
@@ -301,7 +300,6 @@ pub fn output_label(layout: &L2Layout) -> SecurityLabel {
         );
         if redacted {
             acc = acc.join(&SecurityLabel {
-                authority: AuthorityTier::SystemInstruction,
                 provenance: ProvenanceOrigin::TrustedDeterministic,
                 ..label.clone()
             });
