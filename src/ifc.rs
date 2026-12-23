@@ -96,6 +96,18 @@ pub enum IfcRefusalReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RedactionReason {
     IrreversibleWebTaint,
+    /// Provenance above what a tool in the request may act on (see [`crate::permissions`]).
+    ToolPermission,
+}
+
+impl RedactionReason {
+    /// The `redaction_reason` written into a redacted stub.
+    pub fn marker(self) -> &'static str {
+        match self {
+            Self::IrreversibleWebTaint => "irreversible_web_taint",
+            Self::ToolPermission => "tool_permission",
+        }
+    }
 }
 
 /// Total output of evaluating one unit against the finite IFC product lattice.
@@ -127,7 +139,8 @@ pub enum IfcDecision {
 ///    [`crate::l0::validate_policy`] and [`check_attempt_taint`]).
 /// 4. A tool definition must be `TrustedDeterministic`.
 /// 5. Under `irreversible_actions`, admitted `ExternalWeb` content is redacted to digests
-///    and shape; `blind_evaluation` elides standing scores on facts.
+///    and shape, and so is content above the strictest limit in `tool_permissions` under
+///    `MixedToolRule::RedactContent`; `blind_evaluation` elides standing scores on facts.
 ///
 /// # Examples
 ///
@@ -144,6 +157,7 @@ pub enum IfcDecision {
 ///     disclosure_caveats: vec![],
 ///     blind_evaluation: false,
 ///     hired_delegation: false,
+///     tool_permissions: None,
 /// };
 /// let web_label = SecurityLabel {
 ///     authority: AuthorityTier::ExternalObservation,
@@ -258,10 +272,11 @@ pub fn evaluate_ifc(
 
     let elide_standing = policy.blind_evaluation && atom_class == AtomClass::FactBlock;
 
-    // 6. Irreversible action vs. ExternalWeb taint: strip ALL untrusted prose/strings/media
-    if policy.irreversible_actions && label.provenance == ProvenanceOrigin::ExternalWeb {
+    // 6. Irreversible action vs. ExternalWeb taint, or a tool that may not act on this
+    //    provenance: strip ALL untrusted prose/strings/media
+    if let Some(reason) = policy.redaction_for(label.provenance) {
         return IfcDecision::AdmitRedactedProjection {
-            reason: RedactionReason::IrreversibleWebTaint,
+            reason,
             elide_standing,
         };
     }
@@ -440,7 +455,8 @@ fn summarize_json_shape(val: &serde_json::Value) -> serde_json::Value {
 pub fn is_redacted_json(val: &serde_json::Value) -> bool {
     fn safe_string(s: &str) -> bool {
         let hex = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit());
-        s == "irreversible_web_taint"
+        s == RedactionReason::IrreversibleWebTaint.marker()
+            || s == RedactionReason::ToolPermission.marker()
             || s == "non-canonical"
             || matches!(s, "null" | "bool" | "number")
             || (s.starts_with("string(len=") && s.ends_with(')'))
@@ -487,13 +503,17 @@ pub fn is_redacted_atom(atom: &ContentAtom) -> bool {
 /// Redacted stand-in for an arbitrary JSON value (tool-call arguments, metadata): keeps
 /// only its digest and coarse shape.
 pub fn redact_json_value(val: &serde_json::Value) -> serde_json::Value {
+    redact_json_value_for(val, RedactionReason::IrreversibleWebTaint)
+}
+
+fn redact_json_value_for(val: &serde_json::Value, reason: RedactionReason) -> serde_json::Value {
     let payload_sha256 = canonicalize_json_value(val)
         .map(|c| sha256_hex(c.as_bytes()))
         .unwrap_or_else(|_| "non-canonical".to_string());
     json!({
         "payload_sha256": payload_sha256,
         "redacted": true,
-        "redaction_reason": "irreversible_web_taint",
+        "redaction_reason": reason.marker(),
         "shape": summarize_json_shape(val),
     })
 }
@@ -505,9 +525,12 @@ pub fn project_atom(
     display_name: &str,
     decision: IfcDecision,
 ) -> ContentAtom {
-    let (redact_web_taint, elide_standing) = match decision {
-        IfcDecision::AdmitFull { elide_standing } => (false, elide_standing),
-        IfcDecision::AdmitRedactedProjection { elide_standing, .. } => (true, elide_standing),
+    let (redact_web_taint, elide_standing, marker) = match decision {
+        IfcDecision::AdmitFull { elide_standing } => (false, elide_standing, ""),
+        IfcDecision::AdmitRedactedProjection {
+            elide_standing,
+            reason,
+        } => (true, elide_standing, reason.marker()),
         IfcDecision::Omit(_) | IfcDecision::RefuseRequired(_) => return atom.clone(),
     };
 
@@ -530,7 +553,7 @@ pub fn project_atom(
         ContentAtom::Text(_) if redact_web_taint => ContentAtom::TypedJson(json!({
             "display_name": safe_name,
             "redacted": true,
-            "redaction_reason": "irreversible_web_taint",
+            "redaction_reason": marker,
             "unit_id": safe_unit_id,
         })),
         ContentAtom::TypedJson(val) if redact_web_taint => {
@@ -541,7 +564,7 @@ pub fn project_atom(
                 "display_name": safe_name,
                 "payload_sha256": payload_sha256,
                 "redacted": true,
-                "redaction_reason": "irreversible_web_taint",
+                "redaction_reason": marker,
                 "shape": summarize_json_shape(val),
                 "unit_id": safe_unit_id,
             }))
@@ -557,7 +580,7 @@ pub fn project_atom(
             "display_name": safe_name,
             "mime_type": safe_mime_type(mime_type),
             "redacted": true,
-            "redaction_reason": "irreversible_web_taint",
+            "redaction_reason": marker,
             "unit_id": safe_unit_id,
         })),
         ContentAtom::DigestOnlyRef {
@@ -709,10 +732,11 @@ pub fn project_turn_group(
                 TurnPartRole::AssistantToolUse {
                     call_id,
                     tool_name,
-                    arguments: if redact {
-                        redact_json_value(arguments)
-                    } else {
-                        arguments.clone()
+                    arguments: match decision {
+                        IfcDecision::AdmitRedactedProjection { reason, .. } => {
+                            redact_json_value_for(arguments, reason)
+                        }
+                        _ => arguments.clone(),
                     },
                 }
             }
@@ -808,6 +832,7 @@ mod tests {
                                             disclosure_caveats: caveats,
                                             blind_evaluation,
                                             hired_delegation,
+                                            tool_permissions: None,
                                         };
                                         for &authority in &authorities {
                                             for disclosure in DisclosureScope::ALL {

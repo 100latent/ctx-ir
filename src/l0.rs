@@ -350,6 +350,11 @@ pub struct AttemptPolicy {
     /// `DisclosableOnly` (or `MaxDisclosure(Public)`) for the outside side. A hired
     /// policy that chooses neither is rejected by [`validate_policy`].
     pub hired_delegation: bool,
+    /// Limits on which content each tool may act on, for requests that offer both safe
+    /// and risky tools. `None` sets no per-tool limits. They add to
+    /// `irreversible_actions` and never loosen it. See [`crate::permissions`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_permissions: Option<crate::permissions::ToolPermissions>,
 }
 
 impl AttemptPolicy {
@@ -680,6 +685,7 @@ impl Default for AttemptPolicy {
             disclosure_caveats: Vec::new(),
             blind_evaluation: false,
             hired_delegation: false,
+            tool_permissions: None,
         }
     }
 }
@@ -767,6 +773,8 @@ pub enum L0Error {
     /// A hired-delegation policy admits both private and outside content; it must
     /// exclude one of them (see [`AttemptPolicy::hired_delegation`]).
     HiredDelegationSideUnchosen,
+    /// The policy sets [`AttemptPolicy::tool_permissions`] but does not list this tool.
+    ToolWithoutPermission(String),
 }
 
 impl fmt::Display for L0Error {
@@ -804,6 +812,9 @@ impl fmt::Display for L0Error {
                  MaxDisclosure(Public)) or outside content (NoExternalContent or a \
                  MaxProvenance below OutsideSupplied)"
             ),
+            Self::ToolWithoutPermission(tool) => {
+                write!(f, "tool '{tool}' is offered but tool_permissions does not list it")
+            }
         }
     }
 }
@@ -833,7 +844,8 @@ pub fn canonical_atom_digest(atom: &ContentAtom) -> Result<String, L0Error> {
 
 /// Validates structural L0 invariants:
 /// - unique unit IDs
-/// - a coherent policy ([`validate_policy`])
+/// - a coherent policy ([`validate_policy`]) that lists every tool when it sets
+///   `tool_permissions`
 /// - consistent `unit.authority == unit.label.authority`
 /// - strict ordered 1:1 tool exchanges with globally unique `call_id`s across `history`
 /// - a non-blank `opening_turn` when one is set.
@@ -846,6 +858,13 @@ pub fn validate_l0_input(input: &L0ContextInput) -> Result<(), L0Error> {
         return Err(L0Error::BlankOpeningTurn);
     }
     validate_policy(&input.policy)?;
+    let tools = input
+        .units
+        .iter()
+        .filter_map(|u| u.tool_definition.as_ref());
+    if let Some(tool) = input.policy.unlisted_tool(tools.map(|t| t.name.as_str())) {
+        return Err(L0Error::ToolWithoutPermission(tool.to_string()));
+    }
     let mut seen_units = HashSet::new();
     for unit in &input.units {
         if !seen_units.insert(unit.id.as_str()) {

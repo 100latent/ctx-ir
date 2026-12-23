@@ -312,6 +312,10 @@ impl L2Layout {
         // The taint covers every label, so this holds the whole layout (compaction
         // summaries, deltas and reconciled facts included) to the policy's rules.
         crate::l0::validate_policy(&self.policy)?;
+        let tools = self.zone0_tool_catalog.iter().map(|t| t.tool.name.as_str());
+        if let Some(tool) = self.policy.unlisted_tool(tools) {
+            return Err(crate::l0::L0Error::ToolWithoutPermission(tool.to_string()).into());
+        }
         check_attempt_taint(&self.policy, &self.attempt_taint)
             .map_err(CompileError::AttemptRefusedByPolicy)?;
         Ok(())
@@ -1280,6 +1284,7 @@ mod tests {
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
+                tool_permissions: None,
             },
             state_revision: 1,
             units: vec![SourceUnit {
@@ -1315,6 +1320,7 @@ mod tests {
             disclosure_caveats: vec![],
             blind_evaluation: false,
             hired_delegation: false,
+            tool_permissions: None,
         };
         let input = L0ContextInput {
             request_params: Default::default(),

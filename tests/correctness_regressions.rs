@@ -43,6 +43,7 @@ fn policy(irreversible_actions: bool) -> AttemptPolicy {
         disclosure_caveats: vec![],
         blind_evaluation: false,
         hired_delegation: false,
+        tool_permissions: None,
     }
 }
 

@@ -3212,6 +3212,7 @@ mod tests {
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,
+                tool_permissions: None,
             },
             state_revision: 7,
             units: vec![
