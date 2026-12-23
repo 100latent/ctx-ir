@@ -161,14 +161,6 @@ impl HistoryAndTailZone {
     }
 }
 
-/// Content-level candidate prompt-cache breakpoint anchor.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrefixAnchor {
-    pub zone_index: u8,
-    pub segment_count: usize,
-    pub anchor_digest: String,
-}
-
 /// Typed 6-zone monotonic prefix layout (L2).
 ///
 /// Zone ordering and trust invariants:
@@ -209,7 +201,6 @@ pub struct L2Layout {
     pub(crate) zone4_mission_memory: Vec<DataSegment>,
     pub(crate) zone5_history_and_deltas: HistoryAndTailZone,
     pub(crate) frozen_prefix_digest: String,
-    pub(crate) cache_breakpoints: Vec<PrefixAnchor>,
 }
 
 /// Read access. The fields are private so a plan or layout can only come from the
@@ -419,10 +410,6 @@ impl L2Layout {
     pub fn frozen_prefix_digest(&self) -> &str {
         &self.frozen_prefix_digest
     }
-
-    pub fn cache_breakpoints(&self) -> &[PrefixAnchor] {
-        &self.cache_breakpoints
-    }
 }
 
 /// Report emitted by `append_delta` proving Zones 0-4 remained byte-identical.
@@ -560,60 +547,6 @@ fn compute_frozen_prefix_digest(
     });
     let canonical = canonicalize_json_value(&val)?;
     Ok(sha256_hex(canonical.as_bytes()))
-}
-
-fn compute_breakpoints(
-    z0: &[ToolSegment],
-    z1_pol: &[PolicySegment],
-    z2: &[InstructionSegment],
-    z3: &[FactSegment],
-    z4: &[DataSegment],
-    entries: &[TailEntry],
-) -> Result<Vec<PrefixAnchor>, CompileError> {
-    let mut anchors = Vec::new();
-    if !z0.is_empty() {
-        let v = serde_json::to_value(z0).map_err(|e| CompileError::DeltaError(e.to_string()))?;
-        anchors.push(PrefixAnchor {
-            zone_index: 0,
-            segment_count: z0.len(),
-            anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
-        });
-    }
-    if !z1_pol.is_empty() || !z2.is_empty() {
-        let v = serde_json::json!({ "z1": z1_pol, "z2": z2 });
-        anchors.push(PrefixAnchor {
-            zone_index: 2,
-            segment_count: z1_pol.len() + z2.len(),
-            anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
-        });
-    }
-    if !z3.is_empty() {
-        let v = serde_json::to_value(z3).map_err(|e| CompileError::DeltaError(e.to_string()))?;
-        anchors.push(PrefixAnchor {
-            zone_index: 3,
-            segment_count: z3.len(),
-            anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
-        });
-    }
-    if !z4.is_empty() {
-        let v = serde_json::to_value(z4).map_err(|e| CompileError::DeltaError(e.to_string()))?;
-        anchors.push(PrefixAnchor {
-            zone_index: 4,
-            segment_count: z4.len(),
-            anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
-        });
-    }
-    if entries.len() > 1 {
-        let prefix_entries = &entries[..entries.len() - 1];
-        let v = serde_json::to_value(prefix_entries)
-            .map_err(|e| CompileError::DeltaError(e.to_string()))?;
-        anchors.push(PrefixAnchor {
-            zone_index: 5,
-            segment_count: prefix_entries.len(),
-            anchor_digest: sha256_hex(canonicalize_json_value(&v)?.as_bytes()),
-        });
-    }
-    Ok(anchors)
 }
 
 /// Checks a stored Zone 5 entry: IFC still admits it, content IFC redacts is in redacted
@@ -960,15 +893,6 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         &zone4_mission_memory,
     )?;
 
-    let cache_breakpoints = compute_breakpoints(
-        &zone0_tool_catalog,
-        &zone1_tenant_policy,
-        &zone2_role_playbook,
-        &zone3_frozen_facts,
-        &zone4_mission_memory,
-        &entries,
-    )?;
-
     Ok(L2Layout {
         target_model: plan.target_model.clone(),
         tenant_id: plan.tenant_id.clone(),
@@ -990,7 +914,6 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         zone4_mission_memory,
         zone5_history_and_deltas: HistoryAndTailZone { entries },
         frozen_prefix_digest,
-        cache_breakpoints,
     })
 }
 
@@ -1096,14 +1019,6 @@ pub fn append_delta(
         &next.zone4_mission_memory,
     )?;
     next.frozen_prefix_digest = new_prefix_digest.clone();
-    next.cache_breakpoints = compute_breakpoints(
-        &next.zone0_tool_catalog,
-        &next.zone1_tenant_policy,
-        &next.zone2_role_playbook,
-        &next.zone3_frozen_facts,
-        &next.zone4_mission_memory,
-        &next.zone5_history_and_deltas.entries,
-    )?;
 
     let report = KeptPrefixReport {
         kept_zones: 5,
@@ -1402,14 +1317,6 @@ pub fn compact_turns_with_sources(
         &next.zone2_role_playbook,
         &next.zone3_frozen_facts,
         &next.zone4_mission_memory,
-    )?;
-    next.cache_breakpoints = compute_breakpoints(
-        &next.zone0_tool_catalog,
-        &next.zone1_tenant_policy,
-        &next.zone2_role_playbook,
-        &next.zone3_frozen_facts,
-        &next.zone4_mission_memory,
-        &next.zone5_history_and_deltas.entries,
     )?;
 
     Ok(next)
