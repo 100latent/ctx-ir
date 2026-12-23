@@ -11,12 +11,14 @@ use ctx_ir::{
         ProviderTarget, SecurityLabel, TurnGroup, TurnPartNode, TurnPartRole,
     },
     l1::FramingAwareOracle,
-    l2::{append_delta, L2Layout},
+    l2::{append_delta, L2Layout, TailDeltaInput},
     l3::{compile_l2_to_l3_checked, validate_wire_artifact},
     response::{
         label_model_output, output_label, Calibration, ModelResponse, ResponseContext,
         ResponseError, StopReason, StreamDelta, ToolOutput,
     },
+    session::Session,
+    CompilePipelineError,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -472,16 +474,15 @@ fn gemini_signature_on_an_empty_last_part_keeps_its_own_part() {
 }
 
 fn user_turn(turn_index: u32, text: &str) -> TurnGroup {
-    TurnGroup {
+    TurnGroup::new(
         turn_index,
-        parts: vec![TurnPartNode {
-            id: format!("u{turn_index}"),
-            role: TurnPartRole::UserText,
-            label: SecurityLabel::sender_supplied(AuthorityTier::UserInput),
-            atom: text.into(),
-        }],
-        aggregated_label: SecurityLabel::bottom(),
-    }
+        vec![TurnPartNode::new(
+            format!("u{turn_index}"),
+            TurnPartRole::UserText,
+            SecurityLabel::sender_supplied(AuthorityTier::UserInput),
+            text,
+        )],
+    )
 }
 
 /// Gemini 3 answers a missing signature with a 400, so a call it did not make carries
@@ -909,16 +910,16 @@ fn malformed_opaque_state_is_dropped() {
     ];
     for (origin, item) in cases {
         let mut turn = user_turn(0, "Hi");
-        turn.parts.push(TurnPartNode {
-            id: "r".into(),
-            role: TurnPartRole::AssistantReasoning {
+        turn.parts.push(TurnPartNode::new(
+            "r",
+            TurnPartRole::AssistantReasoning {
                 origin,
                 signature: None,
                 redacted: true,
             },
-            label: SecurityLabel::sender_supplied(AuthorityTier::UserInput),
-            atom: item.into(),
-        });
+            SecurityLabel::sender_supplied(AuthorityTier::UserInput),
+            item,
+        ));
         let projected =
             project_turn_group(&turn, &Default::default(), &HashSet::new(), origin).unwrap();
         assert_eq!(projected.dropped_reasoning, 1);
@@ -1057,4 +1058,107 @@ fn dropping_old_turns_drops_claude_thinking_after_them() {
     for (provider, model) in [(anthropic, fixed), (ProviderTarget::Gemini, ALL[3].1)] {
         assert_eq!(sent(provider, model, 50_000, true), (3, 3));
     }
+}
+
+fn session(
+    provider: ProviderTarget,
+    model: &str,
+    budget: u32,
+) -> (Session<FramingAwareOracle>, Value) {
+    let input = builder(provider, model)
+        .budget(budget)
+        .max_output_tokens(1_000)
+        .user("Weather in Oslo?")
+        .build()
+        .unwrap();
+    let (session, first, _) = Session::start(&input, FramingAwareOracle::default()).unwrap();
+    (session, serde_json::from_slice(&first.wire_body).unwrap())
+}
+
+fn outputs_for(response: &ModelResponse, text: &str) -> Vec<ToolOutput> {
+    response
+        .tool_calls()
+        .map(|c| ToolOutput::new(c.call_id, text))
+        .collect()
+}
+
+#[test]
+fn a_session_appends_a_reply_like_the_functions_it_wraps() {
+    for ((provider, model), body) in ALL.into_iter().zip(bodies()) {
+        let (mut session, _) = session(provider, model, 32_000);
+        let before = session.layout().clone();
+        let response = session.response_context().parse(&body).unwrap();
+        let outputs = outputs_for(&response, "Rain");
+        session.append_response(&response, &outputs).unwrap();
+        let by_hand = append(&before, response.into_turn(outputs).unwrap());
+        assert_eq!(session.layout(), &by_hand, "{provider:?}");
+        session.render().unwrap();
+        assert_eq!(
+            session.response_context(),
+            &ResponseContext::from_layout(&by_hand)
+        );
+    }
+}
+
+/// The reply and its tool outputs survive a turn that does not fit, and Claude's thinking
+/// is left out once compaction has changed the history before it.
+#[test]
+fn a_reply_that_does_not_fit_is_appended_after_compacting() {
+    let (provider, model) = ALL[0];
+    let (mut session, _) = session(provider, model, 4_000);
+    session
+        .append(
+            session.next_turn().assistant("rain ".repeat(1_200)).build(),
+            vec![],
+        )
+        .unwrap();
+    session
+        .append(session.next_turn().user("And Bergen?").build(), vec![])
+        .unwrap();
+    session.render().unwrap();
+
+    let response = session.response_context().parse(&anthropic_body()).unwrap();
+    let outputs = outputs_for(&response, &"wind ".repeat(700));
+    let before = session.layout().clone();
+    let err = session.append_response(&response, &outputs).unwrap_err();
+    assert!(err.budget_shortfall().is_some(), "{err}");
+    assert_eq!(session.layout(), &before);
+
+    session
+        .compact(2, "sum", "It rains.", &SecurityLabel::bottom(), vec![])
+        .unwrap();
+    session.append_response(&response, &outputs).unwrap();
+    let (request, _) = session.render().unwrap();
+    let body = String::from_utf8(request.wire_body).unwrap();
+    assert!(body.contains("tool_use"));
+    assert!(!body.contains("thinking"), "{body}");
+}
+
+/// What is appended after a request was rendered was not read by the model that answers it.
+#[test]
+fn a_reply_is_labelled_by_the_request_it_answers() {
+    let (provider, model) = ALL[1];
+    let (mut session, _) = session(provider, model, 32_000);
+    let web = TailDeltaInput::new("page", SecurityLabel::external_web(), "A web page.");
+    session.append(None, vec![web]).unwrap();
+    let context = session.response_context();
+    assert_eq!(context.label().provenance, ProvenanceOrigin::SenderSupplied);
+    session.render().unwrap();
+    let context = session.response_context();
+    assert_eq!(context.label().provenance, ProvenanceOrigin::ExternalWeb);
+}
+
+#[test]
+fn a_reply_without_its_tool_outputs_leaves_the_session_unchanged() {
+    let (provider, model) = ALL[0];
+    let (mut session, _) = session(provider, model, 32_000);
+    let before = session.layout().clone();
+    let response = session.response_context().parse(&anthropic_body()).unwrap();
+    let err = session.append_response(&response, &[]).unwrap_err();
+    assert!(matches!(
+        err,
+        CompilePipelineError::Response(ResponseError::MissingToolOutput { .. })
+    ));
+    assert!(err.budget_shortfall().is_none());
+    assert_eq!(session.layout(), &before);
 }

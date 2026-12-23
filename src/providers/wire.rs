@@ -3,13 +3,14 @@
 
 use crate::l0::{
     canonicalize_json_value, sha256_hex, ContentAtom, ProvenanceOrigin, ProviderTarget,
-    RequestParams, SecurityLabel, TurnPartRole,
+    RequestParams, SecurityLabel, TargetModelSpec, TurnPartRole,
 };
 use crate::l2::{L2Layout, LoweredTurnPart};
 use crate::l3::{
     EnvelopeSlot, EnvelopeTemplate, L3Error, L3WireArtifact, MediaSlot, SegmentSpan, SlotEncoding,
 };
 use crate::media::MediaSource;
+use crate::profile::TargetCapabilities;
 
 #[derive(Clone)]
 pub(crate) struct SlotMeta {
@@ -394,17 +395,35 @@ pub(crate) fn push_grouped_part<'a>(
     grouped.push((role, vec![item]));
 }
 
-/// The request's output limit: the answer's tokens plus the thinking budget. Every
-/// provider counts reasoning against this limit, so without the thinking budget a long
+/// The request's output limit: the answer's tokens plus the reasoning reserve.
+/// Every provider counts reasoning against this limit, so without the reserve a long
 /// chain of thought would leave no room for the answer.
 pub(crate) fn max_generated_tokens(layout: &L2Layout) -> Result<u32, L3Error> {
     layout
         .target_model
         .output_headroom
-        .checked_add(layout.target_model.thinking_budget)
+        .checked_add(layout.target_model.reasoning_reserve())
         .ok_or_else(|| {
-            L3Error::InvalidGenerationBudget("output_headroom + thinking_budget overflow".into())
+            L3Error::InvalidGenerationBudget("output_headroom + reasoning reserve overflow".into())
         })
+}
+
+/// Refuses `Reasoning::Off` for a model that always reasons.
+pub(crate) fn require_reasoning_off(
+    target: &TargetModelSpec,
+    caps: &TargetCapabilities,
+) -> Result<(), L3Error> {
+    if caps.can_disable_reasoning {
+        return Ok(());
+    }
+    let instead = match caps.effort_levels.iter().min() {
+        Some(level) => format!("use Reasoning::Effort({level:?}), its lowest level"),
+        None => "use a small Reasoning::Budget".to_string(),
+    };
+    Err(L3Error::UnsupportedReasoning {
+        model_id: target.model_id.clone(),
+        detail: format!("reasoning cannot be turned off; {instead}"),
+    })
 }
 
 /// Top-level keys the sampling settings go under for one provider.
@@ -457,7 +476,7 @@ pub(crate) fn emit_extra_params(
     Ok(())
 }
 
-fn canonical_json(value: &serde_json::Value) -> Result<String, L3Error> {
+pub(crate) fn canonical_json(value: &serde_json::Value) -> Result<String, L3Error> {
     canonicalize_json_value(value).map_err(|e| L3Error::SerializationError(e.to_string()))
 }
 

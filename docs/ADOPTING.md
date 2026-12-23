@@ -117,14 +117,41 @@ nor their URL reach the request.
 
 ## Agent loops
 
-Compile the full input once, then add each new turn with `l2::append_delta`, and lower
-with `l3::compile_l2_to_l3_checked`. `append_delta` applies IFC to the new turn, leaves
-Zones 0-4 byte-identical (its `KeptPrefixReport` proves it) and fails if the budget would
-be exceeded. When history gets long, `l2::compact_turns` replaces the oldest turns with a
-summary you supply; the summary inherits the taint of what it replaces. A reconciled fact
-replaces the earlier version with the same fact or unit ID, unless that version is more
-trusted. Lower a layout only when the model should answer next: a conversation that ends
-with an assistant message is refused for Claude 4.6 and later.
+`session::Session` holds the context of one loop:
+
+```rust,ignore
+let (mut session, request, receipt) = Session::start(&input, oracle)?;
+loop {
+    let body = send(&request.wire_body)?;             // your HTTP client
+    let response = session.response_context().parse(&body)?;
+    let outputs = run_tools(response.tool_calls())?;  // one `ToolOutput` per call
+    session.append_response(&response, &outputs)?;
+    if outputs.is_empty() { break; }                  // the model has answered
+    (request, step_receipt) = session.render()?;
+}
+```
+
+- `append_response` adds the model's reply and its tool outputs as one turn. `append` adds
+  any other turn, such as the user's next message (`next_turn()` builds one).
+- Both apply IFC to the new turn, leave Zones 0-4 byte-identical (the
+  `KeptPrefixReport` proves it) and fail if the budget would be exceeded.
+- `compact` replaces the oldest turns with a summary you supply. The summary inherits the
+  taint of what it replaces. A reconciled fact replaces the earlier version with the same
+  fact or unit ID, unless that version is more trusted.
+- `render` lowers, validates and measures the request. Call it only when the model should
+  answer next: a conversation that ends with an assistant message is refused for Claude
+  4.6 and later. Its `StepReceipt` records the size, the taint and what the provider's
+  prompt cache can reuse from the request before.
+
+When the conversation no longer fits, `append`, `append_response` or `render` returns an
+error whose `budget_shortfall()` is `Some`, with the tokens needed and available. Compact
+and try again. Every other error is a failure to report. A step that fails leaves the session as
+it was, so a turn that failed to append has to be appended again after compacting.
+
+`session.layout()` is what to store between turns, and `Session::from_layout` resumes from
+it. The functions underneath (`l2::append_delta`, `l2::compact_turns`,
+`l3::compile_l2_to_l3_checked`) take and return layouts if you would rather manage them
+yourself.
 
 See `examples/agent_loop.rs`.
 
@@ -132,7 +159,8 @@ See `examples/agent_loop.rs`.
 
 `response::ResponseContext::from_layout(&layout)` parses the reply to the request that
 layout was lowered into. Use that exact layout, because the reply is labelled with what the
-model could read in it.
+model could read in it. A `Session` keeps that context for the last request it rendered
+(`response_context()`), and its `append_response` does the last two steps below.
 
 - `parse(&body)` takes a whole JSON body. `stream()` takes server-sent event bytes in pieces
   of any size and returns text to show as it arrives; `finish()` gives the same result as
@@ -217,9 +245,29 @@ profile is held to at least 1.2x `o200k` on every sample. To tighten the estimat
 `compile_to_l3` uses it to recompile (up to `MAX_BUDGET_RETRIES` times) when the estimate
 was low. `tokens::ByteRatioCounter` keeps the old 4-bytes-per-token estimate.
 
-`max_output_tokens` and `thinking_budget` are reserved before anything else is admitted.
-The request's output limit is their sum on every provider, because providers count
-reasoning against it.
+`max_output_tokens` and the reasoning reserve (below) are set aside before anything else is
+admitted. The request's output limit is their sum on every provider, because providers
+count reasoning against it.
+
+## Reasoning
+
+`TargetModelSpec::reasoning` says how much the model should reason:
+
+| Setting | Builder | Reserved for reasoning |
+|---|---|---|
+| `Reasoning::ProviderDefault` | (default) | nothing |
+| `Reasoning::Off` | `reasoning_mode(Reasoning::Off)` | nothing |
+| `Reasoning::Effort(level)` | `reasoning_effort(level)` | 1,024 (minimal) to 65,536 (max) tokens |
+| `Reasoning::Budget(tokens)` | `thinking_budget(tokens)` | the budget |
+
+ctx-ir maps the setting to the field each model takes. A setting the model has no
+equivalent for, such as turning reasoning off on a model that always reasons, fails with
+`L3Error::UnsupportedReasoning` instead of being dropped or changed. What each model
+accepts is in `TargetCapabilities::{effort_levels, can_disable_reasoning}`; override those
+for a model ctx-ir has wrong.
+
+`ProviderDefault` reserves nothing, but many current models reason by default and count it
+against the output limit. Set an effort, or a larger `max_output_tokens`, for those.
 
 ## Receipts and cache diagnostics
 
@@ -246,7 +294,8 @@ rewritten history entry) and how much is still reusable. Appending turns with
 `append_delta` always preserves the prefix; recompiling from L0 preserves it only when
 nothing ahead of the new turn changed. Providers add their own rules (minimum cacheable
 length, breakpoints, expiry), so a preserved prefix is required for a hit, not a promise
-of one. For an `append_delta` layout, use `CacheFingerprint::of(&layout)`.
+of one. A `Session` makes this comparison for you (`StepReceipt::cache_change`); for a
+layout you manage yourself, use `CacheFingerprint::of(&layout)`.
 
 ## Cache profiles and target capabilities
 
@@ -334,6 +383,14 @@ The opening turn is a trusted user message sent only when there is no conversati
 including when budgeting dropped all of it. Its tokens are always counted in the fixed
 overhead.
 
+## Sending or storing a request
+
+`L3WireArtifact` holds the request and the data to audit it: the envelope, the decoded
+segments and where each one came from. To pass on only what is sent, use
+`artifact.request()` or `into_request()`, which give a `WireRequest` (provider, body,
+digest). Bodies and segments serialize as text. Artifacts stored by earlier versions, which
+wrote them as arrays of numbers, still load.
+
 ## Persisting plans and layouts
 
 `L1Plan` and `L2Layout` serialize with serde, so a long-running agent can store its layout
@@ -373,6 +430,11 @@ ctx-ir alongside, and compare:
 Switch when the comparison holds up, starting with one consumer.
 
 ## Stability
+
+Most public structs and enums are `#[non_exhaustive]`, so a new field or variant does not
+break you. Build inputs with `ContextBuilder`, or with a constructor (`SourceUnit::new`,
+`TurnGroup::new`, `L0ContextInput::new` and so on) and then set the fields you need. Give a
+`match` on one of the enums a `_` arm.
 
 `tests/golden/` holds the exact request each provider lowering produces for one
 representative input. A change to those files changes the bytes every caller sends, which

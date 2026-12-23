@@ -45,19 +45,11 @@ fn layout_text(l: &L2Layout, oracle: &FramingAwareOracle) -> String {
 }
 
 fn reconciled(id: &str, statement: &str, label: SecurityLabel) -> FactSegmentInput {
-    FactSegmentInput {
-        unit_id: id.into(),
-        display_name: id.into(),
-        fact: FactBlock {
-            fact_id: id.into(),
-            statement: statement.into(),
-            status: FactStatus::Verified,
-            standing_score_bp: None,
-            metadata: json!({}),
-        },
-        label,
-        required: false,
-    }
+    let mut input =
+        FactSegmentInput::new(FactBlock::new(id, statement, FactStatus::Verified), label);
+    input.unit_id = id.into();
+    input.display_name = id.into();
+    input
 }
 
 fn trusted_fact() -> SecurityLabel {
@@ -187,10 +179,9 @@ fn reconciled_fact_replaces_the_old_version() {
 }
 
 fn no_external() -> AttemptPolicy {
-    AttemptPolicy {
-        disclosure_caveats: vec![Caveat::NoExternalContent],
-        ..Default::default()
-    }
+    let mut policy = AttemptPolicy::default();
+    policy.disclosure_caveats = vec![Caveat::NoExternalContent];
+    policy
 }
 
 fn web_turn(b: ContextBuilder, text: &str, call: &str) -> ContextBuilder {
@@ -281,25 +272,23 @@ fn edited_stored_history_is_refused() {
             .user("next")
             .irreversible_actions(true),
     );
-    let delta = TailDeltaInput {
-        delta_id: "d1".into(),
-        display_name: "d1".into(),
-        label: SecurityLabel::external_web(),
-        atom: "RAW".into(),
+    let delta = {
+        let mut delta = TailDeltaInput::new("d1", SecurityLabel::external_web(), "RAW");
+        delta.display_name = "d1".into();
+        delta
     };
     let (l, _) = append_delta(&l, None, vec![delta], &o).unwrap();
     let (l, _) = append_delta(
         &l,
-        Some(TurnGroup {
-            turn_index: 9,
-            parts: vec![TurnPartNode {
-                id: "p9".into(),
-                role: TurnPartRole::UserText,
-                label: SecurityLabel::sender_supplied(AuthorityTier::UserInput),
-                atom: "go".into(),
-            }],
-            aggregated_label: SecurityLabel::bottom(),
-        }),
+        Some(TurnGroup::new(
+            9,
+            vec![TurnPartNode::new(
+                "p9",
+                TurnPartRole::UserText,
+                SecurityLabel::sender_supplied(AuthorityTier::UserInput),
+                "go",
+            )],
+        )),
         vec![],
         &o,
     )

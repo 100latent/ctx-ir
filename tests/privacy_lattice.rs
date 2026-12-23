@@ -40,6 +40,7 @@ fn model_for(provider: ProviderTarget) -> &'static str {
         ProviderTarget::Anthropic => "claude-sonnet-5-5",
         ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => "gpt-6.2-sol",
         ProviderTarget::Gemini => "gemini-4-neon",
+        _ => unreachable!("no such provider in these tests"),
     }
 }
 
@@ -60,12 +61,10 @@ fn marker(tag: &str) -> String {
 
 /// A data unit whose text is `marker(tag)`.
 fn data_unit(tag: &str, label: SecurityLabel, required: bool) -> SourceUnit {
-    SourceUnit {
-        id: format!("u-{tag}"),
-        display_name: format!("u-{tag}"),
-        authority: label.authority,
+    SourceUnit::new(
+        format!("u-{tag}"),
         label,
-        retention: if required {
+        if required {
             Retention::Required(RequiredReason::SafetyConstraint)
         } else {
             Retention::Optional {
@@ -74,11 +73,8 @@ fn data_unit(tag: &str, label: SecurityLabel, required: bool) -> SourceUnit {
                 zone_hint: OptionalZone::MissionMemory,
             }
         },
-        verifiable_claim: false,
-        atom: ContentAtom::Text(marker(tag)),
-        alternates: Vec::new(),
-        tool_definition: None,
-    }
+        ContentAtom::Text(marker(tag)),
+    )
 }
 
 /// A minimal conversation whose own content is `Public` and `SenderSupplied`, so the
@@ -98,11 +94,10 @@ fn base(provider: ProviderTarget, policy: AttemptPolicy) -> ContextBuilder {
 }
 
 fn policy(caveats: Vec<Caveat>, hired_delegation: bool) -> AttemptPolicy {
-    AttemptPolicy {
-        disclosure_caveats: caveats,
-        hired_delegation,
-        ..AttemptPolicy::default()
-    }
+    let mut policy = AttemptPolicy::default();
+    policy.disclosure_caveats = caveats;
+    policy.hired_delegation = hired_delegation;
+    policy
 }
 
 fn wire_text(input: &L0ContextInput) -> Result<String, CompilePipelineError> {
@@ -321,9 +316,10 @@ fn secret_never_reaches_any_provider_in_any_form() {
     let atom_digest = canonical_atom_digest(&ContentAtom::Text(secret.clone())).unwrap();
     for provider in PROVIDERS {
         for provenance in ProvenanceOrigin::ALL {
-            let p = AttemptPolicy {
-                irreversible_actions: true,
-                ..AttemptPolicy::default()
+            let p = {
+                let mut policy = AttemptPolicy::default();
+                policy.irreversible_actions = true;
+                policy
             };
             let input = base(provider, p)
                 .unit(data_unit(
@@ -557,11 +553,7 @@ fn degradable_unit(tag: &str, label: SecurityLabel) -> SourceUnit {
     let mut unit = data_unit(&format!("{tag}-full"), label, false);
     unit.id = format!("u-{tag}");
     unit.atom = ContentAtom::Text("filler text that is far too long. ".repeat(400));
-    unit.alternates = vec![AlternateForm {
-        form: RepresentationForm::Compact,
-        producer_digest_sha256: canonical_atom_digest(&alt_atom).unwrap(),
-        atom: alt_atom,
-    }];
+    unit.alternates = vec![AlternateForm::new(RepresentationForm::Compact, alt_atom).unwrap()];
     unit
 }
 
@@ -729,9 +721,10 @@ fn compaction_summary_carries_the_label_of_what_it_was_written_from() {
 #[test]
 fn compaction_summary_of_web_turns_is_redacted_under_irreversible_actions() {
     let input = ContextBuilder::new(ProviderTarget::Anthropic, "claude-sonnet-5-5")
-        .policy(AttemptPolicy {
-            irreversible_actions: true,
-            ..AttemptPolicy::default()
+        .policy({
+            let mut policy = AttemptPolicy::default();
+            policy.irreversible_actions = true;
+            policy
         })
         .system("sys", "You answer questions.")
         .user_with_label("from the web", SecurityLabel::external_web())
@@ -753,19 +746,14 @@ fn compaction_summary_of_web_turns_is_redacted_under_irreversible_actions() {
 }
 
 fn fact_input(tag: &str, label: SecurityLabel, required: bool) -> FactSegmentInput {
-    FactSegmentInput {
-        unit_id: format!("fact-{tag}"),
-        display_name: format!("fact-{tag}"),
-        fact: FactBlock {
-            fact_id: format!("fact-{tag}"),
-            statement: marker(tag),
-            status: FactStatus::Verified,
-            standing_score_bp: None,
-            metadata: serde_json::json!({}),
-        },
+    let mut input = FactSegmentInput::new(
+        FactBlock::new(format!("fact-{tag}"), marker(tag), FactStatus::Verified),
         label,
-        required,
-    }
+    );
+    input.unit_id = format!("fact-{tag}");
+    input.display_name = format!("fact-{tag}");
+    input.required = required;
+    input
 }
 
 #[test]
@@ -838,11 +826,10 @@ fn deltas_and_new_turns_are_held_to_the_policy() {
         ProviderTarget::Anthropic,
         policy(vec![Caveat::NoExternalContent], true),
     );
-    let delta = |tag: &str, l: SecurityLabel| TailDeltaInput {
-        delta_id: format!("d-{tag}"),
-        display_name: format!("d-{tag}"),
-        label: l,
-        atom: ContentAtom::Text(marker(tag)),
+    let delta = |tag: &str, l: SecurityLabel| {
+        let mut delta = TailDeltaInput::new(format!("d-{tag}"), l, ContentAtom::Text(marker(tag)));
+        delta.display_name = format!("d-{tag}");
+        delta
     };
     let (next, report) = append_delta(
         &layout,
@@ -879,15 +866,16 @@ fn deltas_and_new_turns_are_held_to_the_policy() {
     }
 
     // A new turn carrying excluded content refuses.
-    let turn = |l: SecurityLabel| TurnGroup {
-        turn_index: 99,
-        parts: vec![TurnPartNode {
-            id: "new".into(),
-            role: TurnPartRole::UserText,
-            label: l,
-            atom: ContentAtom::Text(marker("turn")),
-        }],
-        aggregated_label: SecurityLabel::bottom(),
+    let turn = |l: SecurityLabel| {
+        TurnGroup::new(
+            99,
+            vec![TurnPartNode::new(
+                "new",
+                TurnPartRole::UserText,
+                l,
+                ContentAtom::Text(marker("turn")),
+            )],
+        )
     };
     for (l, reason) in [
         (

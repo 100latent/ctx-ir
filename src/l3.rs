@@ -11,6 +11,7 @@ use std::fmt;
 
 /// Encoding strategy for a dynamic slot inside `EnvelopeTemplate`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum SlotEncoding {
     /// Decoded UTF-8 bytes encoded as a canonical JSON string literal `"..."`.
     JsonString,
@@ -36,12 +37,14 @@ pub struct EnvelopeSlot {
 pub struct EnvelopeTemplate {
     pub provider: ProviderTarget,
     pub model_id: String,
+    #[serde(with = "crate::text_bytes::list")]
     pub chunks: Vec<Vec<u8>>,
     pub slots: Vec<EnvelopeSlot>,
 }
 
 /// Exact byte-offset span and provenance attribution for one slot on the wire.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SegmentSpan {
     pub slot_index: usize,
     pub encoding: SlotEncoding,
@@ -58,6 +61,7 @@ pub struct SegmentSpan {
 /// text. The provider bills an image per image, not per byte, so [`measure_artifact`]
 /// measures the request with these slots emptied and adds `billed_tokens` for each.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MediaSlot {
     pub slot_index: usize,
     /// [`crate::media::billed_media_tokens`] of the image.
@@ -66,11 +70,14 @@ pub struct MediaSlot {
 
 /// Complete L3 output handed to a model gateway and audit verifier.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct L3WireArtifact {
     pub provider: ProviderTarget,
+    #[serde(with = "crate::text_bytes")]
     pub wire_body: Vec<u8>,
     pub whole_request_digest: String,
     pub envelope: EnvelopeTemplate,
+    #[serde(with = "crate::text_bytes::list")]
     pub decoded_segments: Vec<Vec<u8>>,
     pub segment_map: Vec<SegmentSpan>,
     pub attempt_taint: SecurityLabel,
@@ -80,8 +87,42 @@ pub struct L3WireArtifact {
     pub media_slots: Vec<MediaSlot>,
 }
 
+/// The request on its own, without the audit data an [`L3WireArtifact`] carries: what to
+/// send, log or pass across a process boundary. The body serializes as a string.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct WireRequest {
+    pub provider: ProviderTarget,
+    /// The exact bytes to send. Always UTF-8 JSON.
+    #[serde(with = "crate::text_bytes")]
+    pub body: Vec<u8>,
+    /// SHA-256 of `body`, as in the receipt.
+    pub digest: String,
+}
+
+impl L3WireArtifact {
+    /// Copies out the request.
+    pub fn request(&self) -> WireRequest {
+        WireRequest {
+            provider: self.provider,
+            body: self.wire_body.clone(),
+            digest: self.whole_request_digest.clone(),
+        }
+    }
+
+    /// Keeps the request and drops the audit data.
+    pub fn into_request(self) -> WireRequest {
+        WireRequest {
+            provider: self.provider,
+            body: self.wire_body,
+            digest: self.whole_request_digest,
+        }
+    }
+}
+
 /// Result of lifting an existing `wire_body` back through an `EnvelopeTemplate`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LiftedEnvelope {
     pub decoded_segments: Vec<Vec<u8>>,
     pub spans: Vec<SegmentSpan>,
@@ -89,6 +130,7 @@ pub struct LiftedEnvelope {
 
 /// Translation-validation audit report for an `L3WireArtifact`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ValidationReport {
     pub provider: ProviderTarget,
     pub byte_exact_rebuild: bool,
@@ -101,6 +143,7 @@ pub struct ValidationReport {
 
 /// Errors arising during L3 lowering, envelope materialization, lifting, or validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum L3Error {
     SerializationError(String),
     EmptyConversation,
@@ -133,6 +176,11 @@ pub enum L3Error {
         detail: String,
     },
     ValidationFailed(String),
+    /// The model does not support the [`Reasoning`](crate::reasoning::Reasoning) setting.
+    UnsupportedReasoning {
+        model_id: String,
+        detail: String,
+    },
     /// The lowered request, as measured by the oracle, exceeds the usable input budget.
     FinalBudgetExceeded {
         measured_tokens: u32,
@@ -183,6 +231,9 @@ impl fmt::Display for L3Error {
             }
             Self::EnvelopeMismatch { detail } => write!(f, "envelope lift mismatch: {detail}"),
             Self::ValidationFailed(msg) => write!(f, "L3 wire validation failed: {msg}"),
+            Self::UnsupportedReasoning { model_id, detail } => {
+                write!(f, "model '{model_id}': {detail}")
+            }
             Self::FinalBudgetExceeded {
                 measured_tokens,
                 usable_budget,
@@ -638,10 +689,9 @@ pub fn validate_wire_artifact(artifact: &L3WireArtifact) -> Result<ValidationRep
 mod tests {
     use super::*;
     use crate::l0::{
-        AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, DisclosureScope,
-        EncryptionScope, FactBlock, FactStatus, L0ContextInput, OptionalZone, PriorityTier,
-        RequiredReason, Retention, RiskTier, SourceUnit, TargetModelSpec, ToolDefinition,
-        TurnGroup, TurnPartNode, TurnPartRole,
+        AttemptPolicy, AuthorityTier, ContentAtom, DisclosureScope, EncryptionScope, FactBlock,
+        FactStatus, L0ContextInput, OptionalZone, PriorityTier, RequiredReason, Retention,
+        SourceUnit, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
     };
     use crate::l1::{compile_l0_to_l1, FramingAwareOracle};
     use crate::l2::compile_l1_to_l2;
@@ -667,14 +717,11 @@ mod tests {
                 context_window: 128_000,
                 requested_budget: Some(64_000),
                 output_headroom: 4_096,
-                thinking_budget: 1_024,
-                durable_zone_quantum: 4_096,
+                reasoning: crate::reasoning::Reasoning::Budget(1_024),
                 instruction_role: Default::default(),
             },
-            consumer: ConsumerProfile::AgentExecution,
             policy: AttemptPolicy {
                 irreversible_actions: false,
-                risk_level: RiskTier::Medium,
                 disclosure_caveats: vec![],
                 blind_evaluation: false,
                 hired_delegation: false,

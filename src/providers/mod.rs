@@ -34,7 +34,7 @@ pub(crate) fn capabilities(target: &TargetModelSpec) -> TargetCapabilities {
     match target.provider {
         ProviderTarget::Anthropic => anthropic::capabilities(&model),
         ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => {
-            openai::capabilities(target.provider)
+            openai::capabilities(target.provider, &model)
         }
         ProviderTarget::Gemini => gemini::capabilities(&model),
     }

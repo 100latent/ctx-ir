@@ -2,6 +2,7 @@
 
 use crate::l0::ProviderTarget;
 use crate::profile::{TargetCapabilities, ThinkingMode};
+use crate::reasoning::ReasoningEffort;
 
 /// Defaults for `model`, a lowercased model ID.
 pub(crate) fn capabilities(model: &str) -> TargetCapabilities {
@@ -18,6 +19,8 @@ pub(crate) fn capabilities(model: &str) -> TargetCapabilities {
         } else {
             ThinkingMode::Adaptive
         },
+        effort_levels: effort_levels(model),
+        can_disable_reasoning: !always_thinks(model),
     }
 }
 
@@ -42,6 +45,29 @@ fn anthropic_min_cacheable(model: &str) -> u32 {
     }
 }
 
+/// Effort levels by model (checked 2026-12-23). Claude 4.5 and earlier get a token budget:
+/// of those only Opus 4.5 takes effort at all, and it is deprecated.
+fn effort_levels(model: &str) -> Vec<ReasoningEffort> {
+    use ReasoningEffort::{High, Low, Max, Medium, XHigh};
+    if anthropic_model_uses_budget_thinking(model) {
+        vec![]
+    } else if anthropic_version(model) == Some((4, 6)) || model.contains("mythos-preview") {
+        vec![Low, Medium, High, Max]
+    } else {
+        vec![Low, Medium, High, XHigh, Max]
+    }
+}
+
+/// Models that return a 400 for `thinking: {"type": "disabled"}` (checked 2026-12-23):
+/// every Fable and Mythos, and Opus and Sonnet from 5.5.
+fn always_thinks(model: &str) -> bool {
+    let has = |s: &str| model.contains(s);
+    has("fable")
+        || has("mythos")
+        || ((has("opus") || has("sonnet"))
+            && anthropic_version(model).is_some_and(|version| version >= (5, 5)))
+}
+
 /// Whether an Anthropic model ID predates adaptive thinking (Claude 4.5 and earlier), and
 /// so still takes `thinking: {type: "enabled", budget_tokens}`. Accepts first-party IDs
 /// (`claude-sonnet-4-5-20250929`, `claude-3-7-sonnet-latest`), Bedrock IDs with or without
@@ -49,6 +75,12 @@ fn anthropic_min_cacheable(model: &str) -> u32 {
 /// (`claude-opus-4@20250514`) and path-style IDs. Unrecognised IDs are treated as current
 /// models (adaptive thinking).
 pub(crate) fn anthropic_model_uses_budget_thinking(model_id: &str) -> bool {
+    anthropic_version(model_id).is_some_and(|version| version < (4, 6))
+}
+
+/// The `(major, minor)` version in an Anthropic model ID, in any of the forms
+/// [`anthropic_model_uses_budget_thinking`] accepts.
+fn anthropic_version(model_id: &str) -> Option<(u32, u32)> {
     let lower = model_id.to_ascii_lowercase();
     let mut id = lower.as_str();
     if let Some(pos) = id.rfind('/') {
@@ -58,22 +90,18 @@ pub(crate) fn anthropic_model_uses_budget_thinking(model_id: &str) -> bool {
         id = &id[pos + "anthropic.".len()..];
     }
     let id = id.split(['@', ':']).next().unwrap_or(id);
-    let Some(rest) = id.strip_prefix("claude-") else {
-        return false;
-    };
+    let rest = id.strip_prefix("claude-")?;
     let is_version =
         |t: &str| !t.is_empty() && t.len() <= 2 && t.bytes().all(|b| b.is_ascii_digit());
     let tokens: Vec<&str> = rest.split(['-', '.']).collect();
-    let Some(first_num) = tokens.iter().position(|t| is_version(t)) else {
-        return false;
-    };
+    let first_num = tokens.iter().position(|t| is_version(t))?;
     let major: u32 = tokens[first_num].parse().unwrap_or(0);
     let minor: u32 = tokens
         .get(first_num + 1)
         .filter(|t| is_version(t))
         .and_then(|t| t.parse().ok())
         .unwrap_or(0);
-    major < 4 || (major == 4 && minor < 6)
+    Some((major, minor))
 }
 
 #[cfg(test)]
