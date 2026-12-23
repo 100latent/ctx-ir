@@ -1,10 +1,9 @@
 //! L2: Explicit 6-zone monotonic prefix layout, injective escaping,
 //! pure `append_delta`, and `TurnGroup` compaction with taint-join preservation.
 
-use crate::ifc::is_redacted_atom;
 use crate::ifc::{
-    check_attempt_taint, evaluate_ifc, opaque_handle, project_atom, project_turn_group,
-    safe_identifier, AtomClass, IfcDecision, IfcRefusalReason, RetentionClass,
+    check_attempt_taint, evaluate_ifc, is_redacted_atom, opaque_handle, project_atom,
+    project_turn_group, safe_identifier, AtomClass, IfcDecision, IfcRefusalReason, RetentionClass,
 };
 use crate::l0::RequestParams;
 use crate::l0::{

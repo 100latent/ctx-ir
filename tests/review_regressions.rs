@@ -238,6 +238,31 @@ fn refused_old_turn_is_omitted_not_fatal() {
 }
 
 #[test]
+fn old_secret_turn_is_omitted_and_reported_as_secret() {
+    let secret = SecurityLabel {
+        disclosure: DisclosureScope::Secret,
+        ..SecurityLabel::sender_supplied(AuthorityTier::UserInput)
+    };
+    let b = claude()
+        .user_with_label("API-KEY-123", secret.clone())
+        .assistant("ok")
+        .user("LAST");
+    let r = try_compile(b).unwrap();
+    let text = String::from_utf8(r.artifact.wire_body.clone()).unwrap();
+    assert!(text.contains("LAST") && !text.contains("API-KEY-123"));
+    assert_eq!(r.receipt.omissions.len(), 1);
+    assert_eq!(r.receipt.omissions[0].unit_id, "turn:0");
+    assert_eq!(
+        r.receipt.omissions[0].reason,
+        OmissionReason::SecretExcluded
+    );
+    assert!(r.receipt.attempt_taint.disclosure < DisclosureScope::Secret);
+
+    // The newest turn is still required.
+    assert!(try_compile(claude().user_with_label("API-KEY-123", secret)).is_err());
+}
+
+#[test]
 fn refused_newest_turn_still_fails_closed() {
     let b = web_turn(claude().user("FIRST").assistant("ok"), "NOW", "c1");
     assert!(matches!(

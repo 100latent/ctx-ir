@@ -1034,6 +1034,7 @@ pub fn compile_l0_to_l1(
                     IfcRefusalReason::HiredDelegationConfidential => {
                         OmissionReason::ConfidentialDelegationBlocked
                     }
+                    IfcRefusalReason::SecretContent => OmissionReason::SecretExcluded,
                     _ => OmissionReason::CaveatRefused,
                 };
                 candidate_turns.clear();

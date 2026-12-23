@@ -107,8 +107,9 @@ impl AuthorityTier {
 /// - `Secret`: never reaches any model under any policy, in any form: not in full, not
 ///   as a redacted projection, a digest or an alternate form, and not through compaction
 ///   or an incremental delta. Use it for credentials, keys and anything else whose mere
-///   digest could matter. An optional `Secret` unit or delta is omitted; a required unit,
-///   a history part or a compaction summary carrying `Secret` refuses the compile.
+///   digest could matter. An optional `Secret` unit or delta is omitted, and so is an
+///   older history turn, with everything before it. A required unit, the newest history
+///   turn or a compaction summary carrying `Secret` refuses the compile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum DisclosureScope {
     Public,
