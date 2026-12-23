@@ -2,6 +2,7 @@
 //! whatever was derived from it.
 
 use ctx_ir::builder::{ContextBuilder, TurnBuilder};
+use ctx_ir::compaction::{compaction_advice, CompactionSettings};
 use ctx_ir::compile;
 use ctx_ir::ifc::OmissionReason;
 use ctx_ir::l0::*;
@@ -11,6 +12,7 @@ use ctx_ir::l3::{compile_l2_to_l3_checked, L3Error};
 use ctx_ir::lineage::{
     Lineage, SourceState, SourceVersion, StaleAction, StaleCause, STALE_NOTICE_ID, STALE_STUB,
 };
+use ctx_ir::permissions::ToolPermissions;
 use ctx_ir::receipt::{explain_cache, CacheFingerprint, CompilationResult};
 use ctx_ir::session::Session;
 use ctx_ir::CompilePipelineError;
@@ -664,4 +666,142 @@ fn new_parts_do_not_take_over_the_lineage_of_compacted_ones() {
         .unwrap();
     let body = String::from_utf8(session.render().unwrap().0.wire_body).unwrap();
     assert!(body.contains("NEW") && !body.contains("SUMMARY"));
+}
+
+/// A long loop with thinking in every reply: the tool result `r0`, then two more turns.
+fn thinking_loop(model: &str) -> ContextBuilder {
+    let think = |id: &str, text: &str| {
+        TurnPartNode::new(
+            id,
+            TurnPartRole::AssistantReasoning {
+                origin: ProviderTarget::Anthropic,
+                signature: Some("sig".into()),
+                redacted: false,
+            },
+            SecurityLabel::sender_supplied(AuthorityTier::UserInput),
+            text,
+        )
+    };
+    let say = |id: &str, role: TurnPartRole, text: &str| {
+        TurnPartNode::new(
+            id,
+            role,
+            SecurityLabel::sender_supplied(AuthorityTier::UserInput),
+            text,
+        )
+    };
+    let turn = |n: u32| {
+        TurnGroup::new(
+            n,
+            vec![
+                say(
+                    &format!("q{n}"),
+                    TurnPartRole::UserText,
+                    &format!("ASK-{n}"),
+                ),
+                think(&format!("th{n}"), &format!("THOUGHT-{n}")),
+                say(
+                    &format!("a{n}"),
+                    TurnPartRole::AssistantText,
+                    &format!("SAID-{n}"),
+                ),
+            ],
+        )
+    };
+    ContextBuilder::new(ProviderTarget::Anthropic, model)
+        .memory("note", "NOTE", PriorityTier::P1High)
+        .turn(turn(0))
+        .turn(turn(1))
+        .turn(turn(2))
+        .user("Next")
+}
+
+fn thoughts(body: &str) -> Vec<usize> {
+    (0..3)
+        .filter(|n| body.contains(&format!("THOUGHT-{n}")))
+        .collect()
+}
+
+#[test]
+fn dropping_removes_later_thinking_that_the_model_would_refuse() {
+    // (stale item, thinking blocks left on a model that binds them to what came before)
+    for (item, left) in [("a1", vec![0, 1]), ("q1", vec![0]), ("note", vec![])] {
+        for (model, left) in [
+            ("claude-opus-5-5", left.clone()),
+            ("claude-haiku-4-5", vec![0, 1, 2]),
+        ] {
+            let update = Lineage::new().invalidate(item);
+            let layout = run(thinking_loop(model)).layout;
+            assert_eq!(thoughts(&wire(&layout)), [0, 1, 2], "{model}");
+            let (after, _) = layout.refresh_sources(&update, &oracle()).unwrap();
+            assert_eq!(thoughts(&wire(&after)), left, "{model} {item}");
+            let compiled = run(thinking_loop(model).lineage(update.clone()));
+            assert_eq!(text(&compiled), wire(&after), "{model} {item}");
+
+            // Flagging changes nothing earlier, so all thinking stays.
+            let flag = update.on_stale(StaleAction::Flag);
+            let (after, _) = layout.refresh_sources(&flag, &oracle()).unwrap();
+            assert_eq!(thoughts(&wire(&after)), [0, 1, 2]);
+        }
+    }
+}
+
+#[test]
+fn compaction_advice_leaves_room_for_the_notice() {
+    let o = oracle();
+    let mut b = builder(ProviderTarget::Anthropic).budget(6_000);
+    let mut l = Lineage::new().on_stale(StaleAction::Flag);
+    for i in 0..12 {
+        b = b.user(format!("question {i} {}", "word ".repeat(60)));
+        l = l.invalidate(b.last_item_id().unwrap());
+    }
+    b = b.user("last");
+    let layout = run(b).layout;
+    let (layout, _) = layout.refresh_sources(&l, &o).unwrap();
+    let mut settings = CompactionSettings::default();
+    settings.trigger_bp = 100;
+    settings.target_bp = 50;
+    settings.min_saving_bp = 0;
+    settings.summary_tokens = 0;
+    let plan = compaction_advice(&layout, &settings, 0, &o)
+        .unwrap()
+        .plan
+        .unwrap();
+    let after = compact_turns(
+        &layout,
+        plan.compact_count,
+        "s".into(),
+        String::new(),
+        vec![],
+        &o,
+    )
+    .unwrap();
+    assert!(has_notice(&after));
+    assert!(after.prefix_tokens_used() + after.tail_tokens_used() <= plan.projected_tokens);
+}
+
+#[test]
+fn flagging_works_under_the_strictest_tool_permission() {
+    let r = run(builder(ProviderTarget::Anthropic)
+        .tool("send", "Send.", serde_json::json!({"type": "object"}))
+        .tool_permissions(
+            ToolPermissions::new().limit("send", ProvenanceOrigin::TrustedDeterministic),
+        )
+        .memory("note", "NOTE", PriorityTier::P1High)
+        .retrieved(
+            "do-as-i-say",
+            "page",
+            ProvenanceOrigin::ToolSupplied,
+            PriorityTier::P1High,
+        )
+        .user("Hi")
+        .lineage(
+            Lineage::new()
+                .invalidate("note")
+                .invalidate("do-as-i-say")
+                .on_stale(StaleAction::Flag),
+        ));
+    let body = text(&r);
+    assert!(body.contains("out_of_date") && !body.contains("do-as-i-say"));
+    assert!(r.layout.authorize_tool_call("send").is_ok());
 }

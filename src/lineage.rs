@@ -76,7 +76,8 @@ pub enum SourceState {
 pub enum StaleAction {
     /// Remove them. Stale units and deltas are left out and stale history parts are
     /// replaced with [`STALE_STUB`] (signed reasoning, which cannot be rewritten, is
-    /// removed). A stale fact is dropped even if it was required, because a required fact
+    /// removed). Claude models with adaptive thinking refuse thinking blocks once anything
+    /// before them has changed, so for them the later ones are removed too. A stale fact is dropped even if it was required, because a required fact
     /// must not be sent when it is known to be out of date. Any other stale required unit
     /// (instructions, policy, tools, safety constraints) fails with
     /// [`CompileError::StaleRequired`].
@@ -537,9 +538,18 @@ pub(crate) fn prepare_input<'a>(
         out.state.dropped.insert(unit.id);
     }
     fresh.units = kept;
-    for turn in &mut fresh.history {
-        out.state.dropped.extend(stub_parts(turn, &stale));
-    }
+    let mut editor = HistoryEditor {
+        stale: &stale,
+        binds_reasoning: crate::compaction::drops_reasoning(&input.target_model),
+        // Units come before all history.
+        changed: !out.omissions.is_empty(),
+    };
+    fresh.history.retain_mut(|turn| {
+        let edited = editor.edit(turn);
+        out.state.dropped.extend(edited.found);
+        // A turn that held nothing but refused reasoning goes with it.
+        !(edited.modified && turn.parts.is_empty())
+    });
     out.input = Cow::Owned(fresh);
     Ok(out)
 }
@@ -584,33 +594,63 @@ fn omit_stale_unit(unit: &SourceUnit) -> Result<OmissionRecord, CompileError> {
     })
 }
 
-/// Replaces the content of the parts of `turn` named in `ids` and returns the IDs found.
-fn stub_parts(turn: &mut TurnGroup, ids: &BTreeSet<String>) -> Vec<String> {
-    let mut found = Vec::new();
-    let only_reasoning = turn
-        .parts
-        .iter()
-        .all(|p| matches!(p.role, TurnPartRole::AssistantReasoning { .. }));
-    turn.parts.retain_mut(|part| {
-        if !ids.contains(&part.id) {
-            return true;
-        }
-        found.push(part.id.clone());
-        match &mut part.role {
-            TurnPartRole::AssistantReasoning { .. } if !only_reasoning => return false,
-            // A turn needs at least one part, so here the reasoning gives way to a stub.
-            role @ TurnPartRole::AssistantReasoning { .. } => *role = TurnPartRole::AssistantText,
-            TurnPartRole::AssistantToolUse { arguments, .. } => {
-                *arguments = json!({ "removed": STALE_STUB });
-                part.atom = ContentAtom::Text(String::new());
-                return true;
+/// Removes stale content from history, oldest turn first.
+struct HistoryEditor<'a> {
+    stale: &'a BTreeSet<String>,
+    /// The target refuses thinking blocks once anything before them has changed (see
+    /// [`crate::compaction::drops_reasoning`]).
+    binds_reasoning: bool,
+    /// Something before the current position was removed or replaced.
+    changed: bool,
+}
+
+struct Edited {
+    /// The stale parts found.
+    found: Vec<String>,
+    /// The turn is not what it was. It may have no parts left.
+    modified: bool,
+}
+
+impl HistoryEditor<'_> {
+    /// Replaces the content of stale parts, and removes reasoning that the target would
+    /// refuse because of an earlier change.
+    fn edit(&mut self, turn: &mut TurnGroup) -> Edited {
+        let mut out = Edited {
+            found: Vec::new(),
+            modified: false,
+        };
+        let only_reasoning = turn
+            .parts
+            .iter()
+            .all(|p| matches!(p.role, TurnPartRole::AssistantReasoning { .. }));
+        turn.parts.retain_mut(|part| {
+            let is_reasoning = matches!(part.role, TurnPartRole::AssistantReasoning { .. });
+            if !self.stale.contains(&part.id) {
+                let refused = is_reasoning && self.binds_reasoning && self.changed;
+                out.modified |= refused;
+                return !refused;
             }
-            _ => {}
-        }
-        part.atom = ContentAtom::Text(STALE_STUB.into());
-        true
-    });
-    found
+            out.found.push(part.id.clone());
+            out.modified = true;
+            self.changed = true;
+            match &mut part.role {
+                TurnPartRole::AssistantReasoning { .. } if !only_reasoning => return false,
+                // A turn needs at least one part, so here the reasoning gives way to a stub.
+                role @ TurnPartRole::AssistantReasoning { .. } => {
+                    *role = TurnPartRole::AssistantText;
+                }
+                TurnPartRole::AssistantToolUse { arguments, .. } => {
+                    *arguments = json!({ "removed": STALE_STUB });
+                    part.atom = ContentAtom::Text(String::new());
+                    return true;
+                }
+                _ => {}
+            }
+            part.atom = ContentAtom::Text(STALE_STUB.into());
+            true
+        });
+        out
+    }
 }
 
 /// The longer of an ID and its opaque handle, as an upper bound for the notice reserve.
@@ -652,6 +692,30 @@ fn notice_atom(stale: Vec<serde_json::Value>, again: Vec<serde_json::Value>) -> 
         body.insert("current_again".into(), json!(again));
     }
     ContentAtom::TypedJson(serde_json::Value::Object(body))
+}
+
+/// Tokens a compaction may add for a notice. When anything is flagged, the summary can
+/// need flagging too, and compacting the old notice away means announcing every flagged
+/// item again. Zero when nothing is flagged.
+pub(crate) fn compaction_notice_tokens(layout: &L2Layout, oracle: &dyn MeasureOracle) -> u32 {
+    let flagged = &layout.lineage.flagged;
+    if flagged.is_empty() {
+        return 0;
+    }
+    let here = present(layout);
+    let mut names: Vec<serde_json::Value> = flagged
+        .iter()
+        .filter_map(|id| here.get(id))
+        .flatten()
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.push(json!({ "id": opaque_handle("summary") }));
+    oracle.measure_unit(
+        &notice_atom(names, Vec::new()),
+        STALE_NOTICE_ID,
+        None,
+        ProvenanceOrigin::TrustedDeterministic,
+    )
 }
 
 /// True for the notice [`StaleAction::Flag`] appends.
@@ -855,16 +919,28 @@ fn drop_items(layout: &mut L2Layout, ids: &BTreeSet<String>) -> Result<bool, Com
         .retain(|d| !ids.contains(&d.unit_id));
     let after = layout.zone3_frozen_facts.len() + layout.zone4_mission_memory.len();
 
-    let entries = &mut layout.zone5_history_and_deltas.entries;
-    entries.retain(|e| !matches!(e, TailEntry::Delta(d) if ids.contains(&d.delta_id)));
-    for entry in entries {
-        if let TailEntry::Turn(turn) = entry {
-            let mut source = turn.original_turn.clone();
-            if !stub_parts(&mut source, ids).is_empty() {
-                *turn = crate::l2::relower_turn(&source)?;
+    let mut editor = HistoryEditor {
+        stale: ids,
+        binds_reasoning: crate::compaction::drops_reasoning(&layout.target_model),
+        changed: before != after,
+    };
+    let old = std::mem::take(&mut layout.zone5_history_and_deltas.entries);
+    let mut entries = Vec::with_capacity(old.len());
+    for entry in old {
+        match entry {
+            TailEntry::Delta(d) if ids.contains(&d.delta_id) => editor.changed = true,
+            TailEntry::Delta(_) => entries.push(entry),
+            TailEntry::Turn(ref turn) => {
+                let mut source = turn.original_turn.clone();
+                if !editor.edit(&mut source).modified {
+                    entries.push(entry);
+                } else if !source.parts.is_empty() {
+                    entries.push(TailEntry::Turn(crate::l2::relower_turn(&source)?));
+                }
             }
         }
     }
+    layout.zone5_history_and_deltas.entries = entries;
     Ok(before != after)
 }
 

@@ -191,6 +191,13 @@ impl ContextBuilder {
         self
     }
 
+    /// Sets which content each tool may act on. Every tool added must be listed. See
+    /// [`crate::permissions`].
+    pub fn tool_permissions(mut self, permissions: crate::permissions::ToolPermissions) -> Self {
+        self.input.policy.tool_permissions = Some(permissions);
+        self
+    }
+
     /// Disclosure tier of every unit and turn part the builder labels itself (default
     /// `Internal`): `system`, `org_policy`, `playbook`, `fact`, `tool`, `memory`,
     /// `retrieved`, `user`, `tool_result`, and assistant parts unless

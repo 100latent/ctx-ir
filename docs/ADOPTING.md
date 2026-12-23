@@ -58,7 +58,8 @@ Rules of thumb:
   `NoExternalContent`), that turn and everything before it are left out and listed in the
   receipt. If it refuses the newest turn, the compile fails.
 - Turn on `irreversible_actions` for any attempt that can spend money, send messages or
-  change data. That is what makes web content get redacted.
+  change data. That is what makes web content get redacted. If the request also has tools
+  that need web text, see [Safe and risky tools](#safe-and-risky-tools-in-one-request).
 - `TurnGroup::aggregated_label` is a *floor*: every part in the group is judged at least
   that tainted. The builder and importers leave it at bottom. Raise it only when a whole
   turn should be treated as tainted.
@@ -87,6 +88,65 @@ The rules hold for the whole attempt, not just at first compile: alternate forms
 `append_delta`, `compact_turns` and every stored plan or layout are checked against them
 before lowering. If a compaction summary was written from more than the compacted turns,
 pass the label of what else it read to `compact_turns_with_sources`.
+
+## Safe and risky tools in one request
+
+`irreversible_actions` is one switch for the whole request: with it on, nothing may read
+web text. To let some tools use web text and keep others away from it, list every tool
+the request offers:
+
+```rust,ignore
+use ctx_ir::permissions::{MixedToolRule, ToolPermissions};
+
+let builder = builder.tool_permissions(
+    ToolPermissions::new()
+        .safe("search_web")     // may act on anything
+        .risky("send_payment")  // may not act on vendor or web content
+        .when_mixed(MixedToolRule::RefuseCalls),
+);
+```
+
+One model reads the whole request, so web text shown for `search_web` can also steer a
+call to `send_payment`. Marking the text as untrusted does not prevent that. When both are
+present, `when_mixed` picks what gives:
+
+| Rule | Web text | Risky tool | Enforced by |
+|---|---|---|---|
+| `RedactContent` (default) | redacted | callable | the compiler alone |
+| `RefuseCalls` | readable | refused | your code, by calling `authorize_tool_call` |
+
+Under `RefuseCalls`, ask before you run **every** tool call, on the layout that produced
+the response:
+
+```rust,ignore
+match layout.authorize_tool_call(&call.name) {
+    Ok(()) => run(call),
+    Err(refusal) => return_tool_error(call, refusal.to_string()),
+}
+// For the reply and its tool calls. Model output is never trusted, hence the join.
+let reply_label = layout
+    .visible_label()
+    .join(&SecurityLabel::sender_supplied(AuthorityTier::UserInput));
+let result_label = tool_label.join(&reply_label); // for the tool's result
+```
+
+The tool definitions stay in the request when a call would be refused, so web text
+arriving mid-loop does not break the cached prefix. To act after reading, compile a new
+request with `RedactContent`, or ask a person to approve the call. The labels matter
+then: the model's notes on a web page are redacted in the new request only if they carry
+`visible_label`.
+
+This does not protect against:
+
+- code that skips the check, or asks a different layout from the one that produced the
+  response;
+- wrong labels, such as a model reply left at the builder's default label;
+- a tool wrongly marked safe. The limits cover what may influence a call, not what the
+  call sends out: a "safe" fetch can still leak private data in its URL;
+- tools the provider runs itself (for example ones enabled with `extra_param`), which run
+  before you see a response;
+- web text misleading a person who reads the answer;
+- the little a redacted stub keeps: digests, sizes, field counts and listed tool names.
 
 ## Importing existing conversations
 
@@ -156,6 +216,40 @@ yourself.
 
 See `examples/agent_loop.rs`.
 
+### When to compact
+
+Ask `Session::compaction_advice` before each append (`compaction::compaction_advice` for a
+layout you manage yourself). Pass
+`oracle.measure_turn(&turn)` as the incoming tokens, or an allowance for the next turn:
+
+```rust,ignore
+let settings = CompactionSettings::default();
+let incoming = session.oracle().measure_turn(&turn);
+if let Some(plan) = session.compaction_advice(&settings, incoming)?.plan {
+    let summary = summarize(session.layout(), plan.compact_count, plan.summary_max_tokens);
+    session.compact(plan.compact_count, id, summary, &SecurityLabel::bottom(), facts)?;
+}
+```
+
+`advice.urgency` is `Recommended` from 80% of the usable budget and `Required` when the
+append would fail. By default the plan compacts down to 50%, keeps the newest four turns
+and sets aside 1,024 tokens for the summary; change these in `CompactionSettings`. Check
+these fields of the plan:
+
+- `covers_latest_user_turn`: the summary replaces the request being worked on, so it must
+  restate it. This is normal in a long tool loop that answers one message.
+- `summary`: `Redacted` means the compacted turns hold web content and the policy allows
+  irreversible actions, so the model will not see your summary. The advice avoids this
+  when a smaller compaction is enough.
+- `drops_reasoning`: compacting removes thinking blocks from the turns it keeps. Recent
+  Claude models refuse them with a 400 once the history before them has changed, so
+  `compact_turns` drops them for every Claude model with adaptive thinking. In an open tool
+  loop the model goes on without that reasoning.
+- `makes_room`: false when compaction alone cannot fit the incoming content.
+
+`plan` is `None` over the trigger when compacting would free little, for example because
+the prefix itself fills the budget.
+
 ### Source versions and dependencies
 
 Tell ctx-ir which version of a source each item was read from, and what was derived from
@@ -192,10 +286,13 @@ If the current versions are known before compiling, pass them with
 
 `Session::refresh_sources` does the same for a session, and `StepReceipt::stale` lists what
 is dropped or flagged so far. If the notice does not fit, the error is an over-budget one
-(`budget_shortfall`), so compact and try again.
+(`budget_shortfall`), so compact and try again. If you use tool permissions, authorize the
+calls in a response before refreshing, on the layout that produced it.
 
 - `StaleAction::Drop` (the default) removes stale content, so the provider's cache is lost
-  from the first removed item on. Stale history parts become a short stub. A stale
+  from the first removed item on. Stale history parts become a short stub. Claude models
+  with adaptive thinking also lose the thinking blocks after that point, because they
+  refuse them once earlier content has changed. A stale
   instruction, policy, tool or safety constraint fails with `CompileError::StaleRequired`
   instead, because leaving it out silently would be worse.
 - `StaleAction::Flag` keeps the content and appends a notice that names it, so the cached
