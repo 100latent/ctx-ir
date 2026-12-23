@@ -667,12 +667,11 @@ pub fn project_turn_group(
             AtomClass::from_atom(&part.atom, false),
             RetentionClass::Required,
         );
-        if let TurnPartRole::AssistantReasoning { origin, .. } = &part.role {
+        if let TurnPartRole::AssistantReasoning { .. } = &part.role {
             // Reasoning is replayed only verbatim, only to the provider that signed it,
             // and only when IFC admits it in full. Otherwise it is dropped, not refused:
             // the conversation stays valid without it.
-            let keep = *origin == target
-                && target == ProviderTarget::Anthropic
+            let keep = crate::replay::is_replayable(&part.role, &part.atom, target)
                 && matches!(decision, IfcDecision::AdmitFull { .. });
             decisions.push((effective, keep.then_some(decision)));
             continue;

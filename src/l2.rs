@@ -1221,7 +1221,7 @@ pub fn compact_turns_with_sources(
 
     let mut new_entries = Vec::with_capacity(1 + remaining_slice.len());
     new_entries.push(TailEntry::Turn(summary_group));
-    let drop_reasoning = crate::compaction::drops_reasoning(&next.target_model);
+    let drop_reasoning = crate::replay::needs_unchanged_history(&next.target_model);
     for entry in remaining_slice {
         let stripped = match entry {
             TailEntry::Turn(t) if drop_reasoning => {

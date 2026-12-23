@@ -21,8 +21,10 @@
             "args": {
               "id": "42"
             },
+            "id": "call_1",
             "name": "lookup_invoice"
-          }
+          },
+          "thoughtSignature": "skip_thought_signature_validator"
         }
       ],
       "role": "model"
@@ -31,6 +33,7 @@
       "parts": [
         {
           "functionResponse": {
+            "id": "call_1",
             "name": "lookup_invoice",
             "response": {
               "content": "<retrieved-data id=\"t0-p3\" provenance=\"ToolSupplied\">{\"charges\":2,\"status\":\"duplicate\"}</retrieved-data>",

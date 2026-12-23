@@ -119,22 +119,18 @@ Under `RefuseCalls`, ask before you run **every** tool call, on the layout that 
 the response:
 
 ```rust,ignore
-match layout.authorize_tool_call(&call.name) {
+match layout.authorize_tool_call(call.tool_name) {
     Ok(()) => run(call),
     Err(refusal) => return_tool_error(call, refusal.to_string()),
 }
-// For the reply and its tool calls. Model output is never trusted, hence the join.
-let reply_label = layout
-    .visible_label()
-    .join(&SecurityLabel::sender_supplied(AuthorityTier::UserInput));
-let result_label = tool_label.join(&reply_label); // for the tool's result
 ```
 
 The tool definitions stay in the request when a call would be refused, so web text
 arriving mid-loop does not break the cached prefix. To act after reading, compile a new
 request with `RedactContent`, or ask a person to approve the call. The labels matter
 then: the model's notes on a web page are redacted in the new request only if they carry
-`visible_label`.
+the label of what the model read. The [response parser](#reading-the-reply) sets it, on the
+calls and their results too. If you build turns yourself, use `response::output_label`.
 
 This does not protect against:
 
@@ -182,20 +178,19 @@ nor their URL reach the request.
 ```rust,ignore
 let (mut session, request, receipt) = Session::start(&input, oracle)?;
 loop {
-    let reply = send(&request.wire_body)?;            // your HTTP client
-    let output = run_tool(&reply)?;
-    let turn = session
-        .next_turn()
-        .tool_call(&reply.call_id, &reply.tool, reply.arguments)
-        .tool_result(&reply.call_id, &reply.tool, output, false)
-        .build();
-    session.append(turn, vec![])?;
+    let body = send(&request.wire_body)?;             // your HTTP client
+    let response = session.response_context().parse(&body)?;
+    let outputs = run_tools(response.tool_calls())?;  // one `ToolOutput` per call
+    session.append_response(&response, &outputs)?;
+    if outputs.is_empty() { break; }                  // the model has answered
     (request, step_receipt) = session.render()?;
 }
 ```
 
-- `append` applies IFC to the new turn, leaves Zones 0-4 byte-identical (its
-  `KeptPrefixReport` proves it) and fails if the budget would be exceeded.
+- `append_response` adds the model's reply and its tool outputs as one turn. `append` adds
+  any other turn, such as the user's next message (`next_turn()` builds one).
+- Both apply IFC to the new turn, leave Zones 0-4 byte-identical (the
+  `KeptPrefixReport` proves it) and fail if the budget would be exceeded.
 - `compact` replaces the oldest turns with a summary you supply. The summary inherits the
   taint of what it replaces. A reconciled fact replaces the earlier version with the same
   fact or unit ID, unless that version is more trusted.
@@ -204,9 +199,9 @@ loop {
   4.6 and later. Its `StepReceipt` records the size, the taint and what the provider's
   prompt cache can reuse from the request before.
 
-When the conversation no longer fits, `append` or `render` returns an error whose
-`budget_shortfall()` is `Some`, with the tokens needed and available. Compact and try
-again. Every other error is a failure to report. A step that fails leaves the session as
+When the conversation no longer fits, `append`, `append_response` or `render` returns an
+error whose `budget_shortfall()` is `Some`, with the tokens needed and available. Compact
+and try again. Every other error is a failure to report. A step that fails leaves the session as
 it was, so a turn that failed to append has to be appended again after compacting.
 
 `session.layout()` is what to store between turns, and `Session::from_layout` resumes from
@@ -215,6 +210,35 @@ it. The functions underneath (`l2::append_delta`, `l2::compact_turns`,
 yourself.
 
 See `examples/agent_loop.rs`.
+
+### Reading the reply
+
+`response::ResponseContext::from_layout(&layout)` parses the reply to the request that
+layout was lowered into. Use that exact layout, because the reply is labelled with what the
+model could read in it. A `Session` keeps that context for the last request it rendered
+(`response_context()`), and its `append_response` does the last two steps below.
+
+- `parse(&body)` takes a whole JSON body. `stream()` takes server-sent event bytes in pieces
+  of any size and returns text to show as it arrives; `finish()` gives the same result as
+  `parse`, or `IncompleteStream` if the connection closed early.
+- With per-tool limits set, call `layout.authorize_tool_call(name)` just before running each
+  tool. The parser does not check them. Use the layout the
+  request was lowered from, or one extended from it.
+- Run the calls in `tool_calls()`, then pass one `ToolOutput` per call to `into_turn` and the
+  turn to `append_delta`. Label the output of a fetch or search tool with
+  `SecurityLabel::external_web()`.
+- Calls in a reply that was cut short or refused are not returned
+  (`discarded_tool_calls` counts them). Check `stop_reason`.
+- Everything the model wrote gets `output_label`: a summary of a web page is itself web
+  content, so it is redacted wherever the page would be. Content that was already redacted
+  in the request does not count. For imported or hand-built history, call
+  `label_model_output`, since those paths label assistant text as user input.
+- `usage` has the same meaning for every provider: `input_tokens` includes cached tokens and
+  `output_tokens` includes reasoning. `Calibration::observe` turns it into a scale for
+  `FramingAwareOracle::scaled`.
+
+Server-side tool results, generated media and audio are refused with `UnsupportedContent`.
+Only one choice or candidate per reply is supported.
 
 ### When to compact
 
@@ -252,12 +276,32 @@ the prefix itself fills the budget.
 
 ### Reasoning replay
 
-Anthropic requires the thinking blocks of the current tool loop to be sent back
-unchanged. Reasoning parts (`TurnPartRole::AssistantReasoning`) are replayed byte-for-byte
-to the provider that produced them, never wrapped or escaped, and never given a cache
-breakpoint. They are dropped, not refused, when the target is a different provider or
-when IFC would have to redact them (a signed block cannot be rewritten). OpenAI reasoning
-items and Gemini thought signatures are not replayed yet.
+Providers want their own reasoning state back, unchanged, in the next request. Reasoning
+parts (`TurnPartRole::AssistantReasoning`) hold it, and the `replay` module lists their
+shapes. The response parser creates them; you do not need to build them by hand.
+
+- **Anthropic**: `thinking` and `redacted_thinking` blocks.
+- **OpenAI Responses**: whole reasoning items, when they carry `encrypted_content`. Current
+  models return it by default; for a server that does not, set
+  `extra_param("include", json!(["reasoning.encrypted_content"]))`. Message phases and the
+  model's own spelling of tool arguments go back too. Requests do not set `store`, which
+  OpenAI defaults to true; set `extra_param("store", json!(false))` if it should not keep them.
+- **Gemini**: thought signatures, on the part they came with. Gemini 3 and later answer a
+  tool loop without them with a 400. A call that has none (imported from another model, built
+  by hand, or redacted) carries Google's documented stand-in,
+  `skip_thought_signature_validator`. Gemini 3 calls and responses also carry their `id`.
+- **OpenAI Chat Completions** has no field for reasoning, so none is sent.
+
+Reasoning is dropped, not refused, when the target is a different provider or when IFC would
+have to redact it. A readable summary with no provider state is kept for you but never sent.
+
+Claude and newer OpenAI models tie reasoning to everything before it. OpenAI drops reasoning
+after history that changed. Recent Claude models (Opus 5.6 and Sonnet 5.6 among them) can
+answer with a 400 instead, so when a compile leaves out old turns for budget or policy, the
+kept turns go to Claude models with adaptive thinking without their thinking blocks. Extending
+a layout with `append_delta` keeps them. Changing the system prompt, tools, facts or data
+between compiles of the same conversation has the same effect at the provider, and ctx-ir
+cannot see that: remove the earlier reasoning parts yourself when you do.
 
 ## Budgets and tokenizers
 

@@ -14,7 +14,8 @@ pub(crate) fn capabilities(provider: ProviderTarget, model: &str) -> TargetCapab
         cache_lookback_blocks: 0,
         min_cacheable_tokens: 1_024,
         cache_key_param: true,
-        replays_reasoning: false,
+        // Chat Completions has no field to return reasoning in.
+        replays_reasoning: provider == ProviderTarget::OpenAiResponses,
         thinking: ThinkingMode::Effort,
         effort_levels: effort_levels(provider, model),
         can_disable_reasoning: !always_reasons(model),
