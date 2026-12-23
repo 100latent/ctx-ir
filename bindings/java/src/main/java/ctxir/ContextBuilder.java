@@ -28,6 +28,7 @@ public final class ContextBuilder extends History<ContextBuilder> {
 
     private ContextBuilder unit(String name, Object... fields) {
         units.add(op(name, fields));
+        last = units;
         return this;
     }
 
@@ -120,6 +121,11 @@ public final class ContextBuilder extends History<ContextBuilder> {
     /** Extra top-level request fields. */
     public ContextBuilder extraParams(Map<String, ?> params) {
         return set("extra_params", params);
+    }
+
+    /** Which source versions are current, and what to do with stale items. */
+    public ContextBuilder lineage(Lineage lineage) {
+        return set("lineage", lineage);
     }
 
     /** Corrects the token estimate. See {@link CtxIr#calibrationPermille}. */

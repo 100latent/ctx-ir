@@ -41,10 +41,15 @@ Compiled first = new ContextBuilder(Provider.ANTHROPIC, "claude-sonnet-5-5")
     .compile();
 // POST first.bodyBytes() to https://api.anthropic.com/v1/messages
 
-// Run the tool the model asked for, then add both sides. The cached prefix does not change.
-Compiled second = first.layout().append(new Turn()
-    .toolCall("call_1", "lookup_invoice", Map.of("id", "42"))
-    .toolResult("call_1", "lookup_invoice", Map.of("status", "duplicate")));
+// Read what came back, run the tools and add their output. The cached prefix does not change.
+Reply reply = first.layout().parseReply(responseBody);
+List<ToolOutput> outputs = new ArrayList<>();
+for (Reply.ToolCall call : reply.toolCalls()) {
+    first.layout().authorizeToolCall(call.toolName()); // throws when the call may not run
+    outputs.add(new ToolOutput(call.callId(), run(call.toolName(), call.arguments())));
+}
+Compiled second = first.layout().appendReply(reply, outputs);
+// After a reply with no tool calls: appendReply(reply, new Turn().user(nextMessage))
 ```
 
 Kotlin uses the same classes: `first.layout.append(Turn().user("Thanks"))`.
@@ -54,7 +59,15 @@ Kotlin uses the same classes: `first.layout.append(Turn().user("Thanks"))`.
   that read the web with `Map.of("fetch", Label.EXTERNAL_WEB)`.
 - **Long conversations:** when `append` throws a `CtxIrException` whose `kind()` is
   `BUDGET`, call `layout.compact(turns, summaryId, summary)` and append again.
-- **Storage:** `layout.json()` and `new Layout(text)`.
+- **Storage:** `layout.json()` and `new Layout(text)`; `reply.json()` and
+  `Reply.fromJson(text)`.
+- **Streaming:** `layout.streamReply()` reads server-sent events. Give each chunk to `push`, which
+  returns the text to show, then call `finish()` for the reply.
+- **Changing sources:** note the version of what you put in with `.readFrom("README.md", "sha-1")`, or
+  with `readFrom` on a tool output. When a file or page changes,
+  `layout.refreshSources(new Lineage().current("README.md", "sha-2"))` drops what was read from the old
+  version and everything derived from it, or flags it with `onStale(Lineage.OnStale.FLAG)`.
+  `compiled.stale()` says what changed.
 - **Safe and risky tools in one request:** list every tool with
   `toolPermissions(Map.of("search_web", ToolLimit.SAFE, ...))`. By default, content a risky
   tool may not act on is redacted. With `MixedToolRule.REFUSE_CALLS` it stays readable, and

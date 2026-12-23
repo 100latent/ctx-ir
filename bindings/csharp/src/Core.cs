@@ -15,6 +15,9 @@ internal static class Wire
     /// <summary>Drops settings that are not set. Nulls inside the caller's own values stay.</summary>
     public static Dictionary<string, object?> WithoutNulls(Dictionary<string, object?> fields) =>
         fields.Where(field => field.Value is not null).ToDictionary();
+
+    public static IReadOnlyList<string> Strings(JsonElement array) =>
+        [.. array.EnumerateArray().Select(item => item.GetString()!)];
 }
 
 /// <summary>Runs the Rust library, following the protocol in ../../js/wasm/src/lib.rs.</summary>

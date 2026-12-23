@@ -37,10 +37,16 @@ var first = new ContextBuilder(Provider.Anthropic, "claude-sonnet-5-5", new Sett
     .Compile();
 // POST first.Body to https://api.anthropic.com/v1/messages
 
-// Run the tool the model asked for, then add both sides. The cached prefix does not change.
-var second = first.Layout.Append(new Turn()
-    .ToolCall("call_1", "lookup_invoice", new { id = "42" })
-    .ToolResult("call_1", "lookup_invoice", new { status = "duplicate" }));
+// Read what came back, run the tools and add their output. The cached prefix does not change.
+var reply = first.Layout.ParseReply(responseBody);
+var outputs = new List<ToolOutput>();
+foreach (var call in reply.ToolCalls)
+{
+    first.Layout.AuthorizeToolCall(call.ToolName); // throws when the call may not run
+    outputs.Add(new ToolOutput(call.CallId, Run(call.ToolName, call.Arguments)));
+}
+var second = first.Layout.AppendReply(reply, outputs);
+// After a reply with no tool calls: AppendReply(reply, then: new Turn().User(nextMessage))
 ```
 
 - **Send `Body` as it is.** Parsing and re-serializing it can break the prompt cache.
@@ -48,7 +54,14 @@ var second = first.Layout.Append(new Turn()
   that read the web by passing `Label.ExternalWeb` under the tool's name.
 - **Long conversations:** when `Append` throws a `CtxIrException` whose `Kind` is `Budget`,
   call `Layout.Compact(turns, summaryId, summary)` and append again.
-- **Storage:** `Layout.Json` and `new Layout(text)`.
+- **Storage:** `Layout.Json` and `new Layout(text)`; `Reply.Json` and `Reply.FromJson(text)`.
+- **Streaming:** `Layout.StreamReply()` reads server-sent events. Give each chunk to `Push`, which
+  returns the text to show, then call `Finish()` for the reply.
+- **Changing sources:** note the version of what you put in with `.ReadFrom("README.md", "sha-1")`, or
+  with `Sources` on a tool output. When a file or page changes,
+  `Layout.RefreshSources(new Lineage().Current("README.md", "sha-2"))` drops what was read from the old
+  version and everything derived from it, or flags it with `OnStale(StaleAction.Flag)`.
+  `Compiled.Stale` says what changed.
 - **Safe and risky tools in one request:** list every tool with `ToolPermissions` in
   `Settings`. By default, content a risky tool may not act on is redacted. With
   `MixedToolRule.RefuseCalls` it stays readable, and you must call

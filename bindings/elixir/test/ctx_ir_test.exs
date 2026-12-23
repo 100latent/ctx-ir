@@ -1,7 +1,7 @@
 defmodule CtxIrTest do
   use ExUnit.Case, async: true
 
-  alias CtxIr.{Compiled, Error, Image}
+  alias CtxIr.{Compiled, Error, Image, Lineage}
 
   @png_1x1 Base.decode64!(
              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
@@ -269,5 +269,121 @@ defmodule CtxIrTest do
     1..200
     |> Task.async_stream(fn _ -> CtxIr.lower(layout) end)
     |> Enum.each(fn {:ok, {:ok, compiled}} -> assert compiled.digest == digest end)
+  end
+
+  @answer %{
+    type: "message",
+    role: "assistant",
+    content: [%{type: "text", text: "ANSWER"}],
+    stop_reason: "end_turn"
+  }
+
+  defp test_data(name), do: File.read!(Path.expand("../../testdata/#{name}", __DIR__))
+
+  test "a reply goes back with its tool outputs" do
+    layout = compile!(agent()).layout
+    {:ok, reply} = CtxIr.parse_reply(layout, test_data("anthropic_reply.json"))
+    assert {:ok, ^reply} = CtxIr.load_reply(reply.json)
+    assert {"m1", "Let me look 📦", "Hm."} = {reply.id, reply.text, reply.reasoning}
+    assert {"ToolUse", nil} = {reply.stop_reason, reply.other_stop_reason}
+    assert %{input_tokens: 9, output_tokens: 5} = reply.usage
+
+    assert [%{call_id: "c1", tool_name: "lookup", arguments: %{"n" => 9_007_199_254_740_993}}] =
+             reply.tool_calls
+
+    assert {:error, %Error{kind: :input}} = CtxIr.append_reply(layout, reply)
+    {:ok, second} = CtxIr.append_reply(layout, reply, [{"c1", %{status: "shipped"}}])
+    assert second.body =~ "SIG" and second.body =~ "shipped"
+    assert length(second.part_ids) == 4
+
+    {:ok, answer} = CtxIr.parse_reply(second.layout, @answer)
+    assert answer.usage == nil
+
+    {:ok, third} =
+      CtxIr.append_reply(second.layout, answer, [],
+        then: CtxIr.turn() |> CtxIr.user("Thanks"),
+        deltas: [{"eta", 2, :app_state}]
+      )
+
+    for text <- ["ANSWER", "Thanks", "eta"], do: assert(third.body =~ text)
+  end
+
+  test "a stream gives the same reply, however it is cut" do
+    layout = compile!(agent()).layout
+    {:ok, whole} = CtxIr.parse_reply(layout, test_data("anthropic_reply.json"))
+    data = test_data("anthropic_stream.sse")
+
+    for size <- [1, 5, byte_size(data)] do
+      {:ok, stream} = CtxIr.stream_reply(layout)
+      chunks = data |> :binary.bin_to_list() |> Enum.chunk_every(size)
+
+      {deltas, stream} =
+        Enum.flat_map_reduce(chunks, stream, fn chunk, stream ->
+          {:ok, deltas, stream} = CtxIr.push(stream, :binary.list_to_bin(chunk))
+          {deltas, stream}
+        end)
+
+      assert deltas == [reasoning: "Hm.", text: "Let me ", text: "look 📦"]
+      assert {:ok, ^whole} = CtxIr.finish_stream(stream)
+    end
+
+    {:ok, stream} = CtxIr.stream_reply(layout)
+
+    {:ok, [text: "Hi"], stream} =
+      CtxIr.push_event(stream, %{
+        type: "content_block_start",
+        index: 0,
+        content_block: %{type: "text", text: "Hi"}
+      })
+
+    assert {:error, %Error{kind: :incomplete_stream}} = CtxIr.finish_stream(stream)
+    failure = %{type: "error", error: %{type: "overloaded_error", message: "busy"}}
+    assert {:error, %Error{kind: :provider}} = CtxIr.push_event(stream, failure)
+    assert {:error, %Error{kind: :reply}} = CtxIr.parse_reply(layout, "<html>")
+  end
+
+  test "content from a changed source is dropped or flagged" do
+    first =
+      agent(lineage: Lineage.new() |> Lineage.current("kb", "v2"))
+      |> CtxIr.memory("old", "OLD FACT")
+      |> CtxIr.read_from("kb", "v1")
+      |> CtxIr.memory("new", "NEW FACT")
+      |> CtxIr.read_from("kb", "v2")
+      |> CtxIr.memory("notes", "NOTES")
+      |> CtxIr.derived_from(["old"])
+      |> compile!()
+
+    assert first.body =~ "NEW FACT"
+    refute first.body =~ "OLD FACT"
+    assert ["notes", "old"] = first.stale.dropped |> Enum.map(& &1["id"]) |> Enum.sort()
+
+    {:ok, reply} = CtxIr.parse_reply(first.layout, test_data("anthropic_reply.json"))
+    outputs = [{"c1", "ORDER v1", sources: %{"orders/7" => "v1"}}]
+    {:ok, second} = CtxIr.append_reply(first.layout, reply, outputs)
+    {:ok, answer} = CtxIr.parse_reply(second.layout, @answer)
+
+    {:ok, third} =
+      CtxIr.append_reply(second.layout, answer, [],
+        then: CtxIr.turn() |> CtxIr.user("Sure?"),
+        derived_from: [List.last(second.part_ids)]
+      )
+
+    now = Lineage.new() |> Lineage.current("orders/7", "v2")
+    {:ok, fresh} = CtxIr.refresh_sources(third.layout, now)
+    refute fresh.body =~ "ORDER v1" or fresh.body =~ "ANSWER"
+    assert length(fresh.stale.dropped) == 2
+
+    gone = Lineage.new() |> Lineage.removed("orders/7") |> Lineage.on_stale(:flag)
+    {:ok, flagged} = CtxIr.refresh_sources(third.layout, gone)
+    assert flagged.body =~ "ORDER v1" and flagged.body =~ "out_of_date"
+    back = Lineage.new() |> Lineage.current("orders/7", "v1")
+    {:ok, again} = CtxIr.refresh_sources(flagged.layout, back)
+    assert length(again.stale.current_again) == 2
+
+    assert {:error, %Error{kind: :stale}} =
+             agent(lineage: Lineage.new() |> Lineage.current("p", "2"))
+             |> CtxIr.playbook("p", "x")
+             |> CtxIr.read_from("p", "1")
+             |> CtxIr.compile()
   end
 end

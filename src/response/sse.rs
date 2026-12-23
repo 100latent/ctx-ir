@@ -1,5 +1,17 @@
 //! Server-sent event framing: bytes in, the `data` of each event out.
 
+/// Length of the part of `bytes` that ends with the last blank line, which closes an event.
+pub(super) fn whole_events(bytes: &[u8]) -> usize {
+    let (mut end, mut line_start) = (0, 0);
+    for (i, _) in bytes.iter().enumerate().filter(|(_, b)| **b == b'\n') {
+        if matches!(&bytes[line_start..i], b"" | b"\r") {
+            end = i + 1;
+        }
+        line_start = i + 1;
+    }
+    end
+}
+
 #[derive(Default)]
 pub(super) struct Decoder {
     /// Bytes of a line whose end has not arrived.

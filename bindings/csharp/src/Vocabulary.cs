@@ -42,6 +42,28 @@ public enum ErrorKind
     Lowering,
     /// <summary>The tool call may not run. See <see cref="Layout.AuthorizeToolCall"/>.</summary>
     ToolRefused,
+    /// <summary>
+    /// An instruction, policy or tool was read from a source that has changed. Compile again with
+    /// the new version.
+    /// </summary>
+    Stale,
+    /// <summary>The reply has a shape or content that ctx-ir does not support, or says nothing.</summary>
+    Reply,
+    /// <summary>The stream ended early. Do not keep the reply.</summary>
+    IncompleteStream,
+    /// <summary>The provider answered with an error.</summary>
+    Provider,
+}
+
+/// <summary>What to do with items that are out of date.</summary>
+public enum StaleAction
+{
+    /// <summary>Removes them. The default.</summary>
+    Drop,
+    /// <summary>
+    /// Keeps them and tells the model that they are out of date, which also keeps the prompt cache.
+    /// </summary>
+    Flag,
 }
 
 /// <summary>What gives when a request mixes content with tools that may not act on it.</summary>

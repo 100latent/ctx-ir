@@ -94,6 +94,16 @@ const (
 	KindLowering ErrorKind = "lowering"
 	// KindToolRefused: the tool call may not run. See [Layout.AuthorizeToolCall].
 	KindToolRefused ErrorKind = "tool_refused"
+	// KindStale: an instruction, policy or tool was read from a source that has changed.
+	// Compile again with the new version.
+	KindStale ErrorKind = "stale"
+	// KindReply: the model's reply has a shape or content that ctx-ir does not support, or
+	// says nothing.
+	KindReply ErrorKind = "reply"
+	// KindIncompleteStream: the stream ended early. Do not keep the reply.
+	KindIncompleteStream ErrorKind = "incomplete_stream"
+	// KindProvider: the provider answered with an error.
+	KindProvider ErrorKind = "provider"
 )
 
 // Error is a context that ctx-ir refused. Get it with [errors.As], or test its kind with
@@ -189,6 +199,16 @@ func (t *Turn) add(name string, fields op, options ...Option) {
 		option(fields)
 	}
 	t.history = append(t.history, fields)
+}
+
+// ReadFrom records that the item just added was read from source at version. See [Lineage].
+func (t *Turn) ReadFrom(source, version string) {
+	t.add("read_from", op{"source": source, "version": version})
+}
+
+// DerivedFrom records that the item just added was derived from the items with these IDs.
+func (t *Turn) DerivedFrom(parents ...string) {
+	t.add("derived_from", op{"parents": append([]string{}, parents...)})
 }
 
 // User adds what the user typed.
@@ -329,6 +349,8 @@ type Settings struct {
 	TopP          *float64       `json:"top_p,omitempty"`
 	StopSequences []string       `json:"stop_sequences,omitempty"`
 	ExtraParams   map[string]any `json:"extra_params,omitempty"`
+	// Lineage says which source versions are current and what to do with stale items.
+	Lineage *Lineage `json:"lineage,omitempty"`
 	// TokenScale corrects the token estimate, in thousandths. See [CalibrationPermille].
 	TokenScale uint32 `json:"-"`
 }
@@ -340,6 +362,8 @@ type Context struct {
 	model    string
 	settings Settings
 	units    []op
+	// historyAtUnit is how much history there was when the last unit was added.
+	historyAtUnit int
 }
 
 // New starts a context for a model.
@@ -350,6 +374,29 @@ func New(provider Provider, model string, settings Settings) *Context {
 func (c *Context) unit(name string, fields op) {
 	fields["op"] = name
 	c.units = append(c.units, fields)
+	c.historyAtUnit = len(c.history)
+}
+
+// ReadFrom records that the item just added was read from source at version. See [Lineage].
+func (c *Context) ReadFrom(source, version string) {
+	if c.unitIsLast() {
+		c.unit("read_from", op{"source": source, "version": version})
+	} else {
+		c.Turn.ReadFrom(source, version)
+	}
+}
+
+// DerivedFrom records that the item just added was derived from the items with these IDs.
+func (c *Context) DerivedFrom(parents ...string) {
+	if c.unitIsLast() {
+		c.unit("derived_from", op{"parents": append([]string{}, parents...)})
+	} else {
+		c.Turn.DerivedFrom(parents...)
+	}
+}
+
+func (c *Context) unitIsLast() bool {
+	return len(c.units) > 0 && len(c.history) == c.historyAtUnit
 }
 
 // System adds your own system prompt.
@@ -433,6 +480,10 @@ type Compiled struct {
 	Receipt json.RawMessage
 	// OmittedDeltas lists deltas the policy left out.
 	OmittedDeltas []string
+	// PartIDs are the IDs of the history parts this call added, in order, for [Lineage].
+	PartIDs []string
+	// Stale is what this call dropped or flagged as out of date.
+	Stale Stale
 }
 
 func compiled(name string, args map[string]any) (*Compiled, error) {
@@ -444,6 +495,8 @@ func compiled(name string, args map[string]any) (*Compiled, error) {
 		Cache          json.RawMessage `json:"cache"`
 		Receipt        json.RawMessage `json:"receipt"`
 		OmittedDeltas  []string        `json:"omitted_deltas"`
+		PartIDs        []string        `json:"part_ids"`
+		Stale          Stale           `json:"stale"`
 	}
 	if err := call(name, args, &r); err != nil {
 		return nil, err
@@ -451,7 +504,7 @@ func compiled(name string, args map[string]any) (*Compiled, error) {
 	return &Compiled{
 		Body: []byte(r.Body), Digest: r.Digest, MeasuredTokens: r.MeasuredTokens,
 		Layout: Layout{r.Layout}, Cache: r.Cache, Receipt: r.Receipt,
-		OmittedDeltas: r.OmittedDeltas,
+		OmittedDeltas: r.OmittedDeltas, PartIDs: r.PartIDs, Stale: r.Stale,
 	}, nil
 }
 
@@ -476,13 +529,17 @@ type Delta struct {
 // Append adds turns, then deltas, leaving the cached prefix untouched. turn may be nil. The
 // error is [KindBudget] when they do not fit; [Layout.Compact] first.
 func (l Layout) Append(turn *Turn, deltas ...Delta) (*Compiled, error) {
+	return compiled("append", map[string]any{
+		"layout": l.text, "ops": historyOf(turn), "deltas": deltaSpecs(deltas),
+	})
+}
+
+func deltaSpecs(deltas []Delta) []op {
 	specs := make([]op, len(deltas))
 	for i, d := range deltas {
 		specs[i] = op{"id": d.ID, "content": content(d.Content), "label": d.Label}
 	}
-	return compiled("append", map[string]any{
-		"layout": l.text, "ops": historyOf(turn), "deltas": specs,
-	})
+	return specs
 }
 
 // Fact is a verified fact to keep when compacting history.

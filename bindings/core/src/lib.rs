@@ -13,30 +13,36 @@
 //! Unknown fields are errors everywhere. A misspelled `irreversible_actions` must not
 //! silently turn redaction off.
 
+mod reply;
 mod spec;
 
 use ctx_ir::{
     import::ImportError,
-    l0::{AuthorityTier, DisclosureScope, L0Error, SecurityLabel, TargetModelSpec},
+    l0::{
+        AuthorityTier, DisclosureScope, L0Error, ProviderTarget, SecurityLabel, TargetModelSpec,
+        TurnGroup,
+    },
+    lineage::{Lineage, StaleItem, StaleReport},
     media::MediaError,
     permissions::ToolCallRefusal,
     receipt::{explain_cache, CacheFingerprint},
-    response::output_label,
+    response::{output_label, stream_deltas, ResponseError, StreamDelta},
     session::Session,
     stored,
     tokens::calibration_permille,
     CompileError, CompilePipelineError, FactSegmentInput, FramingAwareOracle, L3Error, WireRequest,
 };
+use reply::{OutputSpec, ReplyJson};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
-use spec::{ContextSpec, DeltaSpec, FactSpec, HistoryOp};
+use spec::{ContextSpec, DeltaSpec, FactSpec, HistoryOp, LineageOp};
 use std::fmt;
 
 /// A failure, with a stable `kind` that callers can branch on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BindingError {
     /// One of `request`, `input`, `import`, `policy`, `budget`, `compaction`, `state`,
-    /// `lowering` or `tool_refused`.
+    /// `lowering`, `tool_refused`, `stale`, `reply`, `incomplete_stream` or `provider`.
     pub kind: &'static str,
     pub message: String,
 }
@@ -87,6 +93,7 @@ impl From<CompileError> for BindingError {
             CompileError::HeadroomExceedsWindow { .. } => "budget",
             CompileError::RequiredRefusedByPolicy { .. }
             | CompileError::AttemptRefusedByPolicy(_) => "policy",
+            CompileError::StaleRequired { .. } => "stale",
             CompileError::CompactionError(_) => "compaction",
             CompileError::DeltaError(_) | CompileError::InconsistentState(_) => "state",
             _ => "input",
@@ -99,12 +106,27 @@ impl From<CompilePipelineError> for BindingError {
     fn from(e: CompilePipelineError) -> Self {
         match e {
             CompilePipelineError::Compile(e) => e.into(),
+            CompilePipelineError::Response(e) => e.into(),
             _ if e.budget_shortfall().is_some() => Self::new("budget", e),
             CompilePipelineError::Lower(L3Error::InvalidGenerationBudget(_)) => {
                 Self::new("budget", e)
             }
             _ => Self::new("lowering", e),
         }
+    }
+}
+
+impl From<ResponseError> for BindingError {
+    fn from(e: ResponseError) -> Self {
+        let kind = match &e {
+            ResponseError::Provider { .. } => "provider",
+            ResponseError::IncompleteStream => "incomplete_stream",
+            ResponseError::UnknownToolCall { .. }
+            | ResponseError::MissingToolOutput { .. }
+            | ResponseError::Invalid(_) => "input",
+            _ => "reply",
+        };
+        Self::new(kind, e)
     }
 }
 
@@ -136,6 +158,47 @@ enum Request {
         sources: Vec<Value>,
         #[serde(default)]
         facts: Vec<FactSpec>,
+    },
+    /// Read the model's reply to the request of this layout.
+    ParseReply {
+        layout: String,
+        /// The response body, or everything a stream sent.
+        body: String,
+        #[serde(default)]
+        stream: bool,
+    },
+    /// The provider a layout is for, which [`Request::StreamDeltas`] needs.
+    Provider {
+        layout: String,
+    },
+    /// The text to show from a piece of a stream. The host passes what is left after
+    /// `consumed` bytes again with the next piece.
+    StreamDeltas {
+        provider: ProviderTarget,
+        data: String,
+    },
+    /// Read a stored reply again.
+    LoadReply {
+        reply: String,
+    },
+    /// Add a parsed reply and the outputs of its tool calls, then turns and deltas.
+    AppendReply {
+        layout: String,
+        reply: String,
+        #[serde(default)]
+        outputs: Vec<OutputSpec>,
+        /// IDs of the items the reply is based on.
+        #[serde(default)]
+        derived_from: Vec<String>,
+        #[serde(default)]
+        ops: Vec<HistoryOp>,
+        #[serde(default)]
+        deltas: Vec<DeltaSpec>,
+    },
+    /// Record source versions, and drop or flag what is out of date.
+    RefreshSources {
+        layout: String,
+        lineage: Vec<LineageOp>,
     },
     /// Lower a stored layout again.
     Lower {
@@ -211,15 +274,49 @@ impl Stored {
         })
     }
 
-    fn render(mut self, omitted_deltas: Vec<String>) -> Result<String, BindingError> {
+    fn render(mut self, step: Step) -> Result<String, BindingError> {
         let (artifact, receipt) = self.session.render()?;
         self.compiled(
             artifact.into_request(),
             receipt.measured_wire_tokens,
             &receipt.cache,
             &receipt,
-            omitted_deltas,
+            step,
         )
+    }
+
+    fn append_turn(&mut self, turn: TurnGroup, step: &mut Step) -> Result<(), BindingError> {
+        step.part_ids
+            .extend(turn.parts.iter().map(|p| p.id.clone()));
+        self.session.append(turn, Vec::new())?;
+        Ok(())
+    }
+
+    /// Adds turns and deltas, and records `lineage` together with that of the turns.
+    fn append(
+        &mut self,
+        ops: Vec<HistoryOp>,
+        deltas: Vec<DeltaSpec>,
+        mut lineage: Lineage,
+        step: &mut Step,
+    ) -> Result<(), BindingError> {
+        let first_index = self.session.next_turn().build().turn_index;
+        let (turns, sources) = spec::turns(ops, first_index, self.disclosure)?;
+        lineage = lineage.merge(sources);
+        for turn in turns {
+            self.append_turn(turn, step)?;
+        }
+        if !deltas.is_empty() {
+            let deltas = deltas
+                .into_iter()
+                .map(DeltaSpec::into_input)
+                .collect::<Result<Vec<_>, _>>()?;
+            step.omitted_deltas = self.session.append(None, deltas)?.omitted_deltas;
+        }
+        if !lineage.is_empty() {
+            step.stale = self.session.refresh_sources(&lineage)?;
+        }
+        Ok(())
     }
 
     fn compiled<R: Serialize>(
@@ -228,7 +325,7 @@ impl Stored {
         measured_tokens: u32,
         cache: &CacheFingerprint,
         receipt: &R,
-        omitted_deltas: Vec<String>,
+        step: Step,
     ) -> Result<String, BindingError> {
         to_json(&Compiled {
             body: String::from_utf8(request.body).map_err(|e| BindingError::new("lowering", e))?,
@@ -237,9 +334,46 @@ impl Stored {
             layout: self.to_text()?,
             cache,
             receipt,
-            omitted_deltas,
+            omitted_deltas: step.omitted_deltas,
+            part_ids: step.part_ids,
+            stale: StaleJson {
+                dropped: step.stale.dropped,
+                flagged: step.stale.flagged,
+                current_again: step.stale.current_again,
+            },
         })
     }
+}
+
+/// What one call changed.
+#[derive(Default)]
+struct Step {
+    omitted_deltas: Vec<String>,
+    part_ids: Vec<String>,
+    stale: StaleReport,
+}
+
+/// [`StaleReport`] with every list present, so hosts need no defaults.
+#[derive(Serialize)]
+struct StaleJson {
+    dropped: Vec<StaleItem>,
+    flagged: Vec<StaleItem>,
+    current_again: Vec<String>,
+}
+
+/// [`stream_deltas`] for a host.
+#[derive(Serialize)]
+struct DeltasJson {
+    deltas: Vec<DeltaJson>,
+    /// Bytes of UTF-8 used.
+    consumed: usize,
+}
+
+#[derive(Serialize)]
+struct DeltaJson {
+    /// `text` or `reasoning`.
+    kind: &'static str,
+    text: String,
 }
 
 /// A provider request and what is needed to continue from it.
@@ -255,6 +389,10 @@ struct Compiled<'a, R> {
     /// `CompilationReceipt` from a full compile, `StepReceipt` from every other call.
     receipt: &'a R,
     omitted_deltas: Vec<String>,
+    /// IDs of the history parts this call added, for naming them in lineage.
+    part_ids: Vec<String>,
+    /// What this call dropped or flagged as out of date.
+    stale: StaleJson,
 }
 
 /// Runs one JSON request and returns the JSON response.
@@ -269,6 +407,15 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             let input = context.into_input()?;
             let oracle = oracle(&input.target_model, token_scale)?;
             let (session, artifact, receipt) = Session::start(&input, oracle)?;
+            let step = Step {
+                part_ids: input
+                    .history
+                    .iter()
+                    .flat_map(|t| t.parts.iter().map(|p| p.id.clone()))
+                    .collect(),
+                stale: receipt.stale.clone(),
+                ..Step::default()
+            };
             let stored = Stored {
                 session,
                 token_scale,
@@ -279,7 +426,7 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
                 receipt.measured_wire_tokens,
                 &receipt.cache,
                 &receipt,
-                Vec::new(),
+                step,
             )
         }
         Request::Append {
@@ -287,21 +434,13 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             ops,
             deltas,
         } => {
-            let mut stored = Stored::parse(&layout)?;
-            let first_index = stored.session.next_turn().build().turn_index;
-            let turns = spec::turns(ops, first_index, stored.disclosure)?;
-            let deltas = deltas
-                .into_iter()
-                .map(DeltaSpec::into_input)
-                .collect::<Result<Vec<_>, _>>()?;
-            if turns.is_empty() && deltas.is_empty() {
+            if ops.is_empty() && deltas.is_empty() {
                 return Err(BindingError::request("nothing to append"));
             }
-            for turn in turns {
-                stored.session.append(turn, Vec::new())?;
-            }
-            let report = stored.session.append(None, deltas)?;
-            stored.render(report.omitted_deltas)
+            let mut stored = Stored::parse(&layout)?;
+            let mut step = Step::default();
+            stored.append(ops, deltas, Lineage::new(), &mut step)?;
+            stored.render(step)
         }
         Request::Compact {
             layout,
@@ -320,9 +459,65 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             stored
                 .session
                 .compact(turns, summary_id, summary, &read, facts)?;
-            stored.render(Vec::new())
+            stored.render(Step::default())
         }
-        Request::Lower { layout } => Stored::parse(&layout)?.render(Vec::new()),
+        Request::ParseReply {
+            layout,
+            body,
+            stream,
+        } => to_json(&ReplyJson::parse(
+            &Stored::parse(&layout)?.session,
+            &body,
+            stream,
+        )?),
+        Request::Provider { layout } => to_json(
+            &Stored::parse(&layout)?
+                .session
+                .layout()
+                .target_model()
+                .provider,
+        ),
+        Request::StreamDeltas { provider, data } => {
+            let decoded = stream_deltas(provider, data.as_bytes())?;
+            let deltas = decoded.deltas.into_iter().filter_map(|delta| match delta {
+                StreamDelta::Text(text) => Some(DeltaJson { kind: "text", text }),
+                StreamDelta::Reasoning(text) => Some(DeltaJson {
+                    kind: "reasoning",
+                    text,
+                }),
+                _ => None,
+            });
+            to_json(&DeltasJson {
+                deltas: deltas.filter(|d| !d.text.is_empty()).collect(),
+                consumed: decoded.consumed,
+            })
+        }
+        Request::LoadReply { reply } => to_json(&ReplyJson::load(&reply)?),
+        Request::AppendReply {
+            layout,
+            reply,
+            outputs,
+            derived_from,
+            ops,
+            deltas,
+        } => {
+            let mut stored = Stored::parse(&layout)?;
+            let mut step = Step::default();
+            let (turn, lineage) =
+                reply::into_turn(&reply, stored.session.layout(), outputs, derived_from)?;
+            stored.append_turn(turn, &mut step)?;
+            stored.append(ops, deltas, lineage, &mut step)?;
+            stored.render(step)
+        }
+        Request::RefreshSources { layout, lineage } => {
+            let mut stored = Stored::parse(&layout)?;
+            let step = Step {
+                stale: stored.session.refresh_sources(&spec::lineage(lineage))?,
+                ..Step::default()
+            };
+            stored.render(step)
+        }
+        Request::Lower { layout } => Stored::parse(&layout)?.render(Step::default()),
         Request::AuthorizeToolCall { layout, tool } => {
             match Stored::parse(&layout)?
                 .session
