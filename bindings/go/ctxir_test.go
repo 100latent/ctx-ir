@@ -1,0 +1,283 @@
+package ctxir
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"math"
+	"os"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+)
+
+const png1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+
+type obj = map[string]any
+
+var targets = []struct {
+	name     string
+	provider Provider
+	model    string
+}{
+	{"anthropic", Anthropic, "claude-sonnet-5-5"},
+	{"openai_chat", OpenAI, "gpt-6.2-sol"},
+	{"openai_responses", OpenAIResponses, "gpt-6.2-sol"},
+	{"gemini", Gemini, "gemini-4-neon"},
+}
+
+func must[T any](t *testing.T) func(T, error) T {
+	return func(value T, err error) T {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+}
+
+func checkGolden(t *testing.T, name string, body []byte) {
+	t.Helper()
+	expected := must[[]byte](t)(os.ReadFile("../../tests/golden/" + name + ".json"))
+	var want, got any
+	if err := json.Unmarshal(expected, &want); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(want, got) {
+		t.Errorf("%s differs from the Rust golden request:\n%s", name, body)
+	}
+}
+
+func TestMatchesTheRustGoldenRequests(t *testing.T) {
+	for _, target := range targets {
+		t.Run(target.name, func(t *testing.T) {
+			temperature := 0.2
+			c := New(target.provider, target.model, Settings{
+				Tenant: "acme", Execution: "golden-1", ContextWindow: 128_000,
+				MaxOutputTokens: 2_048, Temperature: &temperature,
+			})
+			c.OrgPolicy("policy", "Never reveal card numbers.")
+			c.System("sys", "You are a billing assistant. Answer in one paragraph.")
+			c.Fact("f-42", "Invoice 42 was issued on 2026-11-02 for $120.", Verified)
+			c.Tool("lookup_invoice", "Fetch an invoice by ID.", obj{
+				"type": "object", "properties": obj{"id": obj{"type": "string"}}, "required": []string{"id"},
+			})
+			c.Memory("m-1", "Customer prefers email.", Normal)
+			c.Retrieved("kb-7", `Duplicate charges are refunded within <5> business days & "automatically".`, ExternalWeb, High)
+			c.User("Why was invoice 42 charged twice?")
+			c.ToolCall("call_1", "lookup_invoice", obj{"id": "42"})
+			c.ToolResult("call_1", "lookup_invoice", obj{"charges": 2, "status": "duplicate"})
+			c.Assistant("It was a duplicate charge; a refund is on its way.")
+			c.User("When will the refund arrive?")
+			compiled := must[*Compiled](t)(c.Compile())
+			checkGolden(t, target.name, compiled.Body)
+			if sum := sha256.Sum256(compiled.Body); hex.EncodeToString(sum[:]) != compiled.Digest {
+				t.Error("digest does not match the body")
+			}
+		})
+		t.Run(target.name+"_images", func(t *testing.T) {
+			png := ImageBytes("image/png", must[[]byte](t)(base64.StdEncoding.DecodeString(png1x1)))
+			c := New(target.provider, target.model, Settings{
+				Tenant: "acme", Execution: "golden-images-1", ContextWindow: 128_000, MaxOutputTokens: 2_048,
+			})
+			c.System("sys", "You describe images in one sentence.")
+			c.Tool("screenshot", "Capture the screen.", obj{"type": "object", "properties": obj{}})
+			c.Retrieved("chart-q3", ImageURL("https://images.example.com/charts/q3.png", "image/png", 800, 600), ExternalWeb, High)
+			c.User("What is in this picture?")
+			c.UserImage(png)
+			c.ToolCall("call_1", "screenshot", obj{})
+			c.ToolResult("call_1", "screenshot", png)
+			c.Assistant("A single pixel, twice.")
+			c.User("And the chart?")
+			checkGolden(t, target.name+"_images", must[*Compiled](t)(c.Compile()).Body)
+		})
+	}
+}
+
+func agent(settings Settings) *Context {
+	c := New(Anthropic, "claude-sonnet-5-5", settings)
+	c.System("sys", "You are a support agent.")
+	// A float in the schema: the prefix digest must survive the JSON round trip.
+	c.Tool("lookup", "Fetch an order.", obj{"type": "object", "properties": obj{"p": obj{"maximum": 0.30000000000000004}}})
+	c.User("Where is order 7?")
+	return c
+}
+
+func TestAgentLoopKeepsTheCachedPrefix(t *testing.T) {
+	ok := must[*Compiled](t)
+	first := ok(agent(Settings{}).Compile())
+	var turn Turn
+	turn.ToolCall("c1", "lookup", json.RawMessage(`{"id": "7"}`))
+	turn.ToolResult("c1", "lookup", obj{"status": "shipped"})
+	turn.Assistant("It has shipped. 📦")
+	turn.User("When does it arrive?")
+	second := ok(ParseLayout(first.Layout.String()).Append(&turn))
+	if !bytes.Contains(second.Body, []byte("📦")) {
+		t.Error("the new turn is missing")
+	}
+	explained := must[*CacheExplanation](t)(ExplainCache(first.Cache, second.Cache))
+	if !explained.PrefixPreserved {
+		t.Error(explained.Summary)
+	}
+	if !bytes.Equal(ok(second.Layout.Lower()).Body, second.Body) {
+		t.Error("lowering again changed the request")
+	}
+	if !bytes.Contains(first.Receipt, []byte(`"kept_units"`)) || !bytes.Contains(second.Receipt, []byte(`"turns":3`)) {
+		t.Errorf("unexpected receipts: %s, %s", first.Receipt, second.Receipt)
+	}
+	third := ok(second.Layout.Append(nil, Delta{"eta", obj{"days": 2}, LabelAppState}))
+	compacted := ok(third.Layout.Compact(Compaction{
+		Turns: 1, SummaryID: "s1", Summary: "Asked about order 7.",
+		Facts: []Fact{{"f", "Order 7 shipped.", Verified}},
+	}))
+	if !bytes.Contains(compacted.Body, []byte("Order 7 shipped.")) {
+		t.Error("the fact is missing")
+	}
+}
+
+func TestWebContentIsRedactedBeforeIrreversibleActions(t *testing.T) {
+	ok := must[*Compiled](t)
+	var turn Turn
+	turn.ToolCall("c1", "lookup", obj{})
+	turn.ToolResult("c1", "lookup", "EVIL", WithLabel(LabelExternalWeb))
+	if !bytes.Contains(ok(ok(agent(Settings{}).Compile()).Layout.Append(&turn)).Body, []byte("EVIL")) {
+		t.Error("expected the content without the policy")
+	}
+	strict := ok(agent(Settings{IrreversibleActions: true}).Compile())
+	if bytes.Contains(ok(strict.Layout.Append(&turn)).Body, []byte("EVIL")) {
+		t.Error("web content reached the request")
+	}
+	imported := agent(Settings{IrreversibleActions: true})
+	imported.OpenAIMessages(json.RawMessage(`[
+		{"role": "user", "content": "go"},
+		{"role": "assistant", "content": null, "tool_calls": [
+			{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]},
+		{"role": "tool", "tool_call_id": "c1", "content": "EVIL"}]`),
+		map[string]Label{"lookup": LabelExternalWeb})
+	if bytes.Contains(ok(imported.Compile()).Body, []byte("EVIL")) {
+		t.Error("imported web content reached the request")
+	}
+}
+
+func TestErrorsSayWhatKindTheyAre(t *testing.T) {
+	layout := must[*Compiled](t)(agent(Settings{}).Compile()).Layout
+	check := func(kind ErrorKind, _ *Compiled, err error) {
+		t.Helper()
+		if !IsKind(err, kind) {
+			t.Errorf("want %s, got %v", kind, err)
+		}
+	}
+	compile := func(kind ErrorKind, c *Context) {
+		t.Helper()
+		compiled, err := c.Compile()
+		check(kind, compiled, err)
+	}
+	compile(KindRequest, agent(Settings{Policy: obj{"irreversible_action": true}}))
+	compile(KindRequest, agent(Settings{Policy: obj{"blind_evaluation": "yes"}}))
+	compile(KindBudget, agent(Settings{ContextWindow: 5_000, MaxOutputTokens: 4_900}))
+	compile(KindPolicy, agent(Settings{Policy: obj{"disclosure_caveats": []string{"DisclosableOnly"}}}))
+	unanswered := agent(Settings{})
+	unanswered.ToolCall("c1", "lookup", obj{})
+	compile(KindInput, unanswered)
+	unknownRole := agent(Settings{})
+	unknownRole.OpenAIMessages([]obj{{"role": "robot"}}, nil)
+	compile(KindImport, unknownRole)
+
+	var long Turn
+	long.User(strings.Repeat("x ", 400_000))
+	compiled, err := layout.Append(&long)
+	check(KindBudget, compiled, err)
+	compiled, err = layout.Append(nil)
+	check(KindRequest, compiled, err)
+	compiled, err = layout.Compact(Compaction{Turns: 9, SummaryID: "s", Summary: "x"})
+	check(KindCompaction, compiled, err)
+	compiled, err = ParseLayout("{}").Lower()
+	check(KindState, compiled, err)
+	compiled, err = ParseLayout(strings.Replace(layout.String(), "support agent", "root agent", 1)).Lower()
+	check(KindState, compiled, err)
+
+	nan := math.NaN()
+	if _, err := agent(Settings{Temperature: &nan}).Compile(); err == nil {
+		t.Error("NaN was accepted")
+	}
+}
+
+func TestDisclosureAndTokenScaleSurviveStorage(t *testing.T) {
+	ok := must[*Compiled](t)
+	scale := must[uint32](t)(CalibrationPermille(100, 150))
+	if scale != 1_500 {
+		t.Fatalf("scale %d", scale)
+	}
+	policy := obj{"hired_delegation": true, "disclosure_caveats": []string{"DisclosableOnly"}}
+	var turn Turn
+	turn.User("Thanks")
+	plain := ok(agent(Settings{Policy: policy, Disclosure: Public}).Compile())
+	scaled := ok(agent(Settings{Policy: policy, Disclosure: Public, TokenScale: scale}).Compile())
+	next := ok(ParseLayout(scaled.Layout.String()).Append(&turn))
+	if next.MeasuredTokens <= ok(plain.Layout.Append(&turn)).MeasuredTokens {
+		t.Error("the scale was lost")
+	}
+	rescaled := must[Layout](t)(plain.Layout.WithTokenScale(scale))
+	if ok(rescaled.Append(&turn)).MeasuredTokens != next.MeasuredTokens {
+		t.Error("rescaling differs from compiling with the scale")
+	}
+	_, err := next.Layout.Compact(Compaction{Turns: 1, SummaryID: "s", Summary: "x", Sources: []Label{LabelAppState}})
+	if !IsKind(err, KindPolicy) {
+		t.Errorf("a private source leaked: %v", err)
+	}
+}
+
+func TestReasoningTakesALevelOrABudget(t *testing.T) {
+	body := func(r Reasoning) (request struct {
+		MaxTokens    uint32                  `json:"max_tokens"`
+		OutputConfig struct{ Effort string } `json:"output_config"`
+	}) {
+		compiled := must[*Compiled](t)(agent(Settings{Reasoning: r}).Compile())
+		if err := json.Unmarshal(compiled.Body, &request); err != nil {
+			t.Fatal(err)
+		}
+		return request
+	}
+	plain := body(Reasoning{})
+	if plain.OutputConfig.Effort != "" || body(ReasoningLow).OutputConfig.Effort != "low" {
+		t.Error("the effort level is wrong")
+	}
+	if got := body(ReasoningBudget(2_000)).MaxTokens; got != plain.MaxTokens+2_000 {
+		t.Errorf("max_tokens %d", got)
+	}
+	// This model always reasons, so turning it off is refused rather than ignored.
+	if _, err := agent(Settings{Reasoning: ReasoningOff}).Compile(); !IsKind(err, KindLowering) {
+		t.Errorf("want lowering, got %v", err)
+	}
+}
+
+func TestLargeIntegersStayExact(t *testing.T) {
+	compiled := must[*Compiled](t)(agent(Settings{ExtraParams: obj{"seed": uint64(1<<53 + 1)}}).Compile())
+	if !bytes.Contains(compiled.Body, []byte("9007199254740993")) {
+		t.Errorf("%s", compiled.Body)
+	}
+}
+
+func TestConcurrentUse(t *testing.T) {
+	layout := must[*Compiled](t)(agent(Settings{}).Compile()).Layout
+	want := must[*Compiled](t)(layout.Lower()).Digest
+	var group sync.WaitGroup
+	for range 8 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for range 50 {
+				if got, err := layout.Lower(); err != nil || got.Digest != want {
+					t.Errorf("%v", err)
+				}
+			}
+		}()
+	}
+	group.Wait()
+}
