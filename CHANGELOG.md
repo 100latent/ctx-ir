@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+- **`l2`** (breaking): `PrefixAnchor` and `L2Layout::cache_breakpoints()`, a list of candidate cache points whose digests nothing read or checked. The last one hashed the whole history again on every `append_delta`. `plan_cache` chooses the real breakpoints, and the frozen-prefix digest, the receipt's per-entry history digests and the request digest are unchanged. Layouts stored with the old field still load.
+
 ### Images on the wire
 - **`media`** (new): images reach the model as each provider's native image block instead of a JSON description. `ContentAtom::MediaRef` gains `source: Option<MediaSource>` (`Base64 { data }` or `Url { url }`; breaking for struct literals, left out of serialized atoms when `None`, so existing digests do not change). Build one with `ContentAtom::image_bytes`, `image_base64` or `image_url`; the builder adds `user_image` / `user_image_with_label`, and `memory` / `retrieved` / `tool_result` take an image atom too.
 - **`l3`**: Anthropic gets `image` blocks (base64 or URL source, also inside `tool_result` content), OpenAI Chat Completions `image_url` parts with a `data:` URL or the image URL, OpenAI Responses `input_image` parts (also inside `function_call_output`), and Gemini `inlineData` / `fileData` parts. OpenAI images ask for `detail: "high"`, which bounds their cost. Web or tool-supplied images keep their `<retrieved-data>` wrapper as a text block in front of the pixels. Chat Completions tool messages and Gemini function responses take text only, so an image there still goes as its descriptor. Gemini refuses GIF and URL images of unknown type with an error rather than dropping them.
