@@ -20,11 +20,12 @@ use ctx_ir::{
     l3::{compile_l2_to_l3_checked, measure_artifact, L3Error, L3WireArtifact},
     media::MediaError,
     receipt::{explain_cache, CacheFingerprint, CompilationReceipt},
+    stored,
     tokens::calibration_permille,
     CompilePipelineError,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 use spec::{ContextSpec, DeltaSpec, FactSpec, HistoryOp};
 use std::fmt;
 
@@ -161,9 +162,17 @@ enum Request {
     },
 }
 
-/// A layout with the caller's settings that later calls need and `L2Layout` does not hold.
+/// The JSON form of [`StoredLayout`].
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct StoredLayoutJson {
+    /// Written and read by [`ctx_ir::stored`], which versions it.
+    saved: Box<RawValue>,
+    token_scale: Option<u32>,
+    disclosure: Option<DisclosureScope>,
+}
+
+/// A layout with the caller's settings that later calls need and `L2Layout` does not hold.
 struct StoredLayout {
     layout: L2Layout,
     /// Correction to token estimates, in thousandths.
@@ -174,14 +183,23 @@ struct StoredLayout {
 
 impl StoredLayout {
     fn parse(text: &str) -> Result<Self, BindingError> {
-        let stored: Self = serde_json::from_str(text)
-            .map_err(|e| BindingError::new("state", format!("not a ctx-ir layout: {e}")))?;
-        // Checked here as well as in ctx-ir, so a damaged layout always reports `state`.
-        stored
-            .layout
-            .verify()
-            .map_err(|e| BindingError::new("state", e))?;
-        Ok(stored)
+        let state = |e: &dyn fmt::Display| BindingError::new("state", e);
+        let json: StoredLayoutJson =
+            serde_json::from_str(text).map_err(|e| state(&format!("not a ctx-ir layout: {e}")))?;
+        Ok(Self {
+            layout: stored::from_json(json.saved.get()).map_err(|e| state(&e))?,
+            token_scale: json.token_scale,
+            disclosure: json.disclosure,
+        })
+    }
+
+    fn to_text(&self) -> Result<String, BindingError> {
+        let saved = stored::to_json(&self.layout).map_err(|e| BindingError::new("state", e))?;
+        to_json(&StoredLayoutJson {
+            saved: RawValue::from_string(saved).map_err(|e| BindingError::new("state", e))?,
+            token_scale: self.token_scale,
+            disclosure: self.disclosure,
+        })
     }
 
     fn oracle(&self) -> Result<FramingAwareOracle, BindingError> {
@@ -195,7 +213,7 @@ impl StoredLayout {
             measured_tokens: measure_artifact(&artifact, &oracle),
             digest: artifact.whole_request_digest.clone(),
             body: body_text(artifact)?,
-            layout: to_json(&self)?,
+            layout: self.to_text()?,
             cache: CacheFingerprint::of(&self.layout)?,
             receipt: None,
             omitted_deltas,
@@ -239,7 +257,7 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
                 body: body_text(result.artifact)?,
                 digest: result.receipt.whole_request_digest.clone(),
                 measured_tokens: result.receipt.measured_wire_tokens,
-                layout: to_json(&stored)?,
+                layout: stored.to_text()?,
                 cache: result.receipt.cache.clone(),
                 receipt: Some(result.receipt),
                 omitted_deltas: Vec::new(),
@@ -312,7 +330,7 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             let mut stored = StoredLayout::parse(&layout)?;
             stored.token_scale = Some(token_scale);
             stored.oracle()?; // refuses an invalid scale
-            to_json(&to_json(&stored)?)
+            to_json(&stored.to_text()?)
         }
         Request::ExplainCache { previous, next } => {
             let explanation = explain_cache(&previous, &next);

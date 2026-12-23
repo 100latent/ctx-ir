@@ -71,7 +71,7 @@ impl ContextBuilder {
     pub fn new(provider: ProviderTarget, model_id: impl Into<String>) -> Self {
         Self {
             input: L0ContextInput {
-                schema_version: 1,
+                schema_version: crate::l0::L0_SCHEMA_VERSION,
                 tenant_id: "default".into(),
                 execution_id: "default".into(),
                 target_model: TargetModelSpec::new(provider, model_id),
