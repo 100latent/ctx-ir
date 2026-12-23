@@ -81,3 +81,135 @@ jobs:
 
       - name: Check compilation on MSRV 1.75
         run: cargo check --all-targets
+
+  bindings:
+    name: Python and TypeScript bindings
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: actions/setup-python@v5
+        with:
+          # The oldest supported version; the wheel is abi3.
+          python-version: "3.10"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check formatting and Clippy
+        working-directory: bindings
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p ctx-ir-wasm --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Build and test the Python wheel
+        working-directory: bindings/python
+        run: |
+          pip install maturin pytest mypy
+          maturin build --locked --out dist
+          pip install dist/*.whl
+          pytest
+          mypy python
+
+      - name: Build and test the TypeScript package
+        working-directory: bindings/js
+        run: |
+          npm ci
+          npm run build
+          npm test
+          npm pack --dry-run
+
+  compatibility:
+    name: Breaking changes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # The check compares with the last release tag, or with main.
+          fetch-depth: 0
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-semver-checks
+        run: cargo install cargo-semver-checks --version 0.52.0 --locked
+
+      - name: Check the stable interface and the provider requests
+        run: scripts/check_compatibility.sh
+
+  wasm-bindings:
+    name: Go, Java, Kotlin and C# bindings
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: bindings/go/go.mod
+          cache-dependency-path: bindings/go/go.sum
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: maven
+          cache-dependency-path: bindings/java/pom.xml
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build the WebAssembly module and test Go
+        working-directory: bindings/go
+        run: |
+          go generate
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
+
+      - name: Test Java and Kotlin
+        working-directory: bindings/java
+        run: mvn -B -q package
+
+      - name: Test C#
+        working-directory: bindings/csharp
+        run: |
+          dotnet format --verify-no-changes src/CtxIr.csproj
+          dotnet test tests
+
+  elixir-bindings:
+    name: Elixir bindings
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "27"
+          elixir-version: "1.18"
+
+      - name: Test Elixir
+        working-directory: bindings/elixir
+        run: |
+          mix format --check-formatted
+          mix test --warnings-as-errors
