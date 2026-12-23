@@ -36,9 +36,11 @@
 // The stable interface; see STABILITY.md.
 pub mod builder;
 pub mod cache;
+pub mod compaction;
 pub mod import;
 pub mod l0;
 pub mod media;
+pub mod permissions;
 pub mod profile;
 pub mod reasoning;
 pub mod receipt;
