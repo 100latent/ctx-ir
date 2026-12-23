@@ -1,0 +1,15 @@
+[package]
+name = "ctx-ir-elixir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ctx_ir_nif"
+crate-type = ["cdylib"]
+
+[dependencies]
+ctx-ir-bindings-core = { path = "../../core" }
+rustler = "0.39"

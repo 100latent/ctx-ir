@@ -106,11 +106,12 @@ multi-turn agent loops with `Session`, budgets and tokenizers, persisting layout
 and moving an existing context pipeline onto ctx-ir. The lower-level types
 (`L0ContextInput`, `SourceUnit`, `TurnGroup`) stay available when you need full control.
 
-### Python and TypeScript
+### Other languages
 
-[`bindings/python`](./bindings/python) and [`bindings/js`](./bindings/js) wrap the same
-builder, agent loop and diagnostics. Neither is on PyPI or npm yet; their READMEs show how
-to install them from this repository.
+The bindings for [Python](./bindings/python), [TypeScript](./bindings/js), [Go](./bindings/go),
+[Java and Kotlin](./bindings/java), [C#](./bindings/csharp) and [Elixir](./bindings/elixir)
+wrap the same builder, agent loop and diagnostics. None is on a package registry yet; their
+READMEs show how to install them from this repository.
 
 Run the end-to-end demo across all four provider targets:
 

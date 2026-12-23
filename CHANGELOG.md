@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Python and TypeScript bindings
 - **`bindings/`** (new, a separate Cargo workspace, so the crate's dependencies and MSRV do not change): a Python package (PyO3, one `abi3` wheel for Python 3.10 and later) and a TypeScript package (WebAssembly, for Node.js, Bun, Deno, browsers and edge runtimes). Both cover the builder, the Anthropic and OpenAI importers, images, `append_delta`, `compact_turns`, layout persistence, receipts, cache explanations and token calibration. They share `bindings/core`, a JSON facade over `ContextBuilder`, so labels and defaults live only in Rust; it refuses unknown fields. Both test suites check their requests against `tests/golden/`. Neither package is published.
 
+### Go, Java, Kotlin, C# and Elixir bindings
+- **`bindings/go`**, **`bindings/java`** (also for Kotlin) and **`bindings/csharp`** (new) run the WebAssembly module that the TypeScript package uses, on wazero, Endive and Wasmtime. **`bindings/elixir`** (new) is a NIF. They cover what the Python and TypeScript packages cover, and their tests check the same `tests/golden/` requests. None is published.
+
 ### Stable interface
 - **`STABILITY.md`** (new) says what is stable, how versions are numbered, and what an upgrade can do to saved layouts and prompt caches.
 - **Internals** (breaking): `ifc`, `l1`, `l2` and `l3` are private unless the `unstable-internals` feature is on. The types an application needs from them are now at the crate root, for example `ctx_ir::FramingAwareOracle`, `MeasureOracle`, `CompileError`, `L2Layout`, `L3WireArtifact`, `TailDeltaInput` and `FactSegmentInput`. The wire envelope fields of `L3WireArtifact` and the zone accessors of `L2Layout` are hidden from the documentation without the feature.

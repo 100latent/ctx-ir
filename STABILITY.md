@@ -80,9 +80,11 @@ or when a supported version stops loading. `bindings/core` builds without
 ## Releasing
 
 1. Move the changelog's `Unreleased` entries under the new version, and set the version in
-   `Cargo.toml`, `bindings/Cargo.toml` and `bindings/js/package.json`.
+   `Cargo.toml`, `bindings/Cargo.toml`, `bindings/js/package.json`, `bindings/java/pom.xml`,
+   `bindings/csharp/src/CtxIr.csproj` and `bindings/elixir/mix.exs`.
 2. Run `scripts/check_compatibility.sh`.
-3. Merge, then tag the merge commit `vX.Y.Z`.
+3. Merge, then tag the merge commit `vX.Y.Z`. Go needs its own tag, `bindings/go/vX.Y.Z`, on
+   a commit that includes the built `ctx_ir.wasm`.
 
 Tagging does not publish anything. Depend on a release with
 `ctx-ir = { git = "https://github.com/100latent/ctx-ir", tag = "vX.Y.Z" }`.

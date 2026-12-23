@@ -63,7 +63,7 @@ Rules of thumb:
   that tainted. The builder and importers leave it at bottom. Raise it only when a whole
   turn should be treated as tainted.
 
-From Python or TypeScript, the [bindings](../bindings) offer the same methods, and the rest
+From Python, TypeScript, Go, Java, Kotlin, C# or Elixir, the [bindings](../bindings) offer the same methods, and the rest
 of this guide applies except where it plugs in a custom tokenizer.
 
 ## Sensitivity and privacy caveats

@@ -1,0 +1,363 @@
+defmodule CtxIr do
+  @moduledoc """
+  Elixir bindings for ctx-ir, a context compiler for LLM agents.
+
+  You label where each piece of content came from. ctx-ir redacts or drops what the policy
+  forbids, fits the budget, keeps the prompt-cache prefix stable, and returns the exact
+  request body for Anthropic, OpenAI or Gemini.
+
+      {:ok, first} =
+        CtxIr.new(:anthropic, "claude-sonnet-5-5", irreversible_actions: true)
+        |> CtxIr.system("sys", "You are a careful billing assistant.")
+        |> CtxIr.user("Why was invoice 42 charged twice?")
+        |> CtxIr.compile()
+
+      turn = CtxIr.turn() |> CtxIr.assistant("Let me check.") |> CtxIr.user("Thanks")
+      {:ok, second} = CtxIr.append(first.layout, turn)
+
+  Nothing here does I/O. Labels, limits and checks all come from the Rust library.
+
+  Content is a string, a `CtxIr.Image`, or any other term that `JSON` can encode. A label is
+  one of `t:label/0`; without one, content gets the default for its kind.
+  """
+
+  alias CtxIr.{Compiled, Context, Error, Image, Native, Turn}
+
+  @type provider :: :anthropic | :openai | :openai_responses | :gemini
+  @type priority :: :critical | :high | :normal | :low
+  @type provenance ::
+          :trusted_deterministic
+          | :sender_supplied
+          | :tool_supplied
+          | :outside_supplied
+          | :external_web
+
+  @typedoc """
+  Where content came from. The presets are all Internal. A map holds fields of the Rust
+  `SecurityLabel`; `authority` and `provenance` are required.
+  """
+  @type label ::
+          :external_web | :outside_supplied | :tool_output | :user_input | :app_state | map
+  @type content :: String.t() | Image.t() | term
+  @type layout :: String.t()
+  @type fact_status :: :verified | :disputed | :provisional
+  @type result :: {:ok, Compiled.t()} | {:error, Error.t()}
+
+  @providers %{
+    anthropic: "Anthropic",
+    openai: "OpenAI",
+    openai_responses: "OpenAiResponses",
+    gemini: "Gemini"
+  }
+  @priorities %{critical: "P0Critical", high: "P1High", normal: "P2Normal", low: "P3Low"}
+
+  @doc """
+  Starts a context for a model.
+
+  Settings, all optional:
+
+    * `:tenant`, `:execution`, `:state_revision`
+    * `:context_window`, `:budget`, `:max_output_tokens`
+    * `:reasoning` - `:off`, `:minimal`, `:low`, `:medium`, `:high`, `:xhigh`, `:max`, or a
+      token budget. The room is reserved on top of `:max_output_tokens`.
+    * `:irreversible_actions` - redacts web content. Set it for any run that can spend money,
+      send messages or change data.
+    * `:policy` - a map of other fields of the Rust `AttemptPolicy`
+    * `:disclosure` - the sensitivity of everything added without a label, here and in later
+      turns: `:public`, `:internal` (the default), `:tenant_restricted`, `:confidential` or
+      `:secret`. Imported messages keep `:internal`.
+    * `:instruction_role` - `:system` suits OpenAI-compatible servers that run open models;
+      the default is `:developer`
+    * `:opening_turn` - sent as the user message when there is no conversation
+    * `:context_profile` - `"standard"`, `"two_segment"` or a full Rust `ContextProfile`
+    * `:temperature`, `:top_p`, `:stop_sequences`, `:extra_params`
+    * `:token_scale` - corrects the token estimate, see `calibration_permille/2`
+
+  An unknown setting is an error of kind `:request` when the context compiles.
+  """
+  @spec new(provider, String.t(), keyword) :: Context.t()
+  def new(provider, model, settings \\ []) do
+    {token_scale, settings} = Keyword.pop(settings, :token_scale)
+
+    settings =
+      for {name, value} <- settings, value != nil, into: %{}, do: {name, setting(name, value)}
+
+    %Context{
+      settings: Map.merge(settings, %{provider: Map.fetch!(@providers, provider), model: model}),
+      token_scale: token_scale
+    }
+  end
+
+  defp setting(:reasoning, :xhigh), do: "XHigh"
+
+  defp setting(name, value)
+       when name in [:reasoning, :disclosure, :instruction_role] and is_atom(value),
+       do: camelize(value)
+
+  defp setting(_name, value), do: value
+
+  @doc "Your own system prompt."
+  @spec system(Context.t(), String.t(), String.t()) :: Context.t()
+  def system(context, id, text), do: unit(context, %{op: :system, id: id, text: text})
+
+  @doc "Tenant or organization rules."
+  @spec org_policy(Context.t(), String.t(), String.t()) :: Context.t()
+  def org_policy(context, id, text), do: unit(context, %{op: :org_policy, id: id, text: text})
+
+  @doc "Instructions for the role the agent plays."
+  @spec playbook(Context.t(), String.t(), String.t()) :: Context.t()
+  def playbook(context, id, text), do: unit(context, %{op: :playbook, id: id, text: text})
+
+  @doc "A fact your application has checked."
+  @spec fact(Context.t(), String.t(), String.t(), fact_status) :: Context.t()
+  def fact(context, id, statement, status \\ :verified) do
+    unit(context, %{op: :fact, id: id, statement: statement, status: camelize(status)})
+  end
+
+  @doc "A tool definition, with a JSON Schema for its input."
+  @spec tool(Context.t(), String.t(), String.t(), map) :: Context.t()
+  def tool(context, name, description, input_schema) do
+    unit(context, %{op: :tool, name: name, description: description, input_schema: input_schema})
+  end
+
+  @doc "Memory your application wrote."
+  @spec memory(Context.t(), String.t(), content, priority) :: Context.t()
+  def memory(context, id, content, priority \\ :normal) do
+    unit(context, %{
+      op: :memory,
+      id: id,
+      content: content(content),
+      priority: Map.fetch!(@priorities, priority)
+    })
+  end
+
+  @doc "Search results, pages or documents. Use `:external_web` for anything from the web."
+  @spec retrieved(Context.t(), String.t(), content, provenance, priority) :: Context.t()
+  def retrieved(context, id, content, provenance, priority \\ :normal) do
+    unit(context, %{
+      op: :retrieved,
+      id: id,
+      content: content(content),
+      provenance: camelize(provenance),
+      priority: Map.fetch!(@priorities, priority)
+    })
+  end
+
+  @doc """
+  Starts an empty turn, to fill with the functions below and add with `append/3`.
+
+  The same functions add history to a context.
+  """
+  @spec turn() :: Turn.t()
+  def turn, do: %Turn{}
+
+  @doc "What the user typed. It starts a new turn. Takes `:label`."
+  @spec user(target, String.t(), label: label) :: target when target: Context.t() | Turn.t()
+  def user(target, text, opts \\ []),
+    do: history(target, %{op: :user, text: text}, opts, [:label])
+
+  @doc "An image from the user, joined to the user text just before it. Takes `:label`."
+  @spec user_image(target, Image.t(), label: label) :: target when target: Context.t() | Turn.t()
+  def user_image(target, %Image{spec: spec}, opts \\ []) do
+    history(target, %{op: :user_image, image: spec}, opts, [:label])
+  end
+
+  @doc "Earlier model output."
+  @spec assistant(target, String.t()) :: target when target: Context.t() | Turn.t()
+  def assistant(target, text), do: history(target, %{op: :assistant, text: text})
+
+  @doc "A tool call the model made, with its decoded arguments, not JSON text."
+  @spec tool_call(target, String.t(), String.t(), map) :: target
+        when target: Context.t() | Turn.t()
+  def tool_call(target, call_id, tool_name, arguments) do
+    history(target, %{
+      op: :tool_call,
+      call_id: call_id,
+      tool_name: tool_name,
+      arguments: arguments
+    })
+  end
+
+  @doc """
+  The answer to a tool call. Takes `:label` and `:is_error`.
+
+  Use `label: :external_web` for tools that return text an outsider controls, so that it is
+  redacted when it has to be.
+  """
+  @spec tool_result(target, String.t(), String.t(), content, label: label, is_error: boolean) ::
+          target
+        when target: Context.t() | Turn.t()
+  def tool_result(target, call_id, tool_name, content, opts \\ []) do
+    op = %{op: :tool_result, call_id: call_id, tool_name: tool_name, content: content(content)}
+    history(target, op, opts, [:label, :is_error])
+  end
+
+  @doc """
+  Signed model reasoning, replayed unchanged to the provider it came from. Takes `:signature`
+  and `:redacted`.
+  """
+  @spec reasoning(target, provider, String.t(), signature: String.t(), redacted: boolean) ::
+          target
+        when target: Context.t() | Turn.t()
+  def reasoning(target, origin, text, opts \\ []) do
+    op = %{op: :reasoning, origin: Map.fetch!(@providers, origin), text: text}
+    history(target, op, opts, [:signature, :redacted])
+  end
+
+  @doc """
+  Imports an Anthropic Messages list. Takes `:system` and `:tool_labels`, a map from tool name
+  to label.
+  """
+  @spec anthropic_messages(target, [map], system: term, tool_labels: %{String.t() => label}) ::
+          target
+        when target: Context.t() | Turn.t()
+  def anthropic_messages(target, messages, opts \\ []) do
+    op = %{op: :anthropic_messages, messages: messages}
+    history(target, op, opts, [:system, :tool_labels])
+  end
+
+  @doc """
+  Imports an OpenAI Chat Completions list. Takes `:tool_labels`, a map from tool name to label.
+  """
+  @spec openai_messages(target, [map], tool_labels: %{String.t() => label}) :: target
+        when target: Context.t() | Turn.t()
+  def openai_messages(target, messages, opts \\ []) do
+    history(target, %{op: :openai_messages, messages: messages}, opts, [:tool_labels])
+  end
+
+  @doc "Compiles the request."
+  @spec compile(Context.t()) :: result
+  def compile(%Context{} = context) do
+    settings =
+      Map.merge(context.settings, %{
+        units: Enum.reverse(context.units),
+        history: Enum.reverse(context.history)
+      })
+
+    args = %{context: settings}
+
+    args =
+      if context.token_scale, do: Map.put(args, :token_scale, context.token_scale), else: args
+
+    call_compiled(:compile, args)
+  end
+
+  @doc """
+  Adds a turn, then deltas, leaving the cached prefix untouched.
+
+  `:deltas` is a list of `{id, content, label}`: state changes such as a new balance. The error
+  is `:budget` when they do not fit; `compact/5` first.
+  """
+  @spec append(layout, Turn.t(), deltas: [{String.t(), content, label}]) :: result
+  def append(layout, %Turn{history: history} \\ %Turn{}, opts \\ []) do
+    opts = Keyword.validate!(opts, deltas: [])
+
+    deltas =
+      for {id, content, label} <- opts[:deltas],
+          do: %{id: id, content: content(content), label: label}
+
+    call_compiled(:append, %{layout: layout, ops: Enum.reverse(history), deltas: deltas})
+  end
+
+  @doc """
+  Replaces the oldest turns with a summary you wrote. The summary inherits the taint of what it
+  replaces.
+
+    * `:facts` - facts to keep, as `{id, statement}` or `{id, statement, status}`
+    * `:sources` - labels of anything the summary's author read beyond the replaced turns
+  """
+  @spec compact(layout, pos_integer, String.t(), String.t(),
+          facts: [{String.t(), String.t()} | {String.t(), String.t(), fact_status}],
+          sources: [label]
+        ) :: result
+  def compact(layout, turns, summary_id, summary, opts \\ []) do
+    opts = Keyword.validate!(opts, facts: [], sources: [])
+
+    call_compiled(:compact, %{
+      layout: layout,
+      turns: turns,
+      summary_id: summary_id,
+      summary: summary,
+      facts: Enum.map(opts[:facts], &kept_fact/1),
+      sources: opts[:sources]
+    })
+  end
+
+  defp kept_fact({id, statement}), do: kept_fact({id, statement, :verified})
+
+  defp kept_fact({id, statement, status}),
+    do: %{id: id, statement: statement, status: camelize(status)}
+
+  @doc "Returns the request for a layout again, for example after loading it."
+  @spec lower(layout) :: result
+  def lower(layout), do: call_compiled(:lower, %{layout: layout})
+
+  @doc """
+  Returns the layout with a new token scale, once billing shows the estimate is off. See
+  `calibration_permille/2`.
+  """
+  @spec with_token_scale(layout, pos_integer) :: {:ok, layout} | {:error, Error.t()}
+  def with_token_scale(layout, scale) do
+    call(:set_token_scale, %{layout: layout, token_scale: scale})
+  end
+
+  @doc """
+  Says why a prompt cache stopped hitting, given the `cache` of two compiled requests.
+
+  The map has `"prefix_preserved"`, `"summary"`, `"unchanged_prefix_zones"`,
+  `"unchanged_history_entries"`, `"appended_history_entries"` and `"first_break"`.
+  """
+  @spec explain_cache(map, map) :: {:ok, map} | {:error, Error.t()}
+  def explain_cache(previous, next), do: call(:explain_cache, %{previous: previous, next: next})
+
+  @doc """
+  Returns the token scale that maps `measured_tokens` onto the input tokens the provider billed.
+  Use the largest value seen over recent requests.
+  """
+  @spec calibration_permille(non_neg_integer, non_neg_integer) ::
+          {:ok, pos_integer} | {:error, Error.t()}
+  def calibration_permille(estimated, actual) do
+    call(:calibration_permille, %{estimated: estimated, actual: actual})
+  end
+
+  defp unit(%Context{units: units} = context, op), do: %{context | units: [op | units]}
+
+  defp history(%module{history: history} = target, op, opts \\ [], allowed \\ [])
+       when module in [Context, Turn] do
+    opts = Keyword.validate!(opts, allowed)
+    op = for {name, value} <- opts, value != nil, into: op, do: {name, value}
+    %{target | history: [op | history]}
+  end
+
+  defp content(text) when is_binary(text), do: %{text: text}
+  defp content(%Image{spec: spec}), do: %{image: spec}
+  defp content(value), do: %{json: value}
+
+  defp camelize(atom), do: atom |> Atom.to_string() |> Macro.camelize()
+
+  defp call_compiled(name, args) do
+    with {:ok, result} <- call(name, args) do
+      {:ok,
+       %Compiled{
+         body: result["body"],
+         digest: result["digest"],
+         measured_tokens: result["measured_tokens"],
+         layout: result["layout"],
+         cache: result["cache"],
+         receipt: result["receipt"],
+         omitted_deltas: result["omitted_deltas"]
+       }}
+    end
+  end
+
+  defp call(name, args) do
+    case args |> Map.put(:call, name) |> JSON.encode!() |> Native.handle() do
+      {:ok, response} ->
+        {:ok, JSON.decode!(response)}
+
+      {:error, {kind, message}} ->
+        # The kinds are a fixed set in the Rust library.
+        {:error, %Error{kind: String.to_atom(kind), message: message}}
+    end
+  end
+end

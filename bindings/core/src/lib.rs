@@ -1,4 +1,4 @@
-//! JSON facade over `ctx-ir`, shared by the Python and TypeScript bindings.
+//! JSON facade over `ctx-ir`, shared by all the language bindings.
 //!
 //! [`handle`] takes one JSON request and returns one JSON response. It holds no state: a
 //! layout leaves as an opaque JSON string ([`StoredLayoutJson`]) and is passed back to add the

@@ -2,7 +2,7 @@
 # dependency tree or its Rust 1.75 MSRV.
 [workspace]
 resolver = "2"
-members = ["core", "python", "js/wasm"]
+members = ["core", "elixir/native", "python", "js/wasm"]
 
 [workspace.package]
 version = "0.2.0"
