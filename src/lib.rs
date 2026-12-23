@@ -19,6 +19,7 @@
 //!     request_params: Default::default(),
 //!     context_profile: Default::default(),
 //!     opening_turn: None,
+//!     lineage: Default::default(),
 //!     schema_version: 1,
 //!     tenant_id: "tenant-acme".into(),
 //!     execution_id: "exec-1".into(),
@@ -85,6 +86,7 @@ pub mod l0;
 pub mod l1;
 pub mod l2;
 pub mod l3;
+pub mod lineage;
 pub mod media;
 pub mod profile;
 pub mod receipt;

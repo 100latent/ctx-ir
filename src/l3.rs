@@ -630,10 +630,16 @@ fn collect_trusted_system_blocks(layout: &L2Layout) -> Result<Vec<TrustedSystemB
 /// Producer reference of the opening-turn slot.
 const OPENING_TURN_REF: &str = "opening_turn";
 
-/// True when the layout holds no Zone 4 data and no Zone 5 entries: only tools,
-/// instructions and facts.
+/// True when the layout holds no Zone 4 data and no Zone 5 entries besides a
+/// notice about stale items: only tools, instructions and facts.
 fn conversation_is_empty(layout: &L2Layout) -> bool {
-    layout.zone4_mission_memory.is_empty() && layout.zone5_history_and_deltas.entries.is_empty()
+    // A notice about stale items is not something to answer.
+    layout.zone4_mission_memory.is_empty()
+        && layout
+            .zone5_history_and_deltas
+            .entries
+            .iter()
+            .all(crate::lineage::is_notice)
 }
 
 /// The opening turn to send, when the conversation is empty and the caller set one.
@@ -3221,6 +3227,7 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            lineage: Default::default(),
             schema_version: 1,
             tenant_id: "org-acme".into(),
             execution_id: "run-42".into(),

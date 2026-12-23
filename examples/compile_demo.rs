@@ -13,6 +13,7 @@ fn build_demo_input(provider: ProviderTarget) -> L0ContextInput {
         request_params: Default::default(),
         context_profile: Default::default(),
         opening_turn: None,
+        lineage: Default::default(),
         schema_version: 1,
         tenant_id: "acme-corp".into(),
         execution_id: "exec-demo-001".into(),

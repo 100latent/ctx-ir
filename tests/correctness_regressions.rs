@@ -126,6 +126,7 @@ fn input(
         request_params: Default::default(),
         context_profile: Default::default(),
         opening_turn: None,
+        lineage: Default::default(),
         schema_version: 1,
         tenant_id: "tenant-x".into(),
         execution_id: "exec-x".into(),

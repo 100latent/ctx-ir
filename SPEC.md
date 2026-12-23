@@ -133,6 +133,15 @@ Pure incremental transitions:
 - `append_delta(prior, new_turn, state_deltas, oracle)` enforces `prior.policy`, global `call_id` uniqueness, and `usable_input_budget`, returning a `KeptPrefixReport` proving `frozen_prefix_digest` is unchanged.
 - `compact_turns(prior, compact_count, summary_id, summary_text, reconciled_facts, oracle)` always runs under `prior.policy` (a policy change requires recompiling from L0), cuts strictly at a `TurnGroup` boundary, folds `SecurityLabel::join` over all compacted turns and interleaved deltas, evaluates `summary_text` and `reconciled_facts` through `evaluate_ifc` + `project_atom`, routes non-`TrustedDeterministic` facts to Zone 4, replaces an equally or less trusted earlier version of a reconciled fact, and re-verifies `usable_input_budget`.
 
+### 4.3.1 Source Versions & Dependencies (`lineage`)
+
+`Lineage` maps item IDs (units, history parts, deltas) to the `(source, version)` pairs they were read from and the items they were derived from. `stale` is the least set that contains every invalidated item, every item with a source whose declared current version differs or is removed, and every item derived from a member. Versions compare by equality only; an undeclared current version counts as unchanged.
+
+- **`Drop`:** `compile_l0_to_l1` removes stale units and stubs stale history parts before IFC and budgeting, so they cost nothing. Required facts are dropped; other required units fail with `CompileError::StaleRequired`.
+- **`Flag`:** content stays and a trusted Zone 5 delta (`stale-notice`) names it, using only identifiers already reduced for the wire. L1 reserves the cost of naming every stale item, so admission stays monotone in the budget.
+- **Invariant:** no stale item in an `L2Layout` is left neither dropped nor flagged. `refresh_sources`, `append_delta` and `compact_turns` restore it, and `L2Layout::verify` checks it before every lowering.
+- **Compaction:** a summary is derived from the entries it replaces. A reconciled fact with changed content invalidates the dependents of the old version, except the summary written with it.
+
 ### 4.4 `L2 -> L3`: Provider Lowering & Invertible `EnvelopeTemplate` Lens
 
 `L3` lowers `L2Layout` into an `L3WireArtifact` containing:

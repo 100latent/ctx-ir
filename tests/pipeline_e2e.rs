@@ -18,6 +18,7 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
         request_params: Default::default(),
         context_profile: Default::default(),
         opening_turn: None,
+        lineage: Default::default(),
         schema_version: 1,
         tenant_id: "tenant-bluebird".into(),
         execution_id: "exec-2026-11-28".into(),

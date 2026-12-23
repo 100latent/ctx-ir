@@ -49,6 +49,11 @@ pub enum CompileError {
     /// A plan or layout (typically one loaded from storage) is not consistent with the
     /// policy and labels it carries.
     InconsistentState(String),
+    /// A unit that must be sent (an instruction, policy, tool or safety constraint) is out
+    /// of date under [`crate::lineage::StaleAction::Drop`]. Supply its current version.
+    StaleRequired {
+        unit_id: String,
+    },
     /// The attempt as a whole breaks a policy rule that each item met on its own (see
     /// [`crate::ifc::check_attempt_taint`]).
     AttemptRefusedByPolicy(IfcRefusalReason),
@@ -82,6 +87,9 @@ impl fmt::Display for CompileError {
             Self::DeltaError(msg) => write!(f, "delta transition error: {msg}"),
             Self::CompactionError(msg) => write!(f, "compaction error: {msg}"),
             Self::InconsistentState(msg) => write!(f, "inconsistent plan or layout: {msg}"),
+            Self::StaleRequired { unit_id } => {
+                write!(f, "required unit '{unit_id}' is out of date: a source it came from has changed")
+            }
             Self::AttemptRefusedByPolicy(reason) => {
                 write!(f, "attempt refused by IFC policy: {reason:?}")
             }
@@ -429,6 +437,11 @@ pub struct L1Plan {
     pub(crate) context_profile: crate::profile::ContextProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) opening_turn: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::lineage::LineageState::is_empty"
+    )]
+    pub(crate) lineage: crate::lineage::LineageState,
 }
 
 /// Read access. The fields are private so a plan or layout can only come from the
@@ -825,6 +838,9 @@ pub fn compile_l0_to_l1(
 ) -> Result<L1Plan, CompileError> {
     validate_l0_input(input)?;
     input.context_profile.validate()?;
+    // Stale content is dropped before anything is judged or budgeted.
+    let prepared = crate::lineage::prepare_input(input, oracle)?;
+    let input = prepared.input.as_ref();
     let usable_input_budget = compute_usable_budget(&input.target_model)?;
     let tool_count = input
         .units
@@ -844,12 +860,13 @@ pub fn compile_l0_to_l1(
     let fixed_overhead = oracle
         .measure_fixed_overhead(&input.target_model)
         .saturating_add(oracle.measure_tool_catalog(&input.target_model, tool_count))
-        .saturating_add(opening_turn_cost);
+        .saturating_add(opening_turn_cost)
+        .saturating_add(prepared.notice_reserve);
 
     let mut attempt_taint = SecurityLabel::bottom();
     let mut mandatory_units = Vec::new();
     let mut optional_by_zone: [Vec<OptionalCandidate>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut omissions = Vec::new();
+    let mut omissions = prepared.omissions;
 
     for unit in &input.units {
         validate_unit_alternates(unit)?;
@@ -1263,6 +1280,7 @@ pub fn compile_l0_to_l1(
         request_params: input.request_params.clone(),
         context_profile: input.context_profile.clone(),
         opening_turn: input.opening_turn.clone(),
+        lineage: prepared.state,
         attempt_taint,
         admitted_units,
         admitted_turns: kept_rev,
@@ -1411,6 +1429,7 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            lineage: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -1449,6 +1468,7 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            lineage: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -1598,6 +1618,7 @@ mod tests {
                 request_params: Default::default(),
                 context_profile: Default::default(),
                 opening_turn: None,
+                lineage: Default::default(),
                 schema_version: 1,
                 tenant_id: "t1".into(),
                 execution_id: "e1".into(),
@@ -1677,6 +1698,7 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            lineage: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),

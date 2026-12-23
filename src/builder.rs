@@ -62,6 +62,8 @@ pub struct ContextBuilder {
     part_seq: u32,
     assistant_label: SecurityLabel,
     disclosure: DisclosureScope,
+    last_item: Option<String>,
+    unattached_lineage: bool,
 }
 
 impl ContextBuilder {
@@ -83,12 +85,15 @@ impl ContextBuilder {
                 request_params: RequestParams::default(),
                 context_profile: Default::default(),
                 opening_turn: None,
+                lineage: Default::default(),
             },
             current: None,
             next_turn_index: 0,
             part_seq: 0,
             assistant_label: SecurityLabel::sender_supplied(AuthorityTier::UserInput),
             disclosure: DisclosureScope::Internal,
+            last_item: None,
+            unattached_lineage: false,
         }
     }
 
@@ -259,7 +264,47 @@ impl ContextBuilder {
 
     /// Adds a fully specified unit.
     pub fn unit(mut self, unit: SourceUnit) -> Self {
+        self.last_item = Some(unit.id.clone());
         self.input.units.push(unit);
+        self
+    }
+
+    // ----- source versions and dependencies ----------------------------------------------
+
+    /// Records that the item just added (a unit or a history part) was read from `source`
+    /// at `version`. It is dropped or flagged once that version is no longer current; set
+    /// that with [`Self::lineage`]. See [`crate::lineage`].
+    pub fn read_from(mut self, source: impl Into<String>, version: impl Into<String>) -> Self {
+        match self.last_item.clone() {
+            Some(id) => self.input.lineage = self.input.lineage.read(id, source, version),
+            None => self.unattached_lineage = true,
+        }
+        self
+    }
+
+    /// Records that the item just added was derived from `parents`, by ID.
+    pub fn derived_from<I, S>(mut self, parents: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        match self.last_item.clone() {
+            Some(id) => self.input.lineage = self.input.lineage.derived(id, parents),
+            None => self.unattached_lineage = true,
+        }
+        self
+    }
+
+    /// ID of the item just added, for naming it in lineage. History parts get their IDs
+    /// from the builder.
+    pub fn last_item_id(&self) -> Option<&str> {
+        self.last_item.as_deref()
+    }
+
+    /// Adds to the recorded lineage: typically the current source versions and what to do
+    /// with stale items.
+    pub fn lineage(mut self, lineage: crate::lineage::Lineage) -> Self {
+        self.input.lineage = self.input.lineage.merge(lineage);
         self
     }
 
@@ -449,6 +494,8 @@ impl ContextBuilder {
         self.close_turn();
         group.turn_index = self.next_turn_index;
         self.next_turn_index += 1;
+        // A whole group has no single item for `read_from` to attach to.
+        self.last_item = None;
         self.input.history.push(group);
         self
     }
@@ -605,8 +652,10 @@ impl ContextBuilder {
             }
         });
         self.part_seq += 1;
+        let id = format!("t{}-p{}", group.turn_index, self.part_seq);
+        self.last_item = Some(id.clone());
         group.parts.push(TurnPartNode {
-            id: format!("t{}-p{}", group.turn_index, self.part_seq),
+            id,
             role,
             label,
             atom,
@@ -625,6 +674,9 @@ impl ContextBuilder {
     /// Finishes the input and runs [`validate_l0_input`].
     pub fn build(mut self) -> Result<L0ContextInput, L0Error> {
         self.close_turn();
+        if self.unattached_lineage {
+            return Err(L0Error::UnattachedLineage);
+        }
         validate_l0_input(&self.input)?;
         Ok(self.input)
     }
