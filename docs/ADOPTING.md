@@ -120,8 +120,11 @@ match layout.authorize_tool_call(&call.name) {
     Ok(()) => run(call),
     Err(refusal) => return_tool_error(call, refusal.to_string()),
 }
-let reply_label = layout.visible_label();            // for the reply and its tool calls
-let result_label = tool_label.join(&reply_label);    // for the tool's result
+// For the reply and its tool calls. Model output is never trusted, hence the join.
+let reply_label = layout
+    .visible_label()
+    .join(&SecurityLabel::sender_supplied(AuthorityTier::UserInput));
+let result_label = tool_label.join(&reply_label); // for the tool's result
 ```
 
 The tool definitions stay in the request when a call would be refused, so web text

@@ -25,8 +25,8 @@
 //! - An application that does not call [`L2Layout::authorize_tool_call`], or asks a layout
 //!   other than the one that produced the response. A later, cleaner layout says nothing
 //!   about a call the model made after reading web text.
-//! - Wrong labels. Model output must be labelled with [`L2Layout::visible_label`], and a
-//!   tool result with the tool's own label joined with that. Otherwise a summary of a web
+//! - Wrong labels. Model output must be labelled as [`L2Layout::visible_label`] describes,
+//!   and a tool result with the tool's own label joined with that. Otherwise a summary of a web
 //!   page counts as clean in the next compile.
 //! - A tool marked safe that is not. Limits cover what may *influence* a call, not what the
 //!   call sends out: a "safe" fetch can still leak private data in its URL.
@@ -187,8 +187,10 @@ impl AttemptPolicy {
 impl L2Layout {
     /// The join of the labels of everything the model can read in this request.
     ///
-    /// Label the model's reply (text and tool calls) with it, and label a tool result with
-    /// the tool's own label joined with it. Unlike [`L2Layout::attempt_taint`], redacted
+    /// Label the model's reply (text and tool calls) with it joined with
+    /// `SecurityLabel::sender_supplied(AuthorityTier::UserInput)`: a request holding only
+    /// trusted content has a trusted label, but model output is never trusted. Label a tool
+    /// result with the tool's own label joined with the reply's. Unlike [`L2Layout::attempt_taint`], redacted
     /// content does not count towards the provenance, because the model sees only a stub
     /// the compiler wrote. Its disclosure tier and key IDs still count.
     pub fn visible_label(&self) -> SecurityLabel {
