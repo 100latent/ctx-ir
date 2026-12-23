@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Provider modules
+- **`providers`** (new, private): each provider's capability defaults, lowering, request checks and importer now live together in `src/providers/{anthropic,openai,gemini}/`, moved out of `l3.rs`, `profile.rs` and `import.rs`. Requests are byte-identical and every public path is unchanged.
+
 ### Removed
 - **`l2`** (breaking): `PrefixAnchor` and `L2Layout::cache_breakpoints()`, a list of candidate cache points whose digests nothing read or checked. The last one hashed the whole history again on every `append_delta`. `plan_cache` chooses the real breakpoints, and the frozen-prefix digest, the receipt's per-entry history digests and the request digest are unchanged. Layouts stored with the old field still load.
 

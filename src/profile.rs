@@ -56,47 +56,7 @@ impl TargetCapabilities {
     /// Defaults for `target`, from the providers' published limits (checked 2026-12-04).
     /// Unknown model IDs get the provider's most common value.
     pub fn for_target(target: &TargetModelSpec) -> Self {
-        let model = target.model_id.to_ascii_lowercase();
-        match target.provider {
-            ProviderTarget::Anthropic => Self {
-                provider: target.provider,
-                max_cache_breakpoints: 4,
-                reserved_tail_breakpoints: 1,
-                cache_lookback_blocks: 20,
-                min_cacheable_tokens: anthropic_min_cacheable(&model),
-                cache_key_param: false,
-                replays_reasoning: true,
-                thinking: if crate::l3::anthropic_model_uses_budget_thinking(&model) {
-                    ThinkingMode::Budgeted
-                } else {
-                    ThinkingMode::Adaptive
-                },
-            },
-            ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => Self {
-                provider: target.provider,
-                max_cache_breakpoints: 0,
-                reserved_tail_breakpoints: 0,
-                cache_lookback_blocks: 0,
-                min_cacheable_tokens: 1_024,
-                cache_key_param: true,
-                replays_reasoning: false,
-                thinking: ThinkingMode::Effort,
-            },
-            ProviderTarget::Gemini => Self {
-                provider: target.provider,
-                max_cache_breakpoints: 0,
-                reserved_tail_breakpoints: 0,
-                cache_lookback_blocks: 0,
-                min_cacheable_tokens: if model.contains("2.5") || model.contains("2-5") {
-                    2_048
-                } else {
-                    4_096
-                },
-                cache_key_param: false,
-                replays_reasoning: false,
-                thinking: ThinkingMode::GenerationConfig,
-            },
-        }
+        crate::providers::capabilities(target)
     }
 
     /// Breakpoints available for the static prefix.
@@ -105,27 +65,6 @@ impl TargetCapabilities {
             self.max_cache_breakpoints
                 .saturating_sub(self.reserved_tail_breakpoints),
         )
-    }
-}
-
-/// Anthropic's minimum cacheable prompt length by model family.
-fn anthropic_min_cacheable(model: &str) -> u32 {
-    let has = |s: &str| model.contains(s);
-    // Most specific first: "sonnet-5-5" before "sonnet-5", "opus-4-8" before "opus-4".
-    if has("opus-4-5") || has("opus-4-6") || has("haiku-4-5") {
-        4_096
-    } else if has("opus-4-7") || has("mythos-preview") {
-        2_048
-    } else if has("sonnet-5-5")
-        || has("haiku-5")
-        || has("opus-5")
-        || has("fable-5")
-        || has("mythos-5")
-    {
-        512
-    } else {
-        // Sonnet 5, Opus 4.8, Sonnet 4.6, Opus 4.1, Opus 4, Sonnet 4, and unknown models.
-        1_024
     }
 }
 

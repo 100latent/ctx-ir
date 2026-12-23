@@ -90,6 +90,7 @@ pub mod l3;
 pub mod media;
 pub mod permissions;
 pub mod profile;
+mod providers;
 pub mod receipt;
 mod render;
 pub mod tokens;
