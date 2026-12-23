@@ -11,7 +11,7 @@ build it from the repository (needs a Rust toolchain):
 ```bash
 rustup target add wasm32-unknown-unknown
 cd bindings/js && npm ci && npm run build && npm pack
-npm install ./ctx-ir-0.1.0.tgz   # in your project, with the path to the file
+npm install ./ctx-ir-0.2.0.tgz   # in your project, with the path to the file
 ```
 
 ```ts

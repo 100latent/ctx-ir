@@ -4,13 +4,7 @@
 //! # Quickstart
 //!
 //! ```rust
-//! use ctx_ir::{
-//!     builder::ContextBuilder,
-//!     compile_to_l3,
-//!     l0::ProviderTarget,
-//!     l1::FramingAwareOracle,
-//!     l3::{lift_envelope, materialize, validate_wire_artifact},
-//! };
+//! use ctx_ir::{builder::ContextBuilder, l0::ProviderTarget, FramingAwareOracle, Session};
 //!
 //! let input = ContextBuilder::new(ProviderTarget::Anthropic, "claude-sonnet-5-5")
 //!     .tenant("tenant-acme")
@@ -20,17 +14,22 @@
 //!     .user("Summarize status.")
 //!     .build()?;
 //!
-//! let oracle = FramingAwareOracle::default();
-//! let artifact = compile_to_l3(&input, &oracle)?;
-//! let report = validate_wire_artifact(&artifact)?;
-//! assert!(report.byte_exact_rebuild);
+//! let oracle = FramingAwareOracle::for_target(&input.target_model);
+//! let (mut session, first, _receipt) = Session::start(&input, oracle)?;
+//! assert!(!first.request().body.is_empty()); // send it
 //!
-//! let seg_refs: Vec<&[u8]> = artifact.decoded_segments.iter().map(Vec::as_slice).collect();
-//! assert_eq!(materialize(&artifact.envelope, &seg_refs)?, artifact.wire_body);
-//! let lifted = lift_envelope(&artifact.envelope, &artifact.wire_body)?;
-//! assert_eq!(lifted.spans, artifact.segment_map);
+//! let reply = session.next_turn().assistant("All green.").user("And yesterday?").build();
+//! session.append(reply, vec![])?;
+//! let (_second, receipt) = session.render()?;
+//! assert_eq!(receipt.turns, 2);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! # Stability
+//!
+//! Everything public without a cargo feature is the stable interface. The compiler stages
+//! (`ifc`, `l1`, `l2`, `l3`) need the `unstable-internals` feature and can change in any
+//! release. See `STABILITY.md` in the repository.
 //!
 //! For a multi-turn agent loop, use [`session::Session`].
 

@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "ctx-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "ctx-ir-bindings-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ctx-ir",
  "serde",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "ctx-ir-python"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ctx-ir-bindings-core",
  "pyo3",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "ctx-ir-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ctx-ir-bindings-core",
 ]

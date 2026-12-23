@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Python and TypeScript bindings
 - **`bindings/`** (new, a separate Cargo workspace, so the crate's dependencies and MSRV do not change): a Python package (PyO3, one `abi3` wheel for Python 3.10 and later) and a TypeScript package (WebAssembly, for Node.js, Bun, Deno, browsers and edge runtimes). Both cover the builder, the Anthropic and OpenAI importers, images, `append_delta`, `compact_turns`, layout persistence, receipts, cache explanations and token calibration. They share `bindings/core`, a JSON facade over `ContextBuilder`, so labels and defaults live only in Rust; it refuses unknown fields. Both test suites check their requests against `tests/golden/`. Neither package is published.
 
+### Stable interface
+- **`STABILITY.md`** (new) says what is stable, how versions are numbered, and what an upgrade can do to saved layouts and prompt caches.
+- **Internals** (breaking): `ifc`, `l1`, `l2` and `l3` are private unless the `unstable-internals` feature is on. The types an application needs from them are now at the crate root, for example `ctx_ir::FramingAwareOracle`, `MeasureOracle`, `CompileError`, `L2Layout`, `L3WireArtifact`, `TailDeltaInput` and `FactSegmentInput`. The wire envelope fields of `L3WireArtifact` and the zone accessors of `L2Layout` are hidden from the documentation without the feature.
+- **`stored`** (new): `to_json` and `from_json` save and load an `L2Layout` with a version. A layout from an unsupported version is `StoredLayoutError::UnsupportedVersion` instead of a confusing decode or digest error. Layouts saved by plain serde need a recompile.
+- **`l0`**: an input whose `schema_version` is not `L0_SCHEMA_VERSION` is refused with `L0Error::UnsupportedSchemaVersion`.
+- **Fixed**: a saved layout could fail its own digest check after loading when a tool schema held certain decimal numbers. `serde_json` now parses floats exactly (`float_roundtrip`).
+- **`scripts/check_compatibility.sh`** (new) fails on a breaking change that the version number does not announce, and on changed provider requests without a `Wire changes` entry.
+
 ### Interface
 - **`session`** (new): `Session` holds one agent loop's layout and token oracle. `start` compiles, `append` adds a turn, `compact` replaces old turns with a summary, and `render` returns the next request with a `StepReceipt` (size, taint, cache plan, and what the prompt cache can reuse from the previous request). A failed step leaves the session unchanged. `next_turn` returns a `builder::TurnBuilder` that numbers the turn and its parts.
 - **Errors**: `append_delta` and `compact_turns` fail with `CompileError::TailBudgetExceeded { required_tokens, usable_budget }` when the result does not fit, instead of a message string. `CompilePipelineError::budget_shortfall` (also on `CompileError`) returns the numbers for every over-budget error and `None` for the rest.

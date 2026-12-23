@@ -25,6 +25,7 @@ flowchart LR
 | `src/ifc.rs` | Finite product information-flow control lattice (`evaluate_ifc`, `project_atom`), `ToolDefinition` provenance gating, caveat enforcement (`Secret` never admitted, disclosure and provenance caps, hired-delegation side choice, attempt-level `check_attempt_taint`), irreversible-action web taint stripping, blind-evaluation elision, and exhaustive Cartesian tests. |
 | `src/l1.rs` | Headroom deduction (`min(requested, context_window) - output_headroom - reasoning reserve`), `MeasureOracle` / `FramingAwareOracle`, fail-closed required-unit checks, 4-way strictly monotonic integer water-filling, and narrow digest-verified boxes-and-glue. |
 | `src/reasoning.rs` | `Reasoning`: off, an effort level or a token budget, fitted to what each model accepts. |
+| `src/stored.rs` | Versioned storage form for a layout between turns: `to_json`, `from_json`. |
 | `src/session.rs` | `Session`: one agent loop's context. Append turns, compact, and render the next request with a `StepReceipt`. |
 | `src/tokens.rs` | Pluggable `TokenCounter`, per-provider `HeuristicCounter` (OpenAI, Anthropic, Gemini, conservative) and `WireFraming`, `count_wire_body` for final requests, and usage calibration. |
 | `src/l2.rs` | Explicit 6-zone prefix layout (`ToolCatalog -> TenantPolicy -> RolePlaybook -> FrozenFacts -> MissionMemory -> HistoryAndDeltas`), strict `TrustedDeterministic` gating on Zones 0–3, injective data escaping, chronological `TailEntry` `append_delta`, and IFC-enforced `compact_turns`. |
@@ -124,6 +125,12 @@ cargo run --example compile_demo
 3. **Fail-Closed Headroom & Strict Budget Monotonicity:** Reserves `output_headroom` plus the reasoning reserve up front, fails closed if required units overflow or exceed budget, and guarantees `selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2`.
 4. **Prompt-Cache Prefix Stability & Taint-Safe Compaction:** 6-zone layout prevents volatile tail changes (`append_delta`) or per-execution IDs from invalidating Zones 0–4; Zones 0–3 accept strictly `TrustedDeterministic` units; `compact_turns` enforces IFC on summaries/facts and preserves `SecurityLabel::join` and `content_key_ids`.
 5. **Byte-Exact Invertible Wire Lens:** `materialize()` and `lift_envelope()` verify `slot_index` and `expected_decoded_digest` and account for 100% of `wire_body` bytes across Anthropic, OpenAI Chat Completions, OpenAI Responses, and Gemini (`GenerateContent`).
+
+## Stability
+
+`ContextBuilder`, `Session` and the other modules available without a cargo feature are the
+stable interface. The compiler stages need `unstable-internals` and can change in any release.
+See [STABILITY.md](./STABILITY.md) for the versioning rules.
 
 ## Non-Goals
 
