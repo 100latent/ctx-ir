@@ -265,6 +265,29 @@ pub(crate) fn label(spec: Value) -> Result<SecurityLabel, BindingError> {
     overlay(SecurityLabel::external_web(), spec, "label")
 }
 
+/// Policy fields the bindings support. A new `AttemptPolicy` field is refused until it is
+/// added here: some rules only protect a caller who can also reach the method that enforces
+/// them, so passing one through unexposed would give false safety.
+const POLICY_FIELDS: [&str; 5] = [
+    "irreversible_actions",
+    "risk_level",
+    "disclosure_caveats",
+    "blind_evaluation",
+    "hired_delegation",
+];
+
+fn check_policy_fields(policy: &Value) -> Result<(), BindingError> {
+    let unsupported = policy
+        .as_object()
+        .and_then(|p| p.keys().find(|k| !POLICY_FIELDS.contains(&k.as_str())));
+    match unsupported {
+        Some(field) => Err(BindingError::request(format!(
+            "policy field `{field}` is not supported by the bindings"
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn import_labels(tools: BTreeMap<String, Value>) -> Result<ImportLabels, BindingError> {
     let mut labels = ImportLabels::default();
     for (tool, spec) in tools {
@@ -370,6 +393,7 @@ impl ContextSpec {
             };
         }
         if let Some(policy) = self.policy {
+            check_policy_fields(&policy)?;
             b = b.policy(overlay(AttemptPolicy::default(), policy, "policy")?);
         }
         set! {
@@ -437,4 +461,20 @@ pub(crate) fn turns(
         }
     }
     Ok(turns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_policy_fields_are_refused() {
+        let error = check_policy_fields(&serde_json::json!({"tool_permissions": {}})).unwrap_err();
+        assert_eq!(error.kind, "request");
+        // Every supported field must exist, or the list has gone stale.
+        let default = serde_json::to_value(AttemptPolicy::default()).unwrap();
+        for field in POLICY_FIELDS {
+            assert!(default.get(field).is_some(), "{field}");
+        }
+    }
 }
