@@ -1041,28 +1041,6 @@ pub fn append_delta(
     Ok((next, report))
 }
 
-/// True when compaction has to drop the reasoning blocks of the turns it keeps.
-///
-/// Recent Claude models bind each thinking block to everything before it and answer with a
-/// 400 once a summary has replaced that. Anthropic's fix for a summary the caller writes
-/// is to remove the kept turns' thinking, and an assistant message without thinking is
-/// valid in adaptive mode. Fixed-budget Claude models do not check the prefix and need the
-/// thinking of an open tool loop, so theirs stays.
-pub(crate) fn compaction_drops_reasoning(target: &TargetModelSpec) -> bool {
-    let capabilities = crate::profile::TargetCapabilities::for_target(target);
-    capabilities.replays_reasoning
-        && capabilities.thinking == crate::profile::ThinkingMode::Adaptive
-}
-
-/// `turn` without its reasoning parts, or `None` when it has none.
-pub(crate) fn without_reasoning(turn: &TurnGroup) -> Option<TurnGroup> {
-    let mut stripped = turn.clone();
-    stripped
-        .parts
-        .retain(|p| !matches!(p.role, TurnPartRole::AssistantReasoning { .. }));
-    (stripped.parts.len() < turn.parts.len()).then_some(stripped)
-}
-
 /// Compacts `compact_count` leading `TurnGroup`s (and any interleaved deltas up to that
 /// group boundary) into a single taint-preserving summary turn, applying `evaluate_ifc` +
 /// `project_atom` to both the summary text and all `reconciled_facts`, and re-checking budget.
@@ -1286,10 +1264,12 @@ pub fn compact_turns_with_sources(
 
     let mut new_entries = Vec::with_capacity(1 + remaining_slice.len());
     new_entries.push(TailEntry::Turn(summary_group));
-    let drop_reasoning = compaction_drops_reasoning(&next.target_model);
+    let drop_reasoning = crate::compaction::drops_reasoning(&next.target_model);
     for entry in remaining_slice {
         let stripped = match entry {
-            TailEntry::Turn(t) if drop_reasoning => without_reasoning(&t.original_turn),
+            TailEntry::Turn(t) if drop_reasoning => {
+                crate::compaction::without_reasoning(&t.original_turn)
+            }
             _ => None,
         };
         match stripped {
