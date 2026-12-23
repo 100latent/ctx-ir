@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed**: Claude Sonnet 5.6 was given a minimum cacheable prompt of 1,024 tokens instead of 512, so `CachePlan::below_minimum` could say that a prefix is too short to cache when it is not. Requests do not change.
+- **`tests/live_providers.rs`** (new): opt-in tests against the live OpenAI, Anthropic and Gemini APIs. They cost money and never run in CI. See `docs/LIVE_TESTS.md`.
+
 ## [0.2.0] - 2026-12-23
 
 Most callers have to change code to upgrade; the entries marked "breaking" say how. Layouts
