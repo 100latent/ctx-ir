@@ -24,6 +24,7 @@
 //!     target_model: TargetModelSpec {
 //!         provider: ProviderTarget::Anthropic,
 //!         model_id: "claude-sonnet-5-5".into(),
+//!         capabilities: None,
 //!         context_window: 128_000,
 //!         requested_budget: Some(32_000),
 //!         output_headroom: 4_096,

@@ -478,47 +478,8 @@ impl L1Plan {
         for t in &self.admitted_turns {
             taint = taint.join(&t.group.aggregated_label);
             for part in &t.group.parts {
-                // Projection stores each part's effective label (group floor joined with
-                // the part's own), so the part label is what IFC judged.
-                let label = part.label.normalized();
-                let decision = evaluate_ifc(
-                    &self.policy,
-                    &label,
-                    AtomClass::from_atom(&part.atom, false),
-                    RetentionClass::Required,
-                );
-                match decision {
-                    IfcDecision::RefuseRequired(reason) => {
-                        return Err(CompileError::RequiredRefusedByPolicy {
-                            unit_id: part.id.clone(),
-                            reason,
-                        })
-                    }
-                    IfcDecision::Omit(_) => {
-                        return bad(format!("history part '{}' should be refused", part.id))
-                    }
-                    IfcDecision::AdmitRedactedProjection { .. } => {
-                        let args_ok = match &part.role {
-                            TurnPartRole::AssistantToolUse { arguments, .. } => {
-                                is_redacted_json(arguments)
-                            }
-                            TurnPartRole::AssistantReasoning { .. } => false,
-                            _ => true,
-                        };
-                        // A tool call's own atom is empty text; everything else must be
-                        // in redacted form.
-                        let atom_ok = is_redacted_atom(&part.atom)
-                            || matches!(&part.atom, ContentAtom::Text(t) if t.is_empty());
-                        if !atom_ok || !args_ok {
-                            return bad(format!(
-                                "history part '{}' is not stored redacted",
-                                part.id
-                            ));
-                        }
-                    }
-                    IfcDecision::AdmitFull { .. } => {}
-                }
-                taint = taint.join(&label);
+                verify_projected_part(&self.policy, part)?;
+                taint = taint.join(&part.label);
             }
         }
         if taint.join(&self.attempt_taint) != self.attempt_taint.normalized() {
@@ -576,6 +537,57 @@ impl L1Plan {
     }
 }
 
+/// Re-checks one projected history part against `policy`: IFC still admits it, and
+/// anything IFC would redact is in redacted form. Shared by [`L1Plan::verify`] and
+/// [`crate::l2::L2Layout::verify`].
+pub(crate) fn verify_projected_part(
+    policy: &AttemptPolicy,
+    part: &crate::l0::TurnPartNode,
+) -> Result<(), CompileError> {
+    // Projection stores each part's effective label (group floor joined with
+    // the part's own), so the part label is what IFC judged.
+    let label = part.label.normalized();
+    let decision = evaluate_ifc(
+        policy,
+        &label,
+        AtomClass::from_atom(&part.atom, false),
+        RetentionClass::Required,
+    );
+    match decision {
+        IfcDecision::RefuseRequired(reason) => {
+            return Err(CompileError::RequiredRefusedByPolicy {
+                unit_id: part.id.clone(),
+                reason,
+            })
+        }
+        IfcDecision::Omit(_) => {
+            return Err(CompileError::InconsistentState(format!(
+                "history part '{}' should be refused",
+                part.id
+            )))
+        }
+        IfcDecision::AdmitRedactedProjection { .. } => {
+            let args_ok = match &part.role {
+                TurnPartRole::AssistantToolUse { arguments, .. } => is_redacted_json(arguments),
+                TurnPartRole::AssistantReasoning { .. } => false,
+                _ => true,
+            };
+            // A tool call's own atom is empty text; everything else must be
+            // in redacted form.
+            let atom_ok = is_redacted_atom(&part.atom)
+                || matches!(&part.atom, ContentAtom::Text(t) if t.is_empty());
+            if !atom_ok || !args_ok {
+                return Err(CompileError::InconsistentState(format!(
+                    "history part '{}' is not stored redacted",
+                    part.id
+                )));
+            }
+        }
+        IfcDecision::AdmitFull { .. } => {}
+    }
+    Ok(())
+}
+
 /// Computes usable input budget after deducting `output_headroom + thinking_budget`.
 /// Fails closed if headroom leaves zero or negative usable budget.
 ///
@@ -588,6 +600,7 @@ impl L1Plan {
 /// let spec = TargetModelSpec {
 ///     provider: ProviderTarget::OpenAI,
 ///     model_id: "gpt-6.2-sol".into(),
+///     capabilities: None,
 ///     context_window: 128_000,
 ///     requested_budget: Some(32_000),
 ///     output_headroom: 4_096,
@@ -737,6 +750,17 @@ fn evaluate_turn_group_ifc(
         token_cost,
         redacted_parts: projected.redacted_parts,
     })
+}
+
+/// The omission record of a history turn.
+fn omitted_turn(turn_index: u32, reason: OmissionReason) -> OmissionRecord {
+    OmissionRecord {
+        unit_id: format!("turn:{turn_index}"),
+        zone: OptionalZone::SupplementalHistory,
+        tier: PriorityTier::P0Critical,
+        score_bp: turn_index.min(u32::from(u16::MAX)) as u16,
+        reason,
+    }
 }
 
 struct OptionalCandidate {
@@ -937,25 +961,61 @@ pub fn compile_l0_to_l1(
         .filter(|u| u.label.provenance == ProvenanceOrigin::TrustedDeterministic)
         .filter_map(|u| u.tool_definition.as_ref().map(|t| t.name.clone()))
         .collect();
-    let mut candidate_turns = Vec::with_capacity(input.history.len());
-    for group in &input.history {
-        candidate_turns.push(evaluate_turn_group_ifc(
-            group,
-            &input.policy,
-            &known_tools,
-            input.target_model.provider,
-            oracle,
-        )?);
-    }
+    let projected_turns: Vec<Result<AdmittedTurn, CompileError>> = input
+        .history
+        .iter()
+        .map(|group| {
+            evaluate_turn_group_ifc(
+                group,
+                &input.policy,
+                &known_tools,
+                input.target_model.provider,
+                oracle,
+            )
+        })
+        .collect();
     // The newest TurnGroup is the request being answered (the latest user turn or tool
     // results). It is always required: dropping it would yield a request with no question.
     // When it opens on the assistant side (for example a tool call with its results), the
     // pin reaches back to the nearest group that opens with user text, so the kept
     // history never starts with an assistant message.
-    let pin_start = candidate_turns
+    let pin_start = projected_turns
         .iter()
-        .rposition(|t| t.group.starts_with_user())
-        .unwrap_or(candidate_turns.len().saturating_sub(1));
+        .zip(&input.history)
+        .rposition(|(projected, raw)| match projected {
+            Ok(t) => t.group.starts_with_user(),
+            Err(_) => raw.starts_with_user(),
+        })
+        .unwrap_or(projected_turns.len().saturating_sub(1));
+    // Policy refusing a pinned turn fails the compile. An older turn is optional, so a
+    // refused one is omitted instead, along with everything before it: kept history is
+    // always a contiguous run, never a conversation with a hole in it.
+    let mut candidate_turns = Vec::with_capacity(projected_turns.len());
+    let mut refused_turns = Vec::new();
+    let mut pin_offset = pin_start;
+    for (idx, projected) in projected_turns.into_iter().enumerate() {
+        match projected {
+            Ok(turn) => candidate_turns.push(turn),
+            Err(CompileError::RequiredRefusedByPolicy { reason, .. }) if idx < pin_start => {
+                let reason = match reason {
+                    IfcRefusalReason::HiredDelegationConfidential => {
+                        OmissionReason::ConfidentialDelegationBlocked
+                    }
+                    _ => OmissionReason::CaveatRefused,
+                };
+                candidate_turns.clear();
+                refused_turns.clear();
+                refused_turns.extend(
+                    input.history[..=idx]
+                        .iter()
+                        .map(|g| omitted_turn(g.turn_index, reason)),
+                );
+                pin_offset = pin_start - (idx + 1);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let pin_start = pin_offset;
     let pinned_turns: Vec<AdmittedTurn> = if candidate_turns.is_empty() {
         Vec::new()
     } else {
@@ -1115,7 +1175,7 @@ pub fn compile_l0_to_l1(
         attempt_taint = attempt_taint.join(&pinned.group.aggregated_label);
         kept_rev.push(pinned);
     }
-    let mut dropped_turns = Vec::new();
+    let mut dropped_turns = refused_turns;
     let mut stopped_history = false;
     for turn in candidate_turns.into_iter().rev() {
         if !stopped_history && turn.token_cost <= hist_cap_left {
@@ -1125,13 +1185,10 @@ pub fn compile_l0_to_l1(
             kept_rev.push(turn);
         } else {
             stopped_history = true;
-            dropped_turns.push(OmissionRecord {
-                unit_id: format!("turn:{}", turn.group.turn_index),
-                zone: OptionalZone::SupplementalHistory,
-                tier: PriorityTier::P0Critical,
-                score_bp: turn.group.turn_index.min(u32::from(u16::MAX)) as u16,
-                reason: OmissionReason::BudgetExceeded,
-            });
+            dropped_turns.push(omitted_turn(
+                turn.group.turn_index,
+                OmissionReason::BudgetExceeded,
+            ));
         }
     }
     kept_rev.reverse();
@@ -1147,13 +1204,10 @@ pub fn compile_l0_to_l1(
     }
     for trimmed in kept_rev.drain(..leading_trim) {
         optional_used_by_zone[3] -= trimmed.token_cost;
-        dropped_turns.push(OmissionRecord {
-            unit_id: format!("turn:{}", trimmed.group.turn_index),
-            zone: OptionalZone::SupplementalHistory,
-            tier: PriorityTier::P0Critical,
-            score_bp: trimmed.group.turn_index.min(u32::from(u16::MAX)) as u16,
-            reason: OmissionReason::BudgetExceeded,
-        });
+        dropped_turns.push(omitted_turn(
+            trimmed.group.turn_index,
+            OmissionReason::BudgetExceeded,
+        ));
     }
     dropped_turns.sort_by_key(|o| o.score_bp);
     omissions.extend(dropped_turns);
@@ -1232,6 +1286,7 @@ mod tests {
         TargetModelSpec {
             provider: ProviderTarget::Anthropic,
             model_id: "claude-sonnet-5-5".into(),
+            capabilities: None,
             context_window: 100_000,
             requested_budget,
             output_headroom: 4_000,

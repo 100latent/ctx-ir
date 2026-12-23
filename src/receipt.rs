@@ -201,7 +201,7 @@ impl CompilationReceipt {
             cache: CacheFingerprint::of(layout)?,
             cache_plan: crate::cache::plan_cache(
                 layout,
-                &crate::profile::TargetCapabilities::for_target(layout.target_model()),
+                &layout.target_model().effective_capabilities(),
             )?,
         })
     }

@@ -22,6 +22,7 @@ fn build_demo_input(provider: ProviderTarget) -> L0ContextInput {
                 ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => "gpt-6.2-sol".into(),
                 ProviderTarget::Gemini => "gemini-4-neon".into(),
             },
+            capabilities: None,
             context_window: 128_000,
             requested_budget: Some(32_000),
             output_headroom: 4_096,

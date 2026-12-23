@@ -19,6 +19,12 @@ pub enum ProviderTarget {
 pub struct TargetModelSpec {
     pub provider: ProviderTarget,
     pub model_id: String,
+    /// Overrides the built-in capability defaults for this target, for a limit the
+    /// provider has changed or an OpenAI-compatible server that lacks a feature. `None`
+    /// uses [`crate::profile::TargetCapabilities::for_target`]. Lowering, the cache plan
+    /// and the receipt all read it through [`TargetModelSpec::effective_capabilities`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<crate::profile::TargetCapabilities>,
     pub context_window: u32,
     pub requested_budget: Option<u32>,
     pub output_headroom: u32,
@@ -480,12 +486,23 @@ impl TargetModelSpec {
         Self {
             provider,
             model_id: model_id.into(),
+            capabilities: None,
             context_window: 200_000,
             requested_budget: None,
             output_headroom: 4_096,
             thinking_budget: 0,
             durable_zone_quantum: 4_096,
         }
+    }
+}
+
+impl TargetModelSpec {
+    /// The capabilities requests are planned and lowered with: the caller's override when
+    /// set, otherwise [`crate::profile::TargetCapabilities::for_target`].
+    pub fn effective_capabilities(&self) -> crate::profile::TargetCapabilities {
+        self.capabilities
+            .clone()
+            .unwrap_or_else(|| crate::profile::TargetCapabilities::for_target(self))
     }
 }
 

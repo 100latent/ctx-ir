@@ -137,6 +137,13 @@ impl ContextBuilder {
         self
     }
 
+    /// Overrides the target's capability defaults (see
+    /// [`TargetModelSpec::capabilities`]).
+    pub fn capabilities(mut self, capabilities: crate::profile::TargetCapabilities) -> Self {
+        self.input.target_model.capabilities = Some(capabilities);
+        self
+    }
+
     /// Replaces the attempt policy.
     pub fn policy(mut self, policy: AttemptPolicy) -> Self {
         self.input.policy = policy;

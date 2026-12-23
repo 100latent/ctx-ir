@@ -4,8 +4,9 @@
 //! reasoning: how many explicit cache breakpoints, how far a cache lookup looks back,
 //! the shortest prompt that is cached at all, whether the request takes a cache routing
 //! key, and how extended thinking is requested. [`TargetCapabilities::for_target`]
-//! fills it in from the target model; every field is public so a caller can override a
-//! value the provider has changed.
+//! fills it in from the target model; every field is public so a caller can change a
+//! value and set the result as [`TargetModelSpec::capabilities`], which lowering uses in
+//! place of the defaults.
 //!
 //! A [`ContextProfile`] says how the six layout zones group into cache segments and in
 //! which order those segments get breakpoints. The zone order itself is fixed: trusted
