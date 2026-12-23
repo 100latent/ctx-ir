@@ -2,12 +2,13 @@
 
 use super::admit::{omitted_turn, Admission, OptionalCandidate};
 use super::{AdmittedTurn, AdmittedUnit, CompileError, MeasureOracle, OmissionRecord};
+use crate::compaction::without_reasoning;
 use crate::ifc::{
     evaluate_ifc, project_atom, AtomClass, IfcDecision, OmissionReason, RetentionClass,
 };
 use crate::l0::{
-    canonical_atom_digest, AlternateForm, AttemptPolicy, OptionalZone, PriorityTier, Retention,
-    SecurityLabel,
+    canonical_atom_digest, AlternateForm, AttemptPolicy, L0ContextInput, OptionalZone,
+    PriorityTier, Retention, SecurityLabel,
 };
 use std::cmp::Reverse;
 
@@ -23,7 +24,7 @@ pub(super) struct Selection {
 /// Fills each zone up to its cap in priority order, then history from the newest turn
 /// back. Mandatory units and pinned turns are always kept.
 pub(super) fn select(
-    policy: &AttemptPolicy,
+    input: &L0ContextInput,
     oracle: &dyn MeasureOracle,
     admission: Admission,
     zone_caps: [u32; 4],
@@ -67,7 +68,7 @@ pub(super) fn select(
                 true
             } else {
                 stopped = true;
-                degrade_to_alternate(&mut unit, &alternates, policy, oracle, cap_left)
+                degrade_to_alternate(&mut unit, &alternates, &input.policy, oracle, cap_left)
             };
             if fits {
                 cap_left -= unit.token_cost;
@@ -129,6 +130,15 @@ pub(super) fn select(
             trimmed.group.turn_index,
             OmissionReason::BudgetExceeded,
         ));
+    }
+    if !dropped_turns.is_empty() && crate::replay::needs_unchanged_history(&input.target_model) {
+        // The budget keeps counting what is removed here, so what is kept never depends on
+        // how much reasoning a dropped turn takes with it.
+        for turn in &mut kept_rev {
+            if let Some(stripped) = without_reasoning(&turn.group) {
+                turn.group = stripped;
+            }
+        }
     }
     dropped_turns.sort_by_key(|o| o.score_bp);
     omissions.extend(dropped_turns);

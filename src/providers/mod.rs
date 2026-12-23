@@ -6,14 +6,14 @@
 //! | `<provider>/lower.rs` | `L2Layout` to request bytes |
 //! | `<provider>/validate.rs` | Checks on the finished request body |
 //! | `<provider>/import.rs` | Stored conversation JSON to L0 history (Anthropic, OpenAI Chat) |
+//! | `<provider>/response.rs` | Response bodies and stream events to reply parts |
 //!
-//! Response and stream parsing belongs in `<provider>/response.rs`, next to the request
-//! code it mirrors. Code that several providers use goes in [`wire`] (lowering) or
+//! Code that several providers use goes in [`wire`] (lowering) or
 //! [`check`] (validation).
 //!
 //! The functions below are the only place that picks a provider module from a
 //! [`ProviderTarget`]. This module is private: the public paths are [`crate::l3`],
-//! [`crate::profile`] and [`crate::import`].
+//! [`crate::profile`], [`crate::import`] and [`crate::response`].
 
 pub(crate) mod anthropic;
 pub(crate) mod check;
@@ -25,6 +25,7 @@ use crate::l0::{ProviderTarget, TargetModelSpec};
 use crate::l2::L2Layout;
 use crate::l3::{L3Error, L3WireArtifact};
 use crate::profile::TargetCapabilities;
+use crate::response::{Reply, ResponseError};
 use openai::OpenAiWireMode;
 
 /// Default capabilities for `target`.
@@ -72,5 +73,18 @@ pub(crate) fn validate_body(
         ProviderTarget::Anthropic => anthropic::validate(obj, reported_breakpoints),
         ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses => openai::validate(provider, obj),
         ProviderTarget::Gemini => gemini::validate(obj),
+    }
+}
+
+/// Parses a whole response body.
+pub(crate) fn parse_response(
+    provider: ProviderTarget,
+    body: &serde_json::Value,
+) -> Result<Reply, ResponseError> {
+    match provider {
+        ProviderTarget::Anthropic => anthropic::parse(body),
+        ProviderTarget::OpenAI => openai::parse_chat(body),
+        ProviderTarget::OpenAiResponses => openai::parse_responses(body),
+        ProviderTarget::Gemini => gemini::parse(body),
     }
 }

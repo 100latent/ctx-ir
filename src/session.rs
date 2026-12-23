@@ -7,7 +7,8 @@
 //!
 //! ```rust
 //! use ctx_ir::{
-//!     builder::ContextBuilder, l0::ProviderTarget, FramingAwareOracle, session::Session,
+//!     builder::ContextBuilder, l0::ProviderTarget, response::ToolOutput,
+//!     session::Session, FramingAwareOracle,
 //! };
 //! use serde_json::json;
 //!
@@ -20,13 +21,19 @@
 //! let (mut session, first, _receipt) = Session::start(&input, oracle)?;
 //! assert!(!first.wire_body.is_empty()); // send it
 //!
-//! // The model called a tool. Record the call and its result, then ask again.
-//! let turn = session
-//!     .next_turn()
-//!     .tool_call("call_1", "lookup_order", json!({"id": "7"}))
-//!     .tool_result("call_1", "lookup_order", json!({"status": "shipped"}), false)
-//!     .build();
-//! session.append(turn, vec![])?;
+//! // The provider answers with a tool call. Run it, record both, then ask again.
+//! let body = json!({
+//!     "type": "message", "role": "assistant", "model": "claude-sonnet-5-5",
+//!     "content": [{"type": "tool_use", "id": "call_1", "name": "lookup_order", "input": {"id": "7"}}],
+//!     "stop_reason": "tool_use",
+//!     "usage": {"input_tokens": 420, "output_tokens": 31}
+//! });
+//! let response = session.response_context().parse(&body)?;
+//! let outputs: Vec<_> = response
+//!     .tool_calls()
+//!     .map(|call| ToolOutput::new(call.call_id, json!({"status": "shipped"})))
+//!     .collect();
+//! session.append_response(&response, &outputs)?;
 //! let (_second, receipt) = session.render()?;
 //! assert!(receipt.cache_change.unwrap().prefix_preserved());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -34,7 +41,7 @@
 //!
 //! # Running out of room
 //!
-//! [`Session::append`] and [`Session::render`] fail when the conversation no longer fits,
+//! [`Session::append`], [`Session::append_response`] and [`Session::render`] fail when the conversation no longer fits,
 //! and [`CompilePipelineError::budget_shortfall`] tells that apart from every other error:
 //! compact on `Some`, then try again. **A step that fails leaves the session as it was.**
 //! So after a failed `append` the turn is not in the session and must be appended again;
@@ -42,7 +49,9 @@
 
 use crate::builder::TurnBuilder;
 use crate::cache::{plan_cache, CachePlan};
-use crate::compaction::{compaction_advice, CompactionAdvice, CompactionSettings};
+use crate::compaction::{
+    compaction_advice, without_reasoning, CompactionAdvice, CompactionSettings,
+};
 use crate::l0::{L0ContextInput, ProviderTarget, SecurityLabel, TurnGroup};
 use crate::l1::{CompileError, MeasureOracle};
 use crate::l2::{
@@ -50,7 +59,9 @@ use crate::l2::{
     TailDeltaInput,
 };
 use crate::l3::{compile_l2_to_l3_checked, measure_artifact, L3WireArtifact};
+use crate::lineage::{Lineage, StaleReport};
 use crate::receipt::{explain_cache, CacheExplanation, CacheFingerprint, CompilationReceipt};
+use crate::response::{ModelResponse, ResponseContext, ToolOutput};
 use crate::{compile, CompilePipelineError};
 use serde::{Deserialize, Serialize};
 
@@ -61,13 +72,18 @@ pub struct Session<O> {
     oracle: O,
     /// Fingerprint of the last request rendered, to explain the next one's cache use.
     last_request: Option<CacheFingerprint>,
+    /// For the reply to the last request rendered.
+    response_context: ResponseContext,
+    /// Whether the layout has changed since that request.
+    changed_since_request: bool,
 }
 
 /// What one [`Session::render`] sent.
 ///
 /// The [`CompilationReceipt`] from [`Session::start`] says which units were kept, redacted
-/// and left out. Later steps cannot change that selection, so this records only what they
-/// can: the history, the size, the taint and the cache.
+/// and left out. Later steps change that selection only by dropping units that go stale or
+/// reconciling facts, so this records what they can change: the history, stale items, the
+/// size, the taint and the cache.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StepReceipt {
@@ -87,6 +103,9 @@ pub struct StepReceipt {
     pub turns: usize,
     /// Tail deltas in the request.
     pub deltas: usize,
+    /// Every item dropped or flagged as out of date up to now, with the reasons.
+    #[serde(default, skip_serializing_if = "StaleReport::is_empty")]
+    pub stale: StaleReport,
     /// Estimated tokens in Zones 0-4 and the fixed overhead.
     pub prefix_tokens: u32,
     /// Estimated tokens in Zone 5.
@@ -110,6 +129,8 @@ impl<O: MeasureOracle> Session<O> {
     ) -> Result<(Self, L3WireArtifact, CompilationReceipt), CompilePipelineError> {
         let result = compile(input, &oracle)?;
         let session = Self {
+            response_context: ResponseContext::from_layout(&result.layout),
+            changed_since_request: false,
             layout: result.layout,
             oracle,
             last_request: Some(result.receipt.cache.clone()),
@@ -117,10 +138,14 @@ impl<O: MeasureOracle> Session<O> {
         Ok((session, result.artifact, result.receipt))
     }
 
-    /// Continues from a stored layout, after [`L2Layout::verify`].
+    /// Continues from a stored layout, after [`L2Layout::verify`]. The layout counts as the
+    /// last request rendered, so a layout stored after [`Session::render`] can take the
+    /// reply to that request.
     pub fn from_layout(layout: L2Layout, oracle: O) -> Result<Self, CompilePipelineError> {
         layout.verify()?;
         Ok(Self {
+            response_context: ResponseContext::from_layout(&layout),
+            changed_since_request: false,
             layout,
             oracle,
             last_request: None,
@@ -142,16 +167,10 @@ impl<O: MeasureOracle> Session<O> {
     }
 
     /// Starts building the turn that follows the last one, with its index and part IDs
-    /// filled in. Nothing changes until it is passed to [`Session::append`].
+    /// filled in. IDs of compacted parts that lineage still knows are not used again.
+    /// Nothing changes until it is passed to [`Session::append`].
     pub fn next_turn(&self) -> TurnBuilder {
-        let index = self
-            .layout
-            .zone5_history_and_deltas()
-            .turns()
-            .map(|t| t.turn_index.saturating_add(1))
-            .max()
-            .unwrap_or(0);
-        TurnBuilder::new(index)
+        TurnBuilder::new(self.layout.next_turn_index())
     }
 
     /// Adds a turn, state deltas or both, leaving Zones 0-4 as they were (see
@@ -167,7 +186,37 @@ impl<O: MeasureOracle> Session<O> {
     ) -> Result<KeptPrefixReport, CompilePipelineError> {
         let (next, report) = append_delta(&self.layout, turn.into(), deltas, &self.oracle)?;
         self.layout = next;
+        self.changed_since_request = true;
         Ok(report)
+    }
+
+    /// Parses the reply to the last request rendered, whole
+    /// ([`ResponseContext::parse`]) or streamed ([`ResponseContext::stream`]). It stays
+    /// tied to that request, so content appended since does not affect the reply's label.
+    pub fn response_context(&self) -> &ResponseContext {
+        &self.response_context
+    }
+
+    /// Adds the model's reply as a turn, with the output of every tool it called (see
+    /// [`ModelResponse::into_turn`]). `response` must come from this session's
+    /// [`Session::response_context`].
+    ///
+    /// Both are borrowed so that they are still there when the turn does not fit:
+    /// [`Session::compact`], then append them again. Where the provider rejects reasoning
+    /// whose earlier history changed (see [`crate::replay`]), a reply appended after such a
+    /// change goes in without its reasoning.
+    pub fn append_response(
+        &mut self,
+        response: &ModelResponse,
+        outputs: &[ToolOutput],
+    ) -> Result<KeptPrefixReport, CompilePipelineError> {
+        let mut turn = response.clone().into_turn(outputs.to_vec())?;
+        if self.changed_since_request
+            && crate::replay::needs_unchanged_history(self.layout.target_model())
+        {
+            turn = without_reasoning(&turn).unwrap_or(turn);
+        }
+        self.append(turn, vec![])
     }
 
     /// Whether to compact before appending `incoming_tokens` more, and how (see
@@ -209,7 +258,20 @@ impl<O: MeasureOracle> Session<O> {
             facts,
             &self.oracle,
         )?;
+        self.changed_since_request = true;
         Ok(())
+    }
+
+    /// Records source versions and dependencies, and drops or flags what is out of date
+    /// now (see [`L2Layout::refresh_sources`]). The report lists what this call changed.
+    pub fn refresh_sources(
+        &mut self,
+        update: &Lineage,
+    ) -> Result<StaleReport, CompilePipelineError> {
+        let (next, report) = self.layout.refresh_sources(update, &self.oracle)?;
+        self.layout = next;
+        self.changed_since_request |= report != StaleReport::default();
+        Ok(report)
     }
 
     /// Lowers the current layout to a validated request that fits the budget, with a
@@ -218,6 +280,8 @@ impl<O: MeasureOracle> Session<O> {
         let artifact = compile_l2_to_l3_checked(&self.layout, &self.oracle)?;
         let receipt = self.step_receipt(&artifact)?;
         self.last_request = Some(receipt.cache.clone());
+        self.response_context = ResponseContext::from_layout(&self.layout);
+        self.changed_since_request = false;
         Ok((artifact, receipt))
     }
 
@@ -237,6 +301,7 @@ impl<O: MeasureOracle> Session<O> {
             attempt_taint: artifact.attempt_taint.clone(),
             turns: history.turn_count(),
             deltas: history.delta_count(),
+            stale: layout.stale_report(),
             prefix_tokens: layout.prefix_tokens_used(),
             tail_tokens: layout.tail_tokens_used(),
             usable_input_budget: layout.usable_input_budget(),

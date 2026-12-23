@@ -21,6 +21,7 @@ use ctx_ir::{
     media::MediaError,
     permissions::ToolCallRefusal,
     receipt::{explain_cache, CacheFingerprint},
+    response::output_label,
     session::Session,
     stored,
     tokens::calibration_permille,
@@ -334,10 +335,8 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             }
         }
         Request::ReplyLabel { layout, sources } => {
-            // Model output is never trusted, even when everything it read was.
-            let floor = SecurityLabel::sender_supplied(AuthorityTier::UserInput);
-            let read = Stored::parse(&layout)?.session.layout().visible_label();
-            to_json(&join_labels(read.join(&floor), sources)?)
+            let label = output_label(Stored::parse(&layout)?.session.layout());
+            to_json(&join_labels(label, sources)?)
         }
         Request::SetTokenScale {
             layout,

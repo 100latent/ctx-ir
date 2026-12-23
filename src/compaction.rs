@@ -12,7 +12,7 @@
 //!     compaction::{compaction_advice, CompactionSettings, CompactionUrgency},
 //!     compile_to_l2,
 //!     l0::ProviderTarget,
-//!     l1::FramingAwareOracle,
+//!     FramingAwareOracle,
 //! };
 //!
 //! let oracle = FramingAwareOracle::for_provider(ProviderTarget::Anthropic);
@@ -31,12 +31,10 @@
 //! ```
 
 use crate::ifc::{evaluate_ifc, project_atom, AtomClass, IfcDecision, RetentionClass};
-use crate::l0::{
-    ContentAtom, SecurityLabel, TargetModelSpec, TurnGroup, TurnPartNode, TurnPartRole,
-};
+use crate::l0::{ContentAtom, SecurityLabel, TurnGroup, TurnPartNode, TurnPartRole};
 use crate::l1::{CompileError, MeasureOracle};
 use crate::l2::{L2Layout, TailEntry};
-use crate::profile::{TargetCapabilities, ThinkingMode};
+use crate::replay::needs_unchanged_history;
 use serde::{Deserialize, Serialize};
 
 /// Basis points in a whole.
@@ -328,7 +326,7 @@ fn compaction_options(
     let mut label = SecurityLabel::bottom();
     let mut compacted = 0u64;
     let entries = &layout.zone5_history_and_deltas().entries;
-    let drops = drops_reasoning(layout.target_model());
+    let drops = needs_unchanged_history(layout.target_model());
     let reasoning: Vec<u64> = entries
         .iter()
         .zip(costs)
@@ -342,6 +340,7 @@ fn compaction_options(
         })
         .collect();
     let mut kept_reasoning: u64 = reasoning.iter().sum();
+    let notice = u64::from(crate::lineage::compaction_notice_tokens(layout, oracle));
     for ((entry, cost), reasoning) in entries.iter().zip(costs).zip(&reasoning) {
         compacted += cost;
         kept_reasoning -= reasoning;
@@ -378,24 +377,12 @@ fn compaction_options(
         options.push(CompactionOption {
             count: options.len() + 1,
             compacted,
-            projected: used - compacted - kept_reasoning + summary_cost,
+            projected: used - compacted - kept_reasoning + summary_cost + notice,
             dropped_reasoning: kept_reasoning,
             summary,
         });
     }
     options
-}
-
-/// True when compaction has to drop the reasoning blocks of the turns it keeps.
-///
-/// Recent Claude models bind each thinking block to everything before it and answer with a
-/// 400 once a summary has replaced that. Anthropic's fix for a summary the caller writes
-/// is to remove the kept turns' thinking, and an assistant message without thinking is
-/// valid in adaptive mode. Fixed-budget Claude models do not check the prefix and need the
-/// thinking of an open tool loop, so theirs stays.
-pub(crate) fn drops_reasoning(target: &TargetModelSpec) -> bool {
-    let capabilities = TargetCapabilities::for_target(target);
-    capabilities.replays_reasoning && capabilities.thinking == ThinkingMode::Adaptive
 }
 
 /// `turn` without its reasoning parts, or `None` when it has none.

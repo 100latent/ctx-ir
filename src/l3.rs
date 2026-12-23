@@ -705,6 +705,7 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            lineage: Default::default(),
             schema_version: 1,
             tenant_id: "org-acme".into(),
             execution_id: "run-42".into(),

@@ -582,12 +582,11 @@ pub enum TurnPartRole {
         is_error: bool,
     },
     /// Model reasoning from an earlier assistant turn, kept so it can be replayed to the
-    /// provider that produced it. The part's atom holds the reasoning text (or, when
-    /// `redacted`, the provider's opaque encrypted payload). Reasoning is signed by the
-    /// provider, so it is never rewritten: it is replayed verbatim to a target whose
-    /// provider equals `origin`, and dropped for any other target or when IFC would
-    /// redact it. Today only Anthropic `thinking` / `redacted_thinking` blocks are
-    /// replayed.
+    /// provider that produced it. The part's atom holds the reasoning text or, when
+    /// `redacted`, the provider's opaque payload. Reasoning is checked by the provider, so
+    /// it is never rewritten: it is replayed verbatim to a target whose provider equals
+    /// `origin`, and dropped for any other target or when IFC would redact it. See
+    /// [`crate::replay`] for the shape each provider uses.
     AssistantReasoning {
         origin: ProviderTarget,
         signature: Option<String>,
@@ -596,6 +595,20 @@ pub enum TurnPartRole {
 }
 
 impl TurnPartRole {
+    /// Whether a part's text is sent inside a `<retrieved-data>` wrapper: tool results,
+    /// and other text from tools or outside. Reasoning goes back exactly as it came. So
+    /// does the assistant's own text, whatever the model had read when it wrote it: the
+    /// wrapper would teach the model to write wrappers, and providers that check their
+    /// reasoning against the conversation reject history that changed.
+    pub(crate) fn wraps_as_data(&self, provenance: ProvenanceOrigin, atom: &ContentAtom) -> bool {
+        match self {
+            Self::ToolResult { .. } => true,
+            Self::AssistantReasoning { .. } => false,
+            Self::AssistantText if matches!(atom, ContentAtom::Text(_)) => false,
+            _ => provenance.is_wrapped_data(),
+        }
+    }
+
     /// True for parts the provider renders on the assistant side.
     pub fn is_assistant(&self) -> bool {
         matches!(
@@ -675,6 +688,10 @@ pub struct L0ContextInput {
     /// Counted in the fixed overhead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_turn: Option<String>,
+    /// Which source versions the units and history parts were read from, what was derived
+    /// from what, and what to do with items that are out of date (see [`crate::lineage`]).
+    #[serde(default, skip_serializing_if = "crate::lineage::Lineage::is_empty")]
+    pub lineage: crate::lineage::Lineage,
 }
 
 // Constructors for the input types. The types are `#[non_exhaustive]`, so callers build
@@ -792,6 +809,7 @@ impl L0ContextInput {
             request_params: RequestParams::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            lineage: Default::default(),
         }
     }
 }
@@ -939,6 +957,9 @@ pub enum L0Error {
     /// A hired-delegation policy admits both private and outside content; it must
     /// exclude one of them (see [`AttemptPolicy::hired_delegation`]).
     HiredDelegationSideUnchosen,
+    /// `ContextBuilder::read_from` or `derived_from` was called with no single item before
+    /// it to describe. Use `ContextBuilder::lineage` with the item's ID instead.
+    UnattachedLineage,
     /// The policy sets [`AttemptPolicy::tool_permissions`] but does not list this tool.
     ToolWithoutPermission(String),
 }
@@ -975,6 +996,10 @@ impl fmt::Display for L0Error {
                 write!(f, "turn {turn_index} has no parts")
             }
             Self::InvalidMedia { id, detail } => write!(f, "image in '{id}': {detail}"),
+            Self::UnattachedLineage => write!(
+                f,
+                "read_from or derived_from does not follow a single unit or history part"
+            ),
             Self::BlankOpeningTurn => write!(f, "opening_turn is empty or whitespace"),
             Self::HiredDelegationSideUnchosen => write!(
                 f,
@@ -1142,6 +1167,10 @@ pub fn validate_turn_group_with_seen(
                     receiving_results = false;
                 }
             }
+            // A model may write text or reason between and after parallel calls. That is
+            // still its own message; only the results must not be interrupted.
+            TurnPartRole::AssistantText | TurnPartRole::AssistantReasoning { .. }
+                if !receiving_results => {}
             TurnPartRole::UserText
             | TurnPartRole::AssistantText
             | TurnPartRole::AssistantReasoning { .. } => {

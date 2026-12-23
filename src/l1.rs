@@ -59,6 +59,11 @@ pub enum CompileError {
     /// A plan or layout (typically one loaded from storage) is not consistent with the
     /// policy and labels it carries.
     InconsistentState(String),
+    /// A unit that must be sent (an instruction, policy, tool or safety constraint) is out
+    /// of date under [`crate::lineage::StaleAction::Drop`]. Supply its current version.
+    StaleRequired {
+        unit_id: String,
+    },
     /// The attempt as a whole breaks a policy rule that each item met on its own (see
     /// [`crate::ifc::check_attempt_taint`]).
     AttemptRefusedByPolicy(IfcRefusalReason),
@@ -99,6 +104,9 @@ impl fmt::Display for CompileError {
             Self::DeltaError(msg) => write!(f, "delta transition error: {msg}"),
             Self::CompactionError(msg) => write!(f, "compaction error: {msg}"),
             Self::InconsistentState(msg) => write!(f, "inconsistent plan or layout: {msg}"),
+            Self::StaleRequired { unit_id } => {
+                write!(f, "required unit '{unit_id}' is out of date: a source it came from has changed")
+            }
             Self::AttemptRefusedByPolicy(reason) => {
                 write!(f, "attempt refused by IFC policy: {reason:?}")
             }
@@ -359,6 +367,18 @@ impl MeasureOracle for FramingAwareOracle {
             };
             // Render the part the way L2 lowers it.
             let content_tokens = match render_turn_part(part) {
+                // An encrypted reasoning item: opaque bytes, not text.
+                Ok(text)
+                    if matches!(
+                        (&part.role, &part.atom),
+                        (
+                            TurnPartRole::AssistantReasoning { .. },
+                            ContentAtom::TypedJson(_)
+                        )
+                    ) =>
+                {
+                    (text.len() as u64).div_ceil(4)
+                }
                 Ok(text) => self.count(&text),
                 Err(_) => u64::from(u32::MAX),
             };
@@ -470,6 +490,11 @@ pub struct L1Plan {
     pub(crate) context_profile: crate::profile::ContextProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) opening_turn: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::lineage::LineageState::is_empty"
+    )]
+    pub(crate) lineage: crate::lineage::LineageState,
 }
 
 /// Read access. The fields are private so a plan or layout can only come from the
@@ -668,17 +693,23 @@ pub fn compile_l0_to_l1(
 ) -> Result<L1Plan, CompileError> {
     validate_l0_input(input)?;
     input.context_profile.validate()?;
+    // Stale content is dropped before anything is judged or budgeted.
+    let prepared = crate::lineage::prepare_input(input, oracle)?;
+    let input = prepared.input.as_ref();
     let usable_input_budget = compute_usable_budget(&input.target_model)?;
-    let fixed_overhead = budget::measure_fixed(input, oracle);
+    let fixed_overhead =
+        budget::measure_fixed(input, oracle).saturating_add(prepared.notice_reserve);
 
     let admission = admit::admit(input, oracle)?;
     let budget = budget::allocate(usable_input_budget, fixed_overhead, &admission)?;
-    let selection = select::select(&input.policy, oracle, admission, budget.zone_caps)?;
+    let selection = select::select(input, oracle, admission, budget.zone_caps)?;
 
     // Every item was judged on its own above; judge the attempt as a whole too.
     check_attempt_taint(&input.policy, &selection.attempt_taint)
         .map_err(CompileError::AttemptRefusedByPolicy)?;
 
+    let mut omissions = prepared.omissions;
+    omissions.extend(selection.omissions);
     let optional_total_used =
         budget::checked_sum_u32(selection.used_by_zone.into_iter()).unwrap_or(u32::MAX);
 
@@ -691,10 +722,11 @@ pub fn compile_l0_to_l1(
         request_params: input.request_params.clone(),
         context_profile: input.context_profile.clone(),
         opening_turn: input.opening_turn.clone(),
+        lineage: prepared.state,
         attempt_taint: selection.attempt_taint,
         admitted_units: selection.units,
         admitted_turns: selection.turns,
-        omissions: selection.omissions,
+        omissions,
         budget: BudgetAllocation {
             usable_input_budget,
             fixed_overhead,
@@ -794,6 +826,7 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            lineage: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -831,6 +864,7 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            lineage: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -979,6 +1013,7 @@ mod tests {
                 request_params: Default::default(),
                 context_profile: Default::default(),
                 opening_turn: None,
+                lineage: Default::default(),
                 schema_version: 1,
                 tenant_id: "t1".into(),
                 execution_id: "e1".into(),
@@ -1057,6 +1092,7 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            lineage: Default::default(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),

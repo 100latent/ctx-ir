@@ -1,0 +1,359 @@
+//! OpenAI replies: Chat Completions and Responses.
+
+use crate::l0::canonicalize_json_value;
+use crate::replay::is_encrypted_reasoning_item;
+use crate::response::{
+    malformed, parse_arguments, provider_error, unsupported, Reasoning, Reply, ReplyPart,
+    ResponseError, StopReason, StreamDelta, TokenUsage,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+fn owned(v: &Value) -> Option<String> {
+    v.as_str().map(str::to_string)
+}
+
+fn text_part(text: &str) -> ReplyPart {
+    ReplyPart::Text {
+        text: text.to_string(),
+        bound: None,
+    }
+}
+
+// ----- Chat Completions ------------------------------------------------------------------
+
+pub(crate) fn parse_chat(body: &Value) -> Result<Reply, ResponseError> {
+    if !body["error"].is_null() {
+        return Err(provider_error(&body["error"]));
+    }
+    let choice = match body["choices"].as_array().map(Vec::as_slice) {
+        Some([one]) => one,
+        Some([_, _, ..]) => return Err(unsupported("choices", "more than one choice")),
+        _ => return Err(malformed("choices", "expected one choice")),
+    };
+    let message = &choice["message"];
+    if !message.is_object() {
+        return Err(malformed("choices[0].message", "expected an object"));
+    }
+    if !message["audio"].is_null() {
+        return Err(unsupported("choices[0].message.audio", "audio"));
+    }
+    let mut parts = Vec::new();
+    // Not an OpenAI field: servers for open models return readable reasoning here.
+    for key in ["reasoning_content", "reasoning"] {
+        if let Some(text) = message[key].as_str().filter(|t| !t.is_empty()) {
+            parts.push(ReplyPart::Reasoning(Reasoning::summary(text)));
+            break;
+        }
+    }
+    match &message["content"] {
+        Value::Null => {}
+        Value::String(s) => parts.push(text_part(s)),
+        _ => return Err(malformed("choices[0].message.content", "expected a string")),
+    }
+    let refusal = message["refusal"].as_str().filter(|t| !t.is_empty());
+    if let Some(text) = refusal {
+        parts.push(text_part(text));
+    }
+    for (i, call) in message["tool_calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let path = format!("choices[0].message.tool_calls[{i}]");
+        match call["type"].as_str() {
+            Some("function") | None => {}
+            Some(other) => return Err(unsupported(path, other)),
+        }
+        parts.push(ReplyPart::Call {
+            id: owned(&call["id"]),
+            name: owned(&call["function"]["name"]).unwrap_or_default(),
+            arguments: parse_arguments(call["function"]["arguments"].as_str().unwrap_or("")),
+            bound: None,
+        });
+    }
+    let stop_reason = match choice["finish_reason"].as_str() {
+        _ if refusal.is_some() => StopReason::Refusal,
+        Some("stop") => StopReason::EndTurn,
+        Some("tool_calls") => StopReason::ToolUse,
+        Some("length") => StopReason::MaxTokens,
+        Some("content_filter") => StopReason::Refusal,
+        Some(other) => StopReason::Other(other.to_string()),
+        None => return Err(malformed("choices[0].finish_reason", "expected a string")),
+    };
+    let u = &body["usage"];
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    Ok(Reply {
+        id: owned(&body["id"]),
+        model: owned(&body["model"]),
+        parts,
+        stop_reason,
+        usage: u.is_object().then(|| TokenUsage {
+            input_tokens: n(&u["prompt_tokens"]),
+            cached_input_tokens: n(&u["prompt_tokens_details"]["cached_tokens"]),
+            cache_write_tokens: n(&u["prompt_tokens_details"]["cache_write_tokens"]),
+            output_tokens: n(&u["completion_tokens"]),
+            reasoning_tokens: n(&u["completion_tokens_details"]["reasoning_tokens"]),
+        }),
+    }
+    // A forced tool choice ends in `stop`, as do calls from some compatible servers.
+    .normalize_tool_use())
+}
+
+/// Rebuilds the completion body from its chunks.
+#[derive(Default)]
+pub(crate) struct ChatAccumulator {
+    id: Value,
+    model: Value,
+    usage: Value,
+    finish_reason: Value,
+    content: Option<String>,
+    refusal: Option<String>,
+    reasoning: Option<String>,
+    calls: BTreeMap<u64, Value>,
+}
+
+impl ChatAccumulator {
+    pub fn event(&mut self, e: &Value, out: &mut Vec<StreamDelta>) -> Result<(), ResponseError> {
+        if !e["error"].is_null() {
+            return Err(provider_error(&e["error"]));
+        }
+        for (slot, key) in [
+            (&mut self.id, "id"),
+            (&mut self.model, "model"),
+            (&mut self.usage, "usage"),
+        ] {
+            if !e[key].is_null() {
+                *slot = e[key].clone();
+            }
+        }
+        for choice in e["choices"].as_array().into_iter().flatten() {
+            if choice["index"].as_u64().unwrap_or(0) != 0 {
+                return Err(unsupported("choices", "more than one choice"));
+            }
+            if !choice["finish_reason"].is_null() {
+                self.finish_reason = choice["finish_reason"].clone();
+            }
+            let delta = &choice["delta"];
+            if !delta["audio"].is_null() {
+                return Err(unsupported("choices[0].delta.audio", "audio"));
+            }
+            let mut take = |slot: &mut Option<String>, v: &Value, reasoning: bool| {
+                if let Some(t) = v.as_str().filter(|t| !t.is_empty()) {
+                    slot.get_or_insert_with(String::new).push_str(t);
+                    out.push(if reasoning {
+                        StreamDelta::Reasoning(t.to_string())
+                    } else {
+                        StreamDelta::Text(t.to_string())
+                    });
+                    true
+                } else {
+                    false
+                }
+            };
+            if !take(&mut self.reasoning, &delta["reasoning_content"], true) {
+                take(&mut self.reasoning, &delta["reasoning"], true);
+            }
+            take(&mut self.content, &delta["content"], false);
+            take(&mut self.refusal, &delta["refusal"], false);
+            for call in delta["tool_calls"].as_array().into_iter().flatten() {
+                let slot = self
+                    .calls
+                    .entry(call["index"].as_u64().unwrap_or(0))
+                    .or_insert_with(
+                        || json!({"type": "function", "function": {"name": "", "arguments": ""}}),
+                    );
+                for key in ["id", "type"] {
+                    if let Some(v) = call[key].as_str().filter(|v| !v.is_empty()) {
+                        slot[key] = v.into();
+                    }
+                }
+                if let Some(name) = call["function"]["name"].as_str().filter(|n| !n.is_empty()) {
+                    slot["function"]["name"] = name.into();
+                }
+                if let (Value::String(all), Some(more)) = (
+                    &mut slot["function"]["arguments"],
+                    call["function"]["arguments"].as_str(),
+                ) {
+                    all.push_str(more);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Option<Value> {
+        if self.finish_reason.is_null() {
+            return None;
+        }
+        Some(json!({
+            "id": self.id,
+            "model": self.model,
+            "usage": self.usage,
+            "choices": [{
+                "finish_reason": self.finish_reason,
+                "message": {
+                    "role": "assistant",
+                    "content": self.content,
+                    "refusal": self.refusal,
+                    "reasoning_content": self.reasoning,
+                    "tool_calls": self.calls.into_values().collect::<Vec<_>>(),
+                },
+            }],
+        }))
+    }
+}
+
+// ----- Responses -------------------------------------------------------------------------
+
+pub(crate) fn parse_responses(body: &Value) -> Result<Reply, ResponseError> {
+    if !body["error"].is_null() {
+        return Err(provider_error(&body["error"]));
+    }
+    let output = body["output"]
+        .as_array()
+        .ok_or_else(|| malformed("output", "expected an array"))?;
+    let mut parts = Vec::new();
+    let mut refused = false;
+    for (i, item) in output.iter().enumerate() {
+        let path = format!("output[{i}]");
+        match item["type"].as_str().unwrap_or("") {
+            "message" => {
+                for (ci, c) in item["content"].as_array().into_iter().flatten().enumerate() {
+                    let text = match c["type"].as_str().unwrap_or("") {
+                        "output_text" => &c["text"],
+                        "refusal" => {
+                            refused = true;
+                            &c["refusal"]
+                        }
+                        other => return Err(unsupported(format!("{path}.content[{ci}]"), other)),
+                    };
+                    parts.push(ReplyPart::Text {
+                        text: owned(text).ok_or_else(|| {
+                            malformed(format!("{path}.content[{ci}]"), "expected a string")
+                        })?,
+                        bound: item["phase"].as_str().map(Reasoning::bound),
+                    });
+                }
+            }
+            "reasoning" => {
+                if is_encrypted_reasoning_item(item) {
+                    parts.push(ReplyPart::Reasoning(Reasoning::verbatim(item)));
+                } else {
+                    // Without encrypted content only OpenAI's stored copy could be
+                    // referred to, so there is just the summary to keep.
+                    let summary: Vec<&str> = item["summary"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| s["text"].as_str())
+                        .collect();
+                    if !summary.is_empty() {
+                        parts.push(ReplyPart::Reasoning(Reasoning::summary(
+                            summary.join("\n\n"),
+                        )));
+                    }
+                }
+            }
+            "function_call" => {
+                if let Some(ns) = item["namespace"].as_str() {
+                    return Err(unsupported(
+                        path,
+                        format!("function_call in namespace {ns}"),
+                    ));
+                }
+                let raw = item["arguments"].as_str().unwrap_or("");
+                let arguments = parse_arguments(raw);
+                // Keep the model's spelling where ctx-ir would write it differently.
+                let respelled = arguments
+                    .as_ref()
+                    .is_ok_and(|v| canonicalize_json_value(v).map_or(true, |c| c != raw));
+                parts.push(ReplyPart::Call {
+                    id: owned(&item["call_id"]),
+                    name: owned(&item["name"]).unwrap_or_default(),
+                    arguments,
+                    bound: (respelled && !raw.is_empty()).then(|| Reasoning::bound(raw)),
+                });
+            }
+            other => return Err(unsupported(path, other)),
+        }
+    }
+    let stop_reason = match body["status"].as_str() {
+        Some("completed") if refused => StopReason::Refusal,
+        Some("completed") => StopReason::EndTurn,
+        Some("incomplete") => match body["incomplete_details"]["reason"].as_str() {
+            Some("max_output_tokens") => StopReason::MaxTokens,
+            Some("content_filter") => StopReason::Refusal,
+            other => StopReason::Other(other.unwrap_or("incomplete").to_string()),
+        },
+        Some(other) => StopReason::Other(other.to_string()),
+        None => return Err(malformed("status", "expected a string")),
+    };
+    let u = &body["usage"];
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    Ok(Reply {
+        id: owned(&body["id"]),
+        model: owned(&body["model"]),
+        parts,
+        stop_reason,
+        usage: u.is_object().then(|| TokenUsage {
+            input_tokens: n(&u["input_tokens"]),
+            cached_input_tokens: n(&u["input_tokens_details"]["cached_tokens"]),
+            cache_write_tokens: n(&u["input_tokens_details"]["cache_write_tokens"]),
+            output_tokens: n(&u["output_tokens"]),
+            reasoning_tokens: n(&u["output_tokens_details"]["reasoning_tokens"]),
+        }),
+    }
+    .normalize_tool_use())
+}
+
+/// Collects a Responses stream. The closing event carries the whole response; finished
+/// items are kept too, for servers that leave `output` empty there.
+#[derive(Default)]
+pub(crate) struct ResponsesAccumulator {
+    items: BTreeMap<u64, Value>,
+    response: Option<Value>,
+}
+
+impl ResponsesAccumulator {
+    pub fn event(&mut self, e: &Value, out: &mut Vec<StreamDelta>) -> Result<(), ResponseError> {
+        let delta = || e["delta"].as_str().unwrap_or("").to_string();
+        match e["type"].as_str().unwrap_or("") {
+            // The event's own fields are `code` and `message`; some servers nest them.
+            "error" => {
+                return Err(provider_error(if e["error"].is_object() {
+                    &e["error"]
+                } else {
+                    e
+                }))
+            }
+            "response.failed" => return Err(provider_error(&e["response"]["error"])),
+            "response.output_text.delta" | "response.refusal.delta" => {
+                out.push(StreamDelta::Text(delta()))
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                out.push(StreamDelta::Reasoning(delta()))
+            }
+            "response.output_item.done" => {
+                let index = e["output_index"]
+                    .as_u64()
+                    .unwrap_or(self.items.len() as u64);
+                self.items.insert(index, e["item"].clone());
+            }
+            "response.completed" | "response.incomplete" => {
+                self.response = Some(e["response"].clone());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Option<Value> {
+        let mut response = self.response.filter(Value::is_object)?;
+        if response["output"].as_array().map_or(true, Vec::is_empty) {
+            response["output"] = self.items.into_values().collect();
+        }
+        Some(response)
+    }
+}

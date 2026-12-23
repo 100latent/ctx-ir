@@ -15,9 +15,9 @@ The path below is the one to use. It covers a whole agent loop:
 5. **Inspect** it: the `receipt` module, `cache::plan_cache`, and `tokens` for calibration.
 
 Everything reachable without a cargo feature is stable: the modules `builder`, `cache`,
-`compaction`, `import`, `l0`, `media`, `permissions`, `profile`, `reasoning`, `receipt`,
-`session`, `stored` and `tokens`, and the types at the crate root. Items hidden from the
-documentation are not.
+`compaction`, `import`, `l0`, `lineage`, `media`, `permissions`, `profile`, `reasoning`,
+`receipt`, `replay`, `response`, `session`, `stored` and `tokens`, and the types at the
+crate root. Items hidden from the documentation are not.
 
 Structs and enums that are likely to grow are `#[non_exhaustive]`. Build the structs with
 their constructors, and give a `match` on the enums a wildcard arm. In return, a new field

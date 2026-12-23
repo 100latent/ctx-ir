@@ -12,9 +12,10 @@ use crate::l0::{
     RepresentationForm, SecurityLabel, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartRole,
 };
 use crate::l1::{verify_projected_part, CompileError, L1Plan, MeasureOracle};
+use crate::lineage::{self, Lineage, LineageState, StaleReport};
 use crate::render::{render_atom_payload, render_turn_part, wire_unit_id};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub use crate::render::{escape_marked_data, escape_xml_attr, escape_xml_text};
 
@@ -236,6 +237,11 @@ pub struct L2Layout {
     pub(crate) context_profile: crate::profile::ContextProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) opening_turn: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::lineage::LineageState::is_empty"
+    )]
+    pub(crate) lineage: LineageState,
     pub(crate) usable_input_budget: u32,
     pub(crate) prefix_tokens_used: u32,
     pub(crate) tail_tokens_used: u32,
@@ -256,8 +262,8 @@ impl L2Layout {
     /// Re-checks a layout, typically one loaded from storage: its policy matches
     /// `policy_digest`, Zones 0-3 hold only trusted content, the frozen-prefix digest
     /// matches Zones 0-4, every history entry is still admitted by IFC, stored redacted
-    /// where IFC redacts, and rendered from its own source, and `attempt_taint` covers
-    /// every label in the layout.
+    /// where IFC redacts, and rendered from its own source, `attempt_taint` covers every
+    /// label in the layout, and no stale item is left undealt with.
     /// `append_delta`, `compact_turns` and L3 lowering run this first.
     ///
     /// Like [`L1Plan::verify`] this checks consistency, not authenticity.
@@ -266,7 +272,7 @@ impl L2Layout {
         for entry in &self.zone5_history_and_deltas.entries {
             verify_tail_entry(entry, &self.policy)?;
         }
-        Ok(())
+        lineage::verify_settled(self)
     }
 
     /// The parts of [`L2Layout::verify`] that look at the layout as a whole: policy, zone
@@ -468,6 +474,90 @@ impl L2Layout {
     pub fn frozen_prefix_digest(&self) -> &str {
         &self.frozen_prefix_digest
     }
+
+    /// The index for the turn after the last one, such that its generated part IDs are new.
+    pub(crate) fn next_turn_index(&self) -> u32 {
+        let index = self
+            .zone5_history_and_deltas
+            .turns()
+            .map(|t| t.turn_index.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        self.lineage.unused_turn_index(index)
+    }
+
+    /// The source versions and dependencies recorded so far. Pass a copy as
+    /// [`crate::l0::L0ContextInput::lineage`] when recompiling from L0.
+    pub fn lineage(&self) -> &Lineage {
+        &self.lineage.declared
+    }
+
+    /// Every item dropped or flagged as stale up to now, with its causes.
+    pub fn stale_report(&self) -> StaleReport {
+        lineage::report(self)
+    }
+
+    /// Records new lineage and source versions, then drops or flags what is stale now (see
+    /// [`crate::lineage`]). Call it when a source changes, and after [`append_delta`] to
+    /// record where the new parts came from. The report lists what this call changed.
+    ///
+    /// Recording an item again means it has a new version: whatever was derived from the
+    /// old one becomes stale, unless `update` records it again too.
+    ///
+    /// Under [`crate::lineage::StaleAction::Drop`] the request changes from the first
+    /// dropped item on, so the provider's cache is lost from there.
+    /// [`crate::lineage::StaleAction::Flag`] only appends, so the cached prefix survives.
+    ///
+    /// Authorize the tool calls of a response on the layout that produced it, before
+    /// refreshing: dropping web content can make [`L2Layout::authorize_tool_call`] allow
+    /// more, although the model had read that content.
+    ///
+    /// # Errors
+    ///
+    /// [`CompileError::StaleRequired`] when an instruction, policy, tool or safety
+    /// constraint is stale under `Drop`, and [`CompileError::TailBudgetExceeded`] when the
+    /// notice does not fit the budget.
+    pub fn refresh_sources(
+        &self,
+        update: &Lineage,
+        oracle: &dyn MeasureOracle,
+    ) -> Result<(Self, StaleReport), CompileError> {
+        self.verify()?;
+        let mut next = self.clone();
+        let settled = lineage::update_and_settle(&mut next, update)?;
+        if settled.report.is_empty() {
+            return Ok((next, settled.report));
+        }
+        if settled.prefix_changed {
+            next.prefix_tokens_used = measure_prefix_tokens(
+                &next.target_model,
+                &next.zone0_tool_catalog,
+                &next.zone1_tenant_policy,
+                &next.zone2_role_playbook,
+                &next.zone3_frozen_facts,
+                &next.zone4_mission_memory,
+                oracle,
+            )?;
+            next.frozen_prefix_digest = compute_frozen_prefix_digest(
+                &next.zone0_tool_catalog,
+                &next.zone1_tenant_header,
+                &next.zone1_tenant_policy,
+                &next.zone2_role_playbook,
+                &next.zone3_frozen_facts,
+                &next.zone4_mission_memory,
+            )?;
+        }
+        next.tail_tokens_used =
+            measure_tail_tokens(&next.zone5_history_and_deltas.entries, oracle)?;
+        let total_used = u64::from(next.prefix_tokens_used) + u64::from(next.tail_tokens_used);
+        if total_used > u64::from(next.usable_input_budget) {
+            return Err(CompileError::TailBudgetExceeded {
+                required_tokens: u32::try_from(total_used).unwrap_or(u32::MAX),
+                usable_budget: next.usable_input_budget,
+            });
+        }
+        Ok((next, settled.report))
+    }
 }
 
 /// Report emitted by `append_delta` proving Zones 0-4 remained byte-identical.
@@ -587,6 +677,11 @@ fn lower_turn_group(
         aggregated_label: group.recompute_aggregated_label(),
         original_turn: group.clone(),
     })
+}
+
+/// Lowers a turn already in the layout again after its source changed.
+pub(crate) fn relower_turn(group: &TurnGroup) -> Result<LoweredTurnGroup, CompileError> {
+    lower_turn_group(group, &mut HashSet::new())
 }
 
 fn collect_existing_call_ids(entries: &[TailEntry]) -> HashSet<String> {
@@ -812,6 +907,19 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         }
     }
 
+    let mut lineage = plan.lineage.clone();
+    lineage.required.extend(
+        plan.admitted_units
+            .iter()
+            .filter(|u| lineage::is_undroppable(&u.retention))
+            .map(|u| &u.unit_id)
+            .filter(|id| {
+                zone3_frozen_facts.iter().any(|f| f.unit_id == **id)
+                    || zone4_mission_memory.iter().any(|d| d.unit_id == **id)
+            })
+            .cloned(),
+    );
+
     let mut seen_calls = HashSet::new();
     let mut entries = Vec::with_capacity(plan.admitted_turns.len());
     let mut tail_tokens_sum = 0u64;
@@ -832,7 +940,7 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         &zone4_mission_memory,
     )?;
 
-    Ok(L2Layout {
+    let mut layout = L2Layout {
         target_model: plan.target_model.clone(),
         tenant_id: plan.tenant_id.clone(),
         execution_id: plan.execution_id.clone(),
@@ -841,6 +949,7 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         request_params: plan.request_params.clone(),
         context_profile: plan.context_profile.clone(),
         opening_turn: plan.opening_turn.clone(),
+        lineage,
         usable_input_budget: plan.budget.usable_input_budget,
         prefix_tokens_used: u32::try_from(prefix_units_cost).unwrap_or(u32::MAX),
         tail_tokens_used: u32::try_from(tail_tokens_sum).unwrap_or(u32::MAX),
@@ -853,7 +962,15 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         zone4_mission_memory,
         zone5_history_and_deltas: HistoryAndTailZone { entries },
         frozen_prefix_digest,
-    })
+    };
+    // Under `Flag` this appends the notice, whose cost L1 already counted in the fixed
+    // overhead. Under `Drop` L1 has removed everything stale, so nothing is left to do.
+    if !lineage::settle(&mut layout)?.report.dropped.is_empty() {
+        return Err(CompileError::InconsistentState(
+            "plan holds stale units that L1 should have dropped".into(),
+        ));
+    }
+    Ok(layout)
 }
 
 /// Pure incremental Zone-5 transition appending an optional new `TurnGroup` and chronological
@@ -935,6 +1052,9 @@ pub fn append_delta(
         }
     }
 
+    // Zones 0-4 were settled before, so this can only touch what was just appended.
+    lineage::settle(&mut next)?;
+
     check_attempt_taint(policy, &next.attempt_taint)
         .map_err(CompileError::AttemptRefusedByPolicy)?;
 
@@ -975,22 +1095,39 @@ pub fn append_delta(
 /// `fact_id`, or units with the same `unit_id`. A fact only replaces content of equal or
 /// lower trust, so a web-sourced claim cannot displace a verified fact by reusing its ID;
 /// both are then kept, each in its own zone.
+/// Returns the unit IDs of the dropped versions whose content differs from `new`.
 fn remove_superseded_fact(
     layout: &mut L2Layout,
     unit_id: &str,
-    fact_id: &str,
+    new: &FactBlock,
     label: &SecurityLabel,
-) {
+) -> Vec<String> {
+    let fact_id = new.fact_id.as_str();
+    let mut replaced = Vec::new();
+    let mut note = |old_id: &str, old: &ContentAtom| {
+        if !matches!(old, ContentAtom::Fact(fb) if fb == new) {
+            replaced.push(old_id.to_string());
+        }
+    };
     let outranks = |old: &SecurityLabel| {
         label.provenance <= old.provenance && label.authority <= old.authority
     };
-    layout
-        .zone3_frozen_facts
-        .retain(|f| !(outranks(&f.label) && (f.unit_id == unit_id || f.fact_id == fact_id)));
+    layout.zone3_frozen_facts.retain(|f| {
+        let drop = outranks(&f.label) && (f.unit_id == unit_id || f.fact_id == fact_id);
+        if drop {
+            note(&f.unit_id, &f.atom);
+        }
+        !drop
+    });
     layout.zone4_mission_memory.retain(|d| {
         let same_fact = matches!(&d.atom, ContentAtom::Fact(fb) if fb.fact_id == fact_id);
-        !(outranks(&d.label) && (d.unit_id == unit_id || same_fact))
+        let drop = outranks(&d.label) && (d.unit_id == unit_id || same_fact);
+        if drop {
+            note(&d.unit_id, &d.atom);
+        }
+        !drop
     });
+    replaced
 }
 
 /// Compacts `compact_count` leading `TurnGroup`s (and any interleaved deltas up to that
@@ -998,7 +1135,9 @@ fn remove_superseded_fact(
 /// `project_atom` to both the summary text and all `reconciled_facts`, and re-checking budget.
 ///
 /// A reconciled fact replaces an earlier version with the same fact or unit ID, provided
-/// it is at least as trusted.
+/// it is at least as trusted. Items recorded as derived from a version whose content
+/// changed become stale (see [`crate::lineage`]), and the summary is recorded as derived
+/// from the entries it replaces.
 ///
 /// Compaction always runs under the layout's own `policy`. It cannot change policy: the
 /// retained turns were admitted under that policy, so a different (for example tighter)
@@ -1124,6 +1263,7 @@ pub fn compact_turns_with_sources(
         &summary_id,
         summary_decision,
     );
+    let summary_item = summary_id.clone();
     let summary_id = wire_unit_id(&summary_id, summary_redacted);
     let (rendered_summary_payload, _) = render_atom_payload(&projected_summary_atom)?;
     let summary_part = LoweredTurnPart {
@@ -1157,6 +1297,8 @@ pub fn compact_turns_with_sources(
     let mut next = prior.clone();
     next.attempt_taint = next.attempt_taint.join(&compacted_label);
 
+    let mut replaced_units = BTreeSet::new();
+    let mut reconciled_units = BTreeSet::new();
     // Gate every reconciled fact through IFC + provenance (Zone 3 strictly TrustedDeterministic).
     for fact_in in reconciled_facts {
         let ret = if fact_in.required {
@@ -1181,7 +1323,13 @@ pub fn compact_turns_with_sources(
                 let label = fact_in.label.normalized();
                 next.attempt_taint = next.attempt_taint.join(&label);
                 if let ContentAtom::Fact(fb) = &projected {
-                    remove_superseded_fact(&mut next, &fact_in.unit_id, &fb.fact_id, &label);
+                    replaced_units.extend(remove_superseded_fact(
+                        &mut next,
+                        &fact_in.unit_id,
+                        fb,
+                        &label,
+                    ));
+                    reconciled_units.insert(fact_in.unit_id.clone());
                 }
 
                 if label.provenance == ProvenanceOrigin::TrustedDeterministic
@@ -1223,12 +1371,9 @@ pub fn compact_turns_with_sources(
         }
     }
 
-    check_attempt_taint(policy, &next.attempt_taint)
-        .map_err(CompileError::AttemptRefusedByPolicy)?;
-
     let mut new_entries = Vec::with_capacity(1 + remaining_slice.len());
     new_entries.push(TailEntry::Turn(summary_group));
-    let drop_reasoning = crate::compaction::drops_reasoning(&next.target_model);
+    let drop_reasoning = crate::replay::needs_unchanged_history(&next.target_model);
     for entry in remaining_slice {
         let stripped = match entry {
             TailEntry::Turn(t) if drop_reasoning => {
@@ -1249,6 +1394,18 @@ pub fn compact_turns_with_sources(
     next.zone5_history_and_deltas = HistoryAndTailZone {
         entries: new_entries,
     };
+    reconciled_units.extend(replaced_units.iter().cloned());
+    next.lineage.compact(
+        &reconciled_units,
+        &replaced_units,
+        &lineage::entry_ids(compacted_slice),
+        &summary_item,
+        compacted_slice.iter().any(lineage::is_notice),
+    );
+    lineage::settle(&mut next)?;
+
+    check_attempt_taint(policy, &next.attempt_taint)
+        .map_err(CompileError::AttemptRefusedByPolicy)?;
 
     let prefix_tokens = measure_prefix_tokens(
         &next.target_model,
@@ -1309,6 +1466,7 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            lineage: Default::default(),
             schema_version: 1,
             tenant_id: "tenant-alpha".into(),
             execution_id: exec_id.into(),
@@ -1368,6 +1526,7 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            lineage: Default::default(),
             schema_version: 1,
             tenant_id: "tenant-alpha".into(),
             execution_id: "exec-1".into(),

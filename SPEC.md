@@ -138,6 +138,15 @@ Pure incremental transitions:
 
 `compaction_advice(layout, settings, incoming_tokens, oracle)` is a read-only query over the same token counts. It returns `Required` exactly when appending `incoming_tokens` would exceed `usable_input_budget`, and `Recommended` from a configurable share of it, with the smallest `compact_count` that reaches the target size.
 
+### 4.3.1 Source Versions & Dependencies (`lineage`)
+
+`Lineage` maps item IDs (units, history parts, deltas) to the `(source, version)` pairs they were read from and the items they were derived from. `stale` is the least set that contains every invalidated item, every item with a source whose declared current version differs or is removed, and every item derived from a member. Versions compare by equality only; an undeclared current version counts as unchanged.
+
+- **`Drop`:** `compile_l0_to_l1` removes stale units and stubs stale history parts before IFC and budgeting, so they cost nothing. Required facts are dropped; other required units fail with `CompileError::StaleRequired`.
+- **`Flag`:** content stays and a trusted Zone 5 delta (`stale-notice`) names it, using only identifiers already reduced for the wire. L1 reserves the cost of naming every stale item, so admission stays monotone in the budget.
+- **Invariant:** no stale item in an `L2Layout` is left neither dropped nor flagged. `refresh_sources`, `append_delta` and `compact_turns` restore it, and `L2Layout::verify` checks it before every lowering.
+- **Compaction:** a summary is derived from the entries it replaces. A reconciled fact with changed content invalidates the dependents of the old version, except the summary written with it.
+
 ### 4.4 `L2 -> L3`: Provider Lowering & Invertible `EnvelopeTemplate` Lens
 
 `L3` lowers `L2Layout` into an `L3WireArtifact` containing:
@@ -152,6 +161,8 @@ Trust boundary on wire:
 - Only Zones 1–3 (`TrustedDeterministic`) enter Anthropic `system`, the OpenAI instruction role, or Gemini `systemInstruction`. The OpenAI instruction role is `TargetModelSpec::instruction_role`: `Developer` (default) sends one `developer` message per block, each its own slot; `System` sends one leading `system` message holding every block, separated by a blank line, as one slot whose `producer_ref` joins the block producers with `+` and whose label is the join of theirs.
 - When Zones 4 and 5 are both empty, lowering fails with `L3Error::EmptyConversation` unless `L0ContextInput::opening_turn` is set; then that text is sent as a single trusted user message (`producer_ref` `opening_turn`, `TrustedDeterministic`). Its token cost is part of the fixed overhead whether or not it is sent.
 - Zone 4 (`SenderSupplied` / `ToolSupplied` / `ExternalWeb` / memory) and Zone 5 `TailEntry::Delta` entries lower strictly inside user-role messages.
+- Reasoning state goes back only to the provider that produced it, byte-equivalent, and only where IFC admits it in full: Anthropic thinking blocks, OpenAI Responses items with `encrypted_content`, Gemini thought signatures. For Gemini 3 and later, the first `functionCall` of a step without a signature carries `skip_thought_signature_validator`, and calls and responses carry matching `id`s.
+- A parsed reply is labelled with the join of the labels of all content the model could read in the request (`response::output_label`), with at least `UserInput` authority and `SenderSupplied` provenance. Content redacted in that request contributes the rest of its label, but not its provenance.
 - Images (`MediaRef` with a source) lower to native image blocks only in user-side content: Anthropic `image`, OpenAI Chat `image_url`, OpenAI Responses `input_image` (also in `function_call_output`), Gemini `inlineData` / `fileData`. A wrapped (web, tool or Zone 4) image keeps its `<retrieved-data>` text block in front of it. Pixels only come from content IFC admits in full; `L2Layout::verify` refuses a layout that breaks this.
 - Image slots are listed in `L3WireArtifact::media_slots`; `measure_artifact` budgets each image by `billed_media_tokens` (pixel-based) instead of its encoded length.
 

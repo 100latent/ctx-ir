@@ -211,9 +211,7 @@ pub(crate) fn wire_image<'a>(
 /// `l2::lower_turn_group`). An image in a wrapped part keeps the wrapper as a text block
 /// in front of the pixels, so the model sees where the image came from.
 pub(crate) fn part_is_wrapped(part: &LoweredTurnPart) -> bool {
-    matches!(part.role, TurnPartRole::ToolResult { .. })
-        || (!matches!(part.role, TurnPartRole::AssistantReasoning { .. })
-            && part.label.provenance.is_wrapped_data())
+    part.role.wraps_as_data(part.label.provenance, &part.atom)
 }
 
 /// The image a user-side item (Zone 4 data, a delta, or a user part) sends, with the text
@@ -352,10 +350,16 @@ pub(crate) fn collect_trusted_system_blocks(
 /// Producer reference of the opening-turn slot.
 pub(crate) const OPENING_TURN_REF: &str = "opening_turn";
 
-/// True when the layout holds no Zone 4 data and no Zone 5 entries: only tools,
-/// instructions and facts.
+/// True when the layout holds no Zone 4 data and no Zone 5 entries besides a
+/// notice about stale items: only tools, instructions and facts.
 pub(crate) fn conversation_is_empty(layout: &L2Layout) -> bool {
-    layout.zone4_mission_memory.is_empty() && layout.zone5_history_and_deltas.entries.is_empty()
+    // A notice about stale items is not something to answer.
+    layout.zone4_mission_memory.is_empty()
+        && layout
+            .zone5_history_and_deltas
+            .entries
+            .iter()
+            .all(crate::lineage::is_notice)
 }
 
 /// The opening turn to send, when the conversation is empty and the caller set one.
@@ -512,4 +516,16 @@ pub(crate) fn strip_cache_control_from_schema(node: &serde_json::Value) -> serde
         }
         other => other.clone(),
     }
+}
+
+/// Whether a reasoning part goes into the request, given the part after it in its turn:
+/// state bound to the next part needs an assistant part there to carry it.
+pub(crate) fn sends_reasoning(part: &LoweredTurnPart, next: Option<&LoweredTurnPart>) -> bool {
+    crate::replay::bound_state(&part.role).is_none()
+        || next.is_some_and(|n| {
+            matches!(
+                n.role,
+                TurnPartRole::AssistantText | TurnPartRole::AssistantToolUse { .. }
+            )
+        })
 }

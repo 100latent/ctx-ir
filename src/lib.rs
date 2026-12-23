@@ -39,11 +39,14 @@ pub mod cache;
 pub mod compaction;
 pub mod import;
 pub mod l0;
+pub mod lineage;
 pub mod media;
 pub mod permissions;
 pub mod profile;
 pub mod reasoning;
 pub mod receipt;
+pub mod replay;
+pub mod response;
 pub mod session;
 pub mod stored;
 pub mod tokens;
@@ -76,6 +79,7 @@ use l1::compile_l0_to_l1;
 use l2::compile_l1_to_l2;
 use l3::compile_l2_to_l3_checked;
 use receipt::{CompilationReceipt, CompilationResult};
+use response::ResponseError;
 use std::fmt;
 
 /// Unified error type for end-to-end compilation helpers.
@@ -84,6 +88,9 @@ use std::fmt;
 pub enum CompilePipelineError {
     Compile(CompileError),
     Lower(L3Error),
+    /// A model's reply could not be made into a turn (see
+    /// [`session::Session::append_response`]).
+    Response(ResponseError),
 }
 
 /// How far a request is over budget (see [`CompilePipelineError::budget_shortfall`]).
@@ -128,7 +135,7 @@ impl CompilePipelineError {
                 required_tokens: *measured_tokens,
                 usable_budget: *usable_budget,
             }),
-            Self::Lower(_) => None,
+            Self::Lower(_) | Self::Response(_) => None,
         }
     }
 }
@@ -138,6 +145,7 @@ impl fmt::Display for CompilePipelineError {
         match self {
             Self::Compile(e) => write!(f, "{e}"),
             Self::Lower(e) => write!(f, "{e}"),
+            Self::Response(e) => write!(f, "{e}"),
         }
     }
 }
@@ -153,6 +161,12 @@ impl From<CompileError> for CompilePipelineError {
 impl From<L3Error> for CompilePipelineError {
     fn from(value: L3Error) -> Self {
         Self::Lower(value)
+    }
+}
+
+impl From<ResponseError> for CompilePipelineError {
+    fn from(value: ResponseError) -> Self {
+        Self::Response(value)
     }
 }
 
