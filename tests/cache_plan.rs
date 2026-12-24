@@ -67,6 +67,10 @@ fn capabilities_follow_published_limits() {
     assert_eq!(sonnet55.static_breakpoints(), 3);
     assert_eq!(sonnet55.min_cacheable_tokens, 512);
     assert_eq!(sonnet55.thinking, ThinkingMode::Adaptive);
+    for model in ["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5"] {
+        let caps = caps(ProviderTarget::Anthropic, model);
+        assert_eq!(caps.min_cacheable_tokens, 512, "{model}");
+    }
     assert_eq!(
         caps(ProviderTarget::Anthropic, "claude-sonnet-5").min_cacheable_tokens,
         1_024

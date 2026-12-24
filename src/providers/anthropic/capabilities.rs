@@ -27,16 +27,12 @@ pub(crate) fn capabilities(model: &str) -> TargetCapabilities {
 /// Anthropic's minimum cacheable prompt length by model family.
 fn anthropic_min_cacheable(model: &str) -> u32 {
     let has = |s: &str| model.contains(s);
-    // Most specific first: "sonnet-5-5" before "sonnet-5", "opus-4-8" before "opus-4".
+    let recent_sonnet = has("sonnet") && anthropic_version(model).is_some_and(|v| v >= (5, 5));
     if has("opus-4-5") || has("opus-4-6") || has("haiku-4-5") {
         4_096
     } else if has("opus-4-7") || has("mythos-preview") {
         2_048
-    } else if has("sonnet-5-5")
-        || has("haiku-5")
-        || has("opus-5")
-        || has("fable-5")
-        || has("mythos-5")
+    } else if recent_sonnet || has("haiku-5") || has("opus-5") || has("fable-5") || has("mythos-5")
     {
         512
     } else {
