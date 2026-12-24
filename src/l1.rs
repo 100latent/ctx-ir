@@ -340,8 +340,8 @@ impl MeasureOracle for FramingAwareOracle {
         for part in &turn.parts {
             let role_tokens: u64 = match &part.role {
                 TurnPartRole::UserText | TurnPartRole::AssistantText => 0,
-                // Signatures are opaque: not billed by Anthropic or Gemini, but OpenAI
-                // encrypted reasoning items may be, so count them by bytes.
+                // Opaque, so counted by bytes. Gemini bills the reasoning in a thought
+                // signature; Anthropic bills nothing for one, so there this is high.
                 TurnPartRole::AssistantReasoning { signature, .. } => signature
                     .as_ref()
                     .map_or(0, |s| (s.len() as u64).div_ceil(4)),

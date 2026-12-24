@@ -531,7 +531,11 @@ const UNBILLED_TOP_LEVEL: &[&str] = &[
 ];
 
 /// Fields inside content that are opaque handles, not model-visible text.
-const UNBILLED_NESTED: &[&str] = &["cache_control", "signature", "thoughtSignature"];
+const UNBILLED_NESTED: &[&str] = &["cache_control", "signature"];
+
+/// Opaque reasoning state billed for the reasoning inside it: OpenAI's encrypted reasoning
+/// and Gemini's thought signatures. Anthropic's `signature` adds nothing to the bill.
+const BILLED_STATE: &[&str] = &["encrypted_content", "thoughtSignature"];
 
 /// Fields whose value is JSON the caller or model wrote (tool arguments, results and
 /// schemas). Inside them a key such as `signature` is ordinary, billed content.
@@ -604,9 +608,10 @@ fn count_value(
             .iter()
             .filter(|(k, _)| caller_json || !UNBILLED_NESTED.contains(&k.as_str()))
             .map(|(k, v)| {
-                // Encrypted reasoning is billed for the reasoning inside it, which its
-                // length tracks; tokenizing base64 as text would count several times that.
-                if let ("encrypted_content", false, Some(s)) = (k.as_str(), caller_json, v.as_str())
+                // The length tracks the reasoning inside; tokenizing base64 as text would
+                // count several times that.
+                if let (true, false, Some(s)) =
+                    (BILLED_STATE.contains(&k.as_str()), caller_json, v.as_str())
                 {
                     return (s.len() as u64).div_ceil(4);
                 }
