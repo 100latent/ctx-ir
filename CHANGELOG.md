@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed**: the next request after an OpenAI Responses reply with encrypted reasoning failed with `OpenAI content arrays must not be empty`, because OpenAI now sends `"content": []` in those items. They go back unchanged.
 - **Fixed**: Claude Sonnet 5.6 was given a minimum cacheable prompt of 1,024 tokens instead of 512, so `CachePlan::below_minimum` could say that a prefix is too short to cache when it is not. Requests do not change.
 - **Fixed**: token estimates for Claude were too low on ordinary text, by up to 9% on English prose, 25% on French and Spanish and 41% on German, so a request could be larger than its budget. The rates are now fitted to counts from Anthropic's API. Claude estimates rise, most for prose: a budget that was nearly full admits less than before. `FramingAwareOracle::scaled` still corrects them from billed usage.
+- **Fixed**: Gemini thought signatures were counted as free, but Gemini bills the reasoning behind them when they are sent back, so later requests of a tool loop could be larger than their budget. They now count one token per four characters, like OpenAI's encrypted reasoning.
 - **Known gap**: the OpenAI and Gemini estimates are up to 26% low on some languages, such as Polish, Finnish and Swedish. `tests/token_calibration.rs` lists them.
 - **`tests/live_providers.rs`** (new): opt-in tests against the live OpenAI, Anthropic and Gemini APIs. They cost money and never run in CI. See `docs/LIVE_TESTS.md`.
 

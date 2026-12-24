@@ -346,8 +346,27 @@ fn caller_json_keys_are_always_counted() {
     }
 }
 
+/// The live API billed 702 tokens for a request estimated at 585, because replaying a thought
+/// signature costs the reasoning behind it.
 #[test]
-fn reasoning_signatures_stay_uncounted() {
+fn gemini_thought_signatures_are_counted() {
+    let measure = |sig: String| {
+        let r = try_compile(
+            builder(ProviderTarget::Gemini, "gemini-3.6-flash")
+                .user("q")
+                .reasoning(ProviderTarget::Gemini, "", Some(sig), false)
+                .tool_call("c", "t", json!({}))
+                .tool_result("c", "t", "ok", false),
+        )
+        .unwrap();
+        r.receipt.measured_wire_tokens
+    };
+    let (short, long) = (measure("abc1".into()), measure("abc1".repeat(500)));
+    assert_eq!(long - short, 499);
+}
+
+#[test]
+fn anthropic_signatures_stay_uncounted() {
     let measure = |sig: String| {
         let r = try_compile(
             claude()
