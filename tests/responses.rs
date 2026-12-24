@@ -1110,7 +1110,7 @@ fn a_reply_that_does_not_fit_is_appended_after_compacting() {
     let (mut session, _) = session(provider, model, 4_000);
     session
         .append(
-            session.next_turn().assistant("rain ".repeat(1_200)).build(),
+            session.next_turn().assistant("so ".repeat(1_200)).build(),
             vec![],
         )
         .unwrap();
@@ -1120,7 +1120,7 @@ fn a_reply_that_does_not_fit_is_appended_after_compacting() {
     session.render().unwrap();
 
     let response = session.response_context().parse(&anthropic_body()).unwrap();
-    let outputs = outputs_for(&response, &"wind ".repeat(700));
+    let outputs = outputs_for(&response, &"so ".repeat(700));
     let before = session.layout().clone();
     let err = session.append_response(&response, &outputs).unwrap_err();
     assert!(err.budget_shortfall().is_some(), "{err}");

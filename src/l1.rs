@@ -1008,7 +1008,7 @@ mod tests {
         let mut prev_selected: Option<BudgetSnapshot> = None;
 
         // Starts where the mandatory set (system unit + pinned latest turn) fits.
-        for extra in (240..=2300).step_by(23) {
+        for extra in (290..=3600).step_by(23) {
             let input = L0ContextInput {
                 request_params: Default::default(),
                 context_profile: Default::default(),

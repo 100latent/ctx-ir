@@ -375,14 +375,15 @@ tool, and Anthropic's ~350-token tool-use system prompt when tools are present.
 uses the highest rates of every provider.
 
 The heuristic is not a tokenizer. Its rates lean high, since the budget must not be
-overrun; Claude's tokenizer is not public, so the Anthropic profile follows the
-tokenizer used since Claude Opus 4.7 and overestimates for older Claude models.
-`tests/token_calibration.rs` checks the OpenAI and Gemini profiles against exact counts
-saved from `o200k_base` and the Gemma 3 tokenizer on 29 samples (prose, code, JSON tool
-results, logs, hashes, base64 and eight languages): neither undercounts any sample, and
-both come out about 1.2x the exact total. Anthropic counts can be added with
-`scripts/token_calibration.py` and an `ANTHROPIC_API_KEY`; until then the Anthropic
-profile is held to at least 1.2x `o200k` on every sample. To tighten the estimate:
+overrun. `tests/token_calibration.rs` checks every profile against exact counts on 43 samples
+(prose, code, JSON tool results, logs, hashes, base64 and some twenty languages), saved from
+`o200k_base`, the Gemma 3 tokenizer and Anthropic's `count_tokens` endpoint. In total they
+come out about 1.2x the exact count for OpenAI and Gemini and 1.3x for Claude. English prose
+is up to 1.8x for Claude, because German or Polish words cost that much and the heuristic
+cannot tell the languages apart. The OpenAI and Gemini profiles are low on a few languages
+(Polish, Finnish, Swedish, Greek and, for OpenAI, Italian, Turkish and Vietnamese), by up to
+26%: use an exact tokenizer or a scale for those. `scripts/token_calibration.py` saves new
+counts. To tighten the estimate:
 
 - plug in an exact tokenizer with `FramingAwareOracle::with_counter(Arc::new(my_counter),
   WireFraming::for_provider(p))`, where `my_counter` implements `tokens::TokenCounter`

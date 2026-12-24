@@ -324,6 +324,11 @@ fn with_tool(builder: ContextBuilder) -> ContextBuilder {
 const FOLLOW_CHAIN: &str = "Start at part A7 and follow `next` until it is null, one lookup \
     at a time. Then reply with three times the sum of all the stocks, as a number.";
 
+/// The same task, with a sum that makes a model think before its first call.
+const THINK_AND_FOLLOW_CHAIN: &str = "Take the remainder of 7919 * 6131 divided by 3. Work it out \
+    carefully first: 0 means part C9, 1 means part A7, 2 means part B2. Start at that part \
+    and follow `next` until it is null, one lookup at a time. Then reply with three times the sum of all the stocks, as a number.";
+
 fn run_tools(reply: &ModelResponse) -> Vec<ToolOutput> {
     reply
         .tool_calls()
@@ -369,9 +374,14 @@ fn effort_with_tools(live: &Live, effort: ReasoningEffort) -> Reasoning {
 
 /// Runs the chain task to its answer, and checks that all reasoning goes back each time.
 fn tool_loop(live: &Live, stream: bool) {
+    let task = if live.provider == ProviderTarget::OpenAI {
+        FOLLOW_CHAIN // reasoning is off
+    } else {
+        THINK_AND_FOLLOW_CHAIN
+    };
     let builder = with_tool(live.builder(stream))
         .reasoning_mode(effort_with_tools(live, ReasoningEffort::Medium))
-        .user(FOLLOW_CHAIN);
+        .user(task);
     let (mut session, mut request, mut estimated) = start(builder);
     let mut state = Vec::new();
     let mut calls = 0;
@@ -381,6 +391,7 @@ fn tool_loop(live: &Live, stream: bool) {
             let quoted = serde_json::to_string(s).unwrap();
             assert!(body.contains(&quoted), "step {step} left out reasoning");
         }
+        let sent_back = state.len();
         let what = format!("tool loop, step {step}");
         let reply = live.step(&what, &session, &request, estimated, stream);
         state.extend(reasoning_state(&reply));
@@ -392,12 +403,9 @@ fn tool_loop(live: &Live, stream: bool) {
             assert!(reply.text().contains("144"), "{:?}", reply.text());
             assert_eq!(calls, 3);
             if live.provider != ProviderTarget::OpenAI {
-                assert!(
-                    !state.is_empty(),
-                    "the provider returned no reasoning state"
-                );
+                assert!(sent_back > 0, "the model called tools without thinking");
             }
-            println!("  {} pieces of reasoning state went back", state.len());
+            println!("  {sent_back} pieces of reasoning state went back");
             return;
         }
         assert_eq!(reply.stop_reason, StopReason::ToolUse);
@@ -683,7 +691,7 @@ mod anthropic {
         let (mut session, request, estimated) = start(builder);
         let reply = live.step("before compaction", &session, &request, estimated, false);
         session.append_response(&reply, &[]).unwrap();
-        let question = session.next_turn().user(FOLLOW_CHAIN).build();
+        let question = session.next_turn().user(THINK_AND_FOLLOW_CHAIN).build();
         session.append(question, vec![]).unwrap();
 
         // Go on until the open loop holds thinking.

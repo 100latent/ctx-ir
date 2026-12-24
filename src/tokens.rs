@@ -9,9 +9,10 @@
 //! groups, punctuation, whitespace, CJK, other scripts) and charges each run with
 //! per-provider rates, so a JSON tool result full of `&lt;`/`&amp;` entities, quotes and
 //! short keys costs more per byte than English prose, as it does on real tokenizers.
-//! The rates lean high on purpose: the budget must not be overrun, so an overestimate of
-//! about 20% (measured against `o200k_base` and Gemma 3 in `tests/token_calibration.rs`)
-//! is the intended failure mode.
+//! The rates lean high on purpose: the budget must not be overrun, so an overestimate is
+//! the intended failure mode. `tests/token_calibration.rs` measures it against exact counts:
+//! about 20% for `o200k_base` and Gemma 3, and about 30% for Claude, where English prose
+//! comes out up to 80% high.
 //!
 //! For exact counts, implement [`TokenCounter`] over a real tokenizer (for example
 //! `tiktoken` for OpenAI models) or wrap results from a provider's token-count endpoint,
@@ -52,11 +53,10 @@ impl<T: TokenCounter + ?Sized> TokenCounter for Arc<T> {
 pub enum TokenizerProfile {
     /// OpenAI `o200k`-family BPE (GPT-4o and later, the o-series, GPT-5 and later).
     OpenAi,
-    /// Anthropic Claude. Claude's tokenizer is not public; on typical text it yields
-    /// roughly 15-20% more tokens than `o200k`, and more on code and non-English text.
-    /// This profile follows the tokenizer introduced with Claude Opus 4.7 (used by every
-    /// current Claude model), which counts the same text as up to 1.35x the older one,
-    /// so it overestimates for older Claude models.
+    /// Anthropic Claude. The tokenizer is not public, so the rates are fitted to counts
+    /// from Anthropic's `count_tokens` endpoint, which are the same for Opus 5.5,
+    /// Opus 5.6, Sonnet 5.6 and Haiku 5.5. The tokenizer dates from Claude Opus 4.7; older
+    /// models count fewer tokens, so this overestimates more for them.
     Anthropic,
     /// Google Gemini SentencePiece (splits every digit into its own token).
     Gemini,
@@ -121,12 +121,14 @@ impl HeuristicParams {
                 margin_milli: 1_050,
             },
             TokenizerProfile::Anthropic => Self {
-                letters_per_token_milli: 5_500,
-                non_ascii_letter_weight_milli: 3_000,
-                digits_per_token_milli: 2_000,
+                // English alone would fit about 4 letters per token. German, Finnish or
+                // Polish need this rate, and nothing here tells them apart.
+                letters_per_token_milli: 2_200,
+                non_ascii_letter_weight_milli: 1_500,
+                digits_per_token_milli: 3_000,
                 punct_per_token_milli: 1_500,
                 whitespace_per_token_milli: 4_000,
-                cjk_tokens_per_char_milli: 1_500,
+                cjk_tokens_per_char_milli: 1_000,
                 symbol_bytes_per_token_milli: 1_500,
                 opaque_chars_per_token_milli: 1_100,
                 margin_milli: 1_100,

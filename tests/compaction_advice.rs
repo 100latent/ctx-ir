@@ -65,7 +65,7 @@ fn tool_turn(index: u32, words: usize, result_label: SecurityLabel) -> TurnGroup
                     is_error: false,
                 },
                 result_label,
-                ContentAtom::Text("shipped today ".repeat(words / 2)),
+                ContentAtom::Text("it is so ".repeat(words / 2)),
             ),
         ],
     )
@@ -230,7 +230,7 @@ fn interleaved_deltas_are_counted() {
         let mut delta = TailDeltaInput::new(
             format!("d{i}"),
             SecurityLabel::tool_output(),
-            ContentAtom::Text("state changed ".repeat(200)),
+            ContentAtom::Text("it is so ".repeat(200)),
         );
         delta.display_name = "State".into();
         let turn = tool_turn(i, 600, SecurityLabel::tool_output());
@@ -280,7 +280,7 @@ fn no_plan_when_compaction_would_free_little() {
         .context_window(200_000)
         .budget(20_000)
         .max_output_tokens(1_000)
-        .system("sys", "Follow the rules. ".repeat(3_000))
+        .system("sys", "Do as it is. ".repeat(3_000))
         .user("Go.")
         .build()
         .unwrap();
@@ -440,7 +440,7 @@ fn compaction_drops_bound_thinking_from_kept_turns() {
             .tenant("acme")
             .execution("run-1")
             .context_window(200_000)
-            .budget(20_000)
+            .budget(22_000)
             .max_output_tokens(1_000)
             .system("sys", "You are a support agent.")
             .tool("lookup", "Look something up.", json!({"type": "object"}))

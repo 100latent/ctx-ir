@@ -259,6 +259,48 @@ SAMPLES = {
         "  // ユーザーのポイントを合計する\n"
         "  return user.events.reduce((sum, e) => sum + e.points, 0); // 합계\n}\n"
     ),
+    "numbered_rules": "".join(
+        f"Rule {i}: shelf {i} holds part number {i * 7}.\n" for i in range(1, 61)
+    ),
+    "portuguese": (
+        "O armazém recebeu ontem três encomendas que deveriam ter chegado na semana passada. Verificamos cada caixa, anotamos os números de série e enviamos um relatório à responsável pela logística, que prometeu responder antes de sexta-feira."
+    ),
+    "italian": (
+        "Il magazzino ha ricevuto ieri tre spedizioni che sarebbero dovute arrivare la settimana scorsa. Abbiamo controllato ogni scatola, annotato i numeri di serie e mandato un rapporto alla responsabile della logistica."
+    ),
+    "dutch": (
+        "Het magazijn ontving gisteren drie zendingen die vorige week hadden moeten aankomen. We hebben elke doos gecontroleerd, de serienummers genoteerd en een verslag naar de verantwoordelijke gestuurd."
+    ),
+    "swedish": (
+        "Lagret tog igår emot tre leveranser som skulle ha kommit förra veckan. Vi kontrollerade varje låda, antecknade serienumren och skickade en rapport till den ansvariga för logistiken."
+    ),
+    "polish": (
+        "Magazyn otrzymał wczoraj trzy przesyłki, które powinny były dotrzeć w zeszłym tygodniu. Sprawdziliśmy każde pudełko, zapisaliśmy numery seryjne i wysłaliśmy raport do osoby odpowiedzialnej za logistykę."
+    ),
+    "turkish": (
+        "Depo dün geçen hafta gelmesi gereken üç gönderiyi teslim aldı. Her kutuyu kontrol ettik, seri numaralarını not aldık ve lojistik sorumlusuna bir rapor gönderdik."
+    ),
+    "vietnamese": (
+        "Hôm qua kho hàng đã nhận được ba lô hàng đáng lẽ phải đến từ tuần trước. Chúng tôi đã kiểm tra từng thùng, ghi lại số sê-ri và gửi báo cáo cho người phụ trách."
+    ),
+    "finnish": (
+        "Varasto vastaanotti eilen kolme lähetystä, joiden olisi pitänyt saapua viime viikolla. Tarkistimme jokaisen laatikon, kirjasimme sarjanumerot ja lähetimme raportin logistiikasta vastaavalle."
+    ),
+    "german2": (
+        "Die Datenbankverbindung wurde unerwartet geschlossen, während die Sicherungskopie erstellt wurde. Bitte überprüfen Sie die Netzwerkeinstellungen und starten Sie den Hintergrunddienst neu."
+    ),
+    "greek": (
+        "Η αποθήκη παρέλαβε χθες τρεις αποστολές που έπρεπε να είχαν φτάσει την περασμένη εβδομάδα. Ελέγξαμε κάθε κουτί και στείλαμε μια αναφορά."
+    ),
+    "english_chat": (
+        "hey so I tried the thing you said and it kinda worked but then the page went blank?? not sure what I did. can you take another look when you get a sec, no rush lol"
+    ),
+    "english_legal": (
+        "Notwithstanding the foregoing, the indemnifying party shall not be liable for consequential damages arising from unauthorized modifications, except where such modifications were expressly acknowledged in writing."
+    ),
+    "english_medical": (
+        "Echocardiography demonstrated moderate mitral regurgitation with preserved ejection fraction; anticoagulation was discontinued preoperatively and bronchodilators administered."
+    ),
 }
 
 
