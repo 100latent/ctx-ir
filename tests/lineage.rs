@@ -752,7 +752,7 @@ fn compaction_advice_leaves_room_for_the_notice() {
     let mut b = builder(ProviderTarget::Anthropic).budget(6_000);
     let mut l = Lineage::new().on_stale(StaleAction::Flag);
     for i in 0..12 {
-        b = b.user(format!("question {i} {}", "word ".repeat(60)));
+        b = b.user(format!("question {i} {}", "so ".repeat(60)));
         l = l.invalidate(b.last_item_id().unwrap());
     }
     b = b.user("last");
