@@ -12,7 +12,7 @@ pip install "ctx-ir @ git+https://github.com/100latent/ctx-ir#subdirectory=bindi
 ```
 
 ```python
-from ctx_ir import ContextBuilder, Turn
+from ctx_ir import ContextBuilder, ToolOutput, Turn
 
 first = (
     ContextBuilder(
@@ -33,12 +33,14 @@ first = (
 )
 # POST first.body to https://api.anthropic.com/v1/messages
 
-# Run the tool the model asked for, then add both sides. The cached prefix does not change.
-second = first.layout.append(
-    Turn()
-    .tool_call("call_1", "lookup_invoice", {"id": "42"})
-    .tool_result("call_1", "lookup_invoice", {"status": "duplicate"})
-)
+# Read what came back, run the tools and add their output. The cached prefix does not change.
+reply = first.layout.parse_reply(response_body)
+outputs = []
+for call in reply.tool_calls:
+    first.layout.authorize_tool_call(call.tool_name)  # raises when the call may not run
+    outputs.append(ToolOutput(call.call_id, run(call.tool_name, call.arguments)))
+second = first.layout.append_reply(reply, outputs)
+# After a reply with no tool calls: append_reply(reply, then=Turn().user(next_message))
 ```
 
 - **Send `body` as it is.** Parsing and re-serializing it can break the prompt cache.
@@ -46,7 +48,14 @@ second = first.layout.append(
   Label tools that read the web with `tool_labels={"fetch": "external_web"}`.
 - **Long conversations:** when `append` raises a `CtxIrError` whose `kind` is `"budget"`,
   call `layout.compact(turns, summary_id, summary)` and append again.
-- **Storage:** `layout.to_json()` and `Layout.from_json(text)`.
+- **Storage:** `layout.to_json()` and `Layout.from_json(text)`; a reply has the same two.
+- **Streaming:** `layout.stream_reply()` reads server-sent events. Give each chunk to `push`, which
+  returns the text to show, then call `finish()` for the reply.
+- **Changing sources:** note the version of what you put in with `.read_from("README.md", "sha-1")`, or
+  with `sources={...}` on a tool output. When a file or page changes,
+  `layout.refresh_sources(Lineage().current("README.md", "sha-2"))` drops what was read from the old
+  version and everything derived from it, or flags it with `on_stale("Flag")`.
+  `compiled.stale` says what changed.
 - **Safe and risky tools in one request:** list every tool with
   `tool_permissions={"search_web": "safe", "send_payment": "risky"}`. By default, content a
   risky tool may not act on is redacted. With `mixed_tool_rule="RefuseCalls"` it stays

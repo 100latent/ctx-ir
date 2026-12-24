@@ -13,7 +13,9 @@ public sealed class Compiled
         Layout = new Layout(result.GetProperty("layout").GetString()!);
         Cache = result.GetProperty("cache");
         Receipt = result.GetProperty("receipt");
-        OmittedDeltas = [.. result.GetProperty("omitted_deltas").EnumerateArray().Select(id => id.GetString()!)];
+        OmittedDeltas = Wire.Strings(result.GetProperty("omitted_deltas"));
+        PartIds = Wire.Strings(result.GetProperty("part_ids"));
+        Stale = Stale.From(result.GetProperty("stale"));
     }
 
     /// <summary>
@@ -43,6 +45,14 @@ public sealed class Compiled
     /// <summary>Deltas the policy left out.</summary>
     public IReadOnlyList<string> OmittedDeltas { get; }
 
+    /// <summary>
+    /// The IDs of the history parts this call added, in order, for <see cref="Lineage"/>.
+    /// </summary>
+    public IReadOnlyList<string> PartIds { get; }
+
+    /// <summary>What this call dropped or flagged as out of date.</summary>
+    public Stale Stale { get; }
+
     internal static Compiled From(JsonElement result) => new(result);
 }
 
@@ -70,13 +80,69 @@ public sealed record Layout(string Json)
         {
             ["layout"] = Json,
             ["ops"] = turn?.Items ?? [],
-            ["deltas"] = (deltas ?? []).Select(delta => new Dictionary<string, object?>
-            {
-                ["id"] = delta.Id,
-                ["content"] = Turn.Content(delta.Content),
-                ["label"] = delta.Label,
-            }).ToList(),
+            ["deltas"] = Specs(deltas),
         }));
+
+    private static List<Dictionary<string, object?>> Specs(IEnumerable<Delta>? deltas) =>
+        (deltas ?? []).Select(delta => new Dictionary<string, object?>
+        {
+            ["id"] = delta.Id,
+            ["content"] = Turn.Content(delta.Content),
+            ["label"] = delta.Label,
+        }).ToList();
+
+    /// <summary>
+    /// Reads the model's reply to this request. Parse it with the layout whose request you sent:
+    /// that decides how far the reply is trusted.
+    /// </summary>
+    public Reply ParseReply(string body) =>
+        Reply.From(Core.Call("parse_reply", new() { ["layout"] = Json, ["body"] = body }));
+
+    /// <summary>Reads the reply to this request while it streams in.</summary>
+    public ReplyStream StreamReply() => new(Json);
+
+    /// <summary>
+    /// Adds the model's reply with the output of every tool it called, then a turn and deltas. On
+    /// a <see cref="ErrorKind.Budget"/> error, <see cref="Compact"/> and append the reply to the
+    /// result.
+    /// </summary>
+    /// <param name="reply">The reply.</param>
+    /// <param name="outputs">The output of every tool the reply called.</param>
+    /// <param name="then">
+    /// What follows. After a reply with no tool calls, wait for the user's next message and pass it
+    /// here.
+    /// </param>
+    /// <param name="deltas">State changes to add last.</param>
+    /// <param name="derivedFrom">
+    /// IDs of the items the reply is based on. It goes stale with them.
+    /// </param>
+    public Compiled AppendReply(
+        Reply reply, IEnumerable<ToolOutput>? outputs = null, Turn? then = null,
+        IEnumerable<Delta>? deltas = null, IEnumerable<string>? derivedFrom = null) =>
+        Compiled.From(Core.Call("append_reply", new()
+        {
+            ["layout"] = Json,
+            ["reply"] = reply.Json,
+            ["outputs"] = (outputs ?? []).Select(output => Wire.WithoutNulls(new()
+            {
+                ["call_id"] = output.CallId,
+                ["content"] = Turn.Content(output.Content),
+                ["is_error"] = output.IsError,
+                ["label"] = output.Label,
+                ["sources"] = output.Sources,
+            })).ToList(),
+            ["derived_from"] = (derivedFrom ?? []).ToList(),
+            ["ops"] = then?.Items ?? [],
+            ["deltas"] = Specs(deltas),
+        }));
+
+    /// <summary>
+    /// Records source versions and dependencies, and drops or flags what is out of date now.
+    /// <see cref="Compiled.Stale"/> says what changed. Authorize the tool calls of a reply before
+    /// you refresh the layout it answers.
+    /// </summary>
+    public Compiled RefreshSources(Lineage lineage) =>
+        Compiled.From(Core.Call("refresh_sources", new() { ["layout"] = Json, ["lineage"] = lineage.Items }));
 
     /// <summary>
     /// Replaces the oldest turns with a summary, which inherits the taint of those turns.

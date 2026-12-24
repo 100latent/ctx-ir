@@ -11,6 +11,9 @@ from ctx_ir import (
     Fact,
     Image,
     Layout,
+    Lineage,
+    Reply,
+    ToolOutput,
     Turn,
     calibration_permille,
     explain_cache,
@@ -271,3 +274,193 @@ def test_open_model_settings():
     ).system("sys", "Write a haiku.")
     messages = json.loads(brief.compile().body)["messages"]
     assert [m["role"] for m in messages] == ["system", "user"]
+
+
+ANTHROPIC_EVENTS = [
+    {"type": "message_start", "message": {"id": "m1", "model": "claude", "usage": {"input_tokens": 9}}},
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Hm."}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "SIG"}},
+    {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+    {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Let me "}},
+    {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "look 📦"}},
+    {"type": "content_block_start", "index": 2,
+     "content_block": {"type": "tool_use", "id": "c1", "name": "lookup", "input": {}}},
+    {"type": "content_block_delta", "index": 2,
+     "delta": {"type": "input_json_delta", "partial_json": '{"id": "7", "n": 9007199254740993}'}},
+    {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}},
+    {"type": "message_stop"},
+]
+ANTHROPIC_BODY = {
+    "type": "message", "role": "assistant", "id": "m1", "model": "claude",
+    "content": [
+        {"type": "thinking", "thinking": "Hm.", "signature": "SIG"},
+        {"type": "text", "text": "Let me look 📦"},
+        {"type": "tool_use", "id": "c1", "name": "lookup", "input": {"id": "7", "n": 9007199254740993}},
+    ],
+    "stop_reason": "tool_use",
+    "usage": {"input_tokens": 9, "output_tokens": 5},
+}
+
+
+def sse(events):
+    return "".join(f"data: {json.dumps(e, ensure_ascii=False)}\n\n" for e in events).encode()
+
+
+def test_a_reply_goes_back_with_its_tool_outputs():
+    first = agent().compile()
+    reply = first.layout.parse_reply(ANTHROPIC_BODY)
+    assert (reply.text, reply.reasoning, reply.stop_reason) == ("Let me look 📦", "Hm.", "ToolUse")
+    assert (reply.id, reply.model, reply.other_stop_reason) == ("m1", "claude", None)
+    assert (reply.usage.input_tokens, reply.usage.output_tokens) == (9, 5)
+    assert reply.label["provenance"] == "SenderSupplied"
+    [call] = reply.tool_calls
+    assert (call.call_id, call.tool_name) == ("c1", "lookup")
+    assert call.arguments == {"id": "7", "n": 9007199254740993}
+    assert first.layout.parse_reply(json.dumps(ANTHROPIC_BODY).encode()) == reply
+    assert Reply.from_json(reply.to_json()) == reply
+
+    outputs = [ToolOutput("c1", {"status": "shipped"})]
+    second = first.layout.append_reply(Reply.from_json(reply.to_json()), outputs)
+    sent, result = json.loads(second.body)["messages"][-2:]
+    assert sent["content"] == ANTHROPIC_BODY["content"]
+    assert "shipped" in json.dumps(result)
+    assert len(second.part_ids) == 4
+    assert explain_cache(first.cache, second.cache)["prefix_preserved"]
+
+    final = {**ANTHROPIC_BODY, "content": [{"type": "text", "text": "Shipped."}], "stop_reason": "end_turn"}
+    done = second.layout.parse_reply(final)
+    third = second.layout.append_reply(done, then=Turn().user("Thanks"), deltas=[Delta("eta", 2, "app_state")])
+    assert b"Shipped." in third.body and b"Thanks" in third.body and b"eta" in third.body
+    odd = second.layout.parse_reply({**final, "stop_reason": "nap"})
+    assert (odd.stop_reason, odd.other_stop_reason) == ("Other", "nap")
+
+
+def test_thinking_is_left_out_once_older_history_has_changed():
+    first = agent().assistant("Checking.").user("Well?").compile()
+    reply = first.layout.parse_reply(ANTHROPIC_BODY)
+    outputs = [ToolOutput("c1", "ok")]
+    assert b"SIG" in first.layout.append_reply(reply, outputs).body
+    compacted = first.layout.compact(1, "s", "Asked about order 7.").layout
+    after = compacted.append_reply(reply, outputs).body
+    assert b"SIG" not in after and b"Let me look" in after
+
+
+@pytest.mark.parametrize("size", [1, 5, 10_000])
+def test_a_stream_gives_the_same_reply(size):
+    layout = agent().compile().layout
+    stream, data = layout.stream_reply(), sse(ANTHROPIC_EVENTS)
+    deltas = [d for i in range(0, len(data), size) for d in stream.push(data[i : i + size])]
+    assert [(d.kind, d.text) for d in deltas] == [
+        ("reasoning", "Hm."), ("text", "Let me "), ("text", "look 📦"),
+    ]
+    assert stream.finish() == layout.parse_reply(ANTHROPIC_BODY)
+
+    decoded = layout.stream_reply()
+    assert [d.text for e in ANTHROPIC_EVENTS for d in decoded.push_event(e)] == [d.text for d in deltas]
+    assert decoded.finish() == stream.finish()
+
+
+def test_other_providers_replies():
+    def reply(provider, model, body):
+        layout = ContextBuilder(provider, model).system("s", "Hi.").user("Hi").compile().layout
+        return layout.parse_reply(body)
+
+    chat = {"choices": [{"message": {"role": "assistant", "content": "Yo"}, "finish_reason": "stop"}]}
+    assert reply("OpenAI", "gpt-6.2-sol", chat).text == "Yo"
+    message = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Yo"}]}
+    responses = {"status": "completed", "output": [message]}
+    assert reply("OpenAiResponses", "gpt-6.2-sol", responses).text == "Yo"
+    gemini = {"candidates": [{"content": {"parts": [{"text": "Yo"}]}, "finishReason": "STOP"}]}
+    done = reply("Gemini", "gemini-4-neon", gemini)
+    assert (done.text, done.stop_reason, done.usage) == ("Yo", "EndTurn", None)
+
+
+def test_reply_errors_say_what_kind_they_are():
+    layout = agent().compile().layout
+    assert kind(lambda: layout.parse_reply("<html>")) == "reply"
+    assert kind(lambda: layout.parse_reply({**ANTHROPIC_BODY, "content": [{"type": "hologram"}]})) == "reply"
+    failure = {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}
+    assert kind(lambda: layout.parse_reply(failure)) == "provider"
+    assert kind(lambda: layout.stream_reply().push(sse([failure]))) == "provider"
+    cut = layout.stream_reply()
+    cut.push(sse(ANTHROPIC_EVENTS[:-1]))
+    assert kind(cut.finish) == "incomplete_stream"
+    assert kind(Layout.from_json("{}").stream_reply) == "state"
+    assert kind(lambda: Reply.from_json("{}")) == "state"
+
+    reply = layout.parse_reply(ANTHROPIC_BODY)
+    assert kind(lambda: layout.append_reply(reply)) == "input"
+    outputs = [ToolOutput("c1", "x"), ToolOutput("c9", "x")]
+    assert kind(lambda: layout.append_reply(reply, outputs)) == "input"
+    newer = reply.to_json().replace('"version":1', '"version":2')
+    assert kind(lambda: Reply.from_json(newer)) == "state"
+    cut_short = layout.parse_reply({**ANTHROPIC_BODY, "stop_reason": "max_tokens"})
+    assert (cut_short.tool_calls, cut_short.discarded_tool_calls) == ([], 1)
+
+
+def test_a_reply_carries_the_taint_of_what_the_model_read():
+    limits = {"lookup": "safe", "pay": "risky"}
+    first = (
+        agent(tool_permissions=limits, mixed_tool_rule="RefuseCalls")
+        .tool("pay", "Pay.", {"type": "object"})
+        .compile()
+    )
+    reply = first.layout.parse_reply(ANTHROPIC_BODY)
+    after = first.layout.append_reply(reply, [ToolOutput("c1", "EVIL", label="external_web")])
+    assert b"EVIL" in after.body
+    assert after.layout.parse_reply(ANTHROPIC_BODY).label["provenance"] == "ExternalWeb"
+    assert kind(lambda: after.layout.authorize_tool_call("pay")) == "tool_refused"
+
+
+def test_content_from_a_changed_source_is_dropped():
+    lineage = Lineage().current("kb", "v2")
+    context = (
+        agent(lineage=lineage)
+        .memory("old", "OLD FACT").read_from("kb", "v1")
+        .memory("new", "NEW FACT").read_from("kb", "v2")
+        .memory("notes", "NOTES").derived_from("old")
+    )
+    first = context.compile()
+    assert b"NEW FACT" in first.body
+    assert b"OLD FACT" not in first.body and b"NOTES" not in first.body
+    assert sorted(s["id"] for s in first.stale.dropped) == ["notes", "old"]
+
+    reply = first.layout.parse_reply(ANTHROPIC_BODY)
+    output = ToolOutput("c1", "ORDER v1", sources={"orders/7": "v1"})
+    second = first.layout.append_reply(reply, [output])
+    assert b"ORDER v1" in second.body and second.stale.dropped == []
+    final = {**ANTHROPIC_BODY, "content": [{"type": "text", "text": "ANSWER"}], "stop_reason": "end_turn"}
+    third = second.layout.append_reply(
+        second.layout.parse_reply(final), then=Turn().user("Sure?"), derived_from=second.part_ids[-1:]
+    )
+    assert b"ANSWER" in third.body
+    fresh = third.layout.refresh_sources(Lineage().current("orders/7", "v2"))
+    assert b"ORDER v1" not in fresh.body and b"ANSWER" not in fresh.body and b"Sure?" in fresh.body
+    assert [s["id"] for s in fresh.stale.dropped] == [second.part_ids[-1], third.part_ids[0]]
+
+    flagged = third.layout.refresh_sources(Lineage().removed("orders/7").on_stale("Flag"))
+    assert b"ORDER v1" in flagged.body and b"out_of_date" in flagged.body
+    assert len(flagged.stale.flagged) == 2
+    assert explain_cache(third.cache, flagged.cache)["prefix_preserved"]
+    again = flagged.layout.refresh_sources(Lineage().current("orders/7", "v1"))
+    assert len(again.stale.current_again) == 2
+
+
+def test_appended_turns_keep_their_sources():
+    first = agent().compile()
+    turn = (
+        Turn()
+        .tool_call("c1", "lookup", {})
+        .tool_result("c1", "lookup", "ORDER v1").read_from("orders/7", "v1")
+        .user("And now?")
+    )
+    second = first.layout.append(turn)
+    fresh = second.layout.refresh_sources(Lineage().current("orders/7", "v2"))
+    assert b"ORDER v1" not in fresh.body and b"And now?" in fresh.body
+    assert [s["id"] for s in fresh.stale.dropped] == [second.part_ids[1]]
+    by_hand = second.layout.refresh_sources(Lineage().invalidate(second.part_ids[1]))
+    assert b"ORDER v1" not in by_hand.body
+
+    assert kind(agent(lineage=Lineage().current("p", "2")).playbook("p", "x").read_from("p", "1").compile) == "stale"
+    assert kind(ContextBuilder("Anthropic", "claude-sonnet-5-5").read_from("a", "1").user("x").compile) == "input"

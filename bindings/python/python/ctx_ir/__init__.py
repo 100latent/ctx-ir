@@ -9,7 +9,8 @@
         .compile()
     )
     # POST first.body to the provider, then add what came back:
-    second = first.layout.append(Turn().assistant("It was a duplicate.").user("Refund it?"))
+    reply = first.layout.parse_reply(response_body)
+    second = first.layout.append_reply(reply, then=Turn().user("Refund it?"))
 
 Nothing here does I/O. Labels, limits and checks all come from the Rust library; names such
 as ``"ExternalWeb"`` are the ones it uses, so its docs and receipts read the same way.
@@ -20,7 +21,7 @@ from __future__ import annotations
 import base64
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, Union
 
 from ._errors import CtxIrError, ErrorKind
@@ -39,7 +40,15 @@ __all__ = [
     "Fact",
     "Image",
     "Layout",
+    "Lineage",
+    "Reply",
+    "ReplyStream",
+    "Stale",
+    "StreamDelta",
+    "ToolCall",
+    "ToolOutput",
     "Turn",
+    "Usage",
     "calibration_permille",
     "explain_cache",
 ]
@@ -129,14 +138,82 @@ class Delta:
     label: Label
 
 
+@dataclass(frozen=True)
+class ToolOutput:
+    """The result of running one :class:`ToolCall`."""
+
+    call_id: str
+    content: Content
+    is_error: bool = False
+    label: Label | None = None
+    """What the tool returns; ``"tool_output"`` by default. Use ``"external_web"`` for text an
+    outsider controls. The reply's own label is always added to it."""
+    sources: Mapping[str, str] = field(default_factory=dict)
+    """The version of each source the tool read, such as ``{"README.md": "sha-1"}``."""
+
+
+class Lineage:
+    """Which version of which source each item was read from, and what was derived from
+    what. An item goes stale when its source changes or an item it was derived from does.
+
+    Items are named by unit ID, delta ID, or an ID from :attr:`Compiled.part_ids`. Versions
+    are any strings that change when the source does, such as a hash or an ETag."""
+
+    def __init__(self) -> None:
+        self._ops: list[dict[str, Any]] = []
+
+    def _add(self, op: str, **fields: Any) -> Self:
+        self._ops.append({"op": op, **fields})
+        return self
+
+    def read(self, item: str, source: str, version: str) -> Self:
+        """``item`` was read from ``source`` at ``version``."""
+        return self._add("read", item=item, source=source, version=version)
+
+    def derived(self, item: str, *parents: str) -> Self:
+        """``item`` was derived from ``parents``."""
+        return self._add("derived", item=item, parents=parents)
+
+    def current(self, source: str, version: str) -> Self:
+        """The version ``source`` has now. A source never mentioned counts as unchanged."""
+        return self._add("current", source=source, version=version)
+
+    def removed(self, source: str) -> Self:
+        """``source`` no longer exists."""
+        return self._add("removed", source=source)
+
+    def invalidate(self, item: str) -> Self:
+        """``item`` is out of date for some other reason."""
+        return self._add("invalidate", item=item)
+
+    def on_stale(self, action: Literal["Drop", "Flag"]) -> Self:
+        """``"Drop"`` (the default) removes stale items. ``"Flag"`` keeps them and tells the
+        model that they are out of date, which also keeps the prompt cache."""
+        return self._add("on_stale", action=action)
+
+
 class Turn:
     """Conversation history in order. A new turn starts at each :meth:`user` call."""
 
     def __init__(self) -> None:
         self._history: list[dict[str, Any]] = []
+        self._last = self._history
+        """The list that holds the item just added."""
 
     def _add(self, op: str, **fields: Any) -> Self:
         self._history.append({"op": op, **fields})
+        self._last = self._history
+        return self
+
+    def read_from(self, source: str, version: str) -> Self:
+        """The item just added was read from ``source`` at ``version``. See
+        :class:`Lineage`."""
+        self._last.append({"op": "read_from", "source": source, "version": version})
+        return self
+
+    def derived_from(self, *parents: str) -> Self:
+        """The item just added was derived from the items with these IDs."""
+        self._last.append({"op": "derived_from", "parents": parents})
         return self
 
     def user(self, text: str, *, label: Label | None = None) -> Self:
@@ -245,6 +322,7 @@ class ContextBuilder(Turn):
         top_p: float | None = None,
         stop_sequences: Sequence[str] | None = None,
         extra_params: Mapping[str, Any] | None = None,
+        lineage: Lineage | None = None,
     ) -> None:
         """``irreversible_actions=True`` redacts web content. Set it for any run that can
         spend money, send messages or change data. ``policy`` changes other fields of the
@@ -253,7 +331,8 @@ class ContextBuilder(Turn):
         in later turns; imported messages keep ``Internal``. Use ``instruction_role="System"``
         for OpenAI-compatible servers that run open models. ``opening_turn`` is sent as the
         user message when there is no conversation. ``reasoning`` is a level or a token
-        budget; its room is reserved on top of ``max_output_tokens``."""
+        budget; its room is reserved on top of ``max_output_tokens``. ``lineage`` says which source
+        versions are current and what to do with stale items."""
         super().__init__()
         self._units: list[dict[str, Any]] = []
         self._settings: dict[str, Any] = {
@@ -278,10 +357,12 @@ class ContextBuilder(Turn):
             "top_p": top_p,
             "stop_sequences": stop_sequences,
             "extra_params": extra_params or {},
+            "lineage": lineage._ops if lineage else [],
         }
 
     def _unit(self, op: str, **fields: Any) -> Self:
         self._units.append({"op": op, **fields})
+        self._last = self._units
         return self
 
     def system(self, id: str, text: str) -> Self:
@@ -332,6 +413,130 @@ class ContextBuilder(Turn):
         return Compiled._from(_call("compile", context=context, token_scale=token_scale))
 
 
+def _ops(turn: Turn | None) -> list[dict[str, Any]]:
+    if isinstance(turn, ContextBuilder):
+        raise TypeError("pass a Turn, not a ContextBuilder")
+    return turn._history if turn else []
+
+
+def _deltas(deltas: Sequence[Delta]) -> list[dict[str, Any]]:
+    return [{"id": d.id, "content": _content(d.content), "label": d.label} for d in deltas]
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """A tool call the model made. Nothing has checked it: see
+    :meth:`Layout.authorize_tool_call`."""
+
+    call_id: str
+    tool_name: str
+    arguments: Any
+
+
+@dataclass(frozen=True)
+class Usage:
+    """Tokens billed, with every provider's fields mapped to the same meaning."""
+
+    input_tokens: int
+    """The whole prompt, cached or not."""
+    cached_input_tokens: int
+    """The part of ``input_tokens`` read from the cache."""
+    cache_write_tokens: int
+    """The part of ``input_tokens`` written to the cache, where it is reported."""
+    output_tokens: int
+    """Everything generated, reasoning included."""
+    reasoning_tokens: int
+    """The part of ``output_tokens`` spent on reasoning, where it is reported."""
+
+
+@dataclass(frozen=True)
+class Reply:
+    """A model's reply. Store it with :meth:`to_json`, for example while its tools run."""
+
+    text: str
+    reasoning: str
+    """Readable reasoning to show, where the provider returns any."""
+    tool_calls: list[ToolCall]
+    stop_reason: str
+    """``EndTurn``, ``ToolUse``, ``StopSequence``, ``MaxTokens``, ``ContextWindowExceeded``,
+    ``Refusal`` or ``Other``. More can be added."""
+    other_stop_reason: str | None
+    """The provider's own word, when ``stop_reason`` is ``Other``."""
+    usage: Usage | None
+    discarded_tool_calls: int
+    """Calls left out because the reply was cut short or refused. They must not run."""
+    label: dict[str, Any]
+    """How tainted the reply is, for moving it into another request."""
+    id: str | None
+    model: str | None
+    _json: str = field(repr=False)
+
+    def to_json(self) -> str:
+        """The reply as JSON text. Keep it where only you can write."""
+        return self._json
+
+    @classmethod
+    def from_json(cls, text: str) -> Reply:
+        """A reply from :meth:`to_json`."""
+        return cls._from(_call("load_reply", reply=text))
+
+    @classmethod
+    def _from(cls, result: dict[str, Any]) -> Reply:
+        usage = result.pop("usage")
+        calls = [ToolCall(**call) for call in result.pop("tool_calls")]
+        return cls(
+            tool_calls=calls,
+            usage=Usage(**usage) if usage else None,
+            _json=result.pop("reply"),
+            **result,
+        )
+
+
+@dataclass(frozen=True)
+class StreamDelta:
+    """Text to show while a reply is still arriving."""
+
+    kind: Literal["text", "reasoning"]
+    text: str
+
+
+class ReplyStream:
+    """Reads a server-sent event stream. Pass in the bytes as the HTTP client reads them, in
+    pieces of any size.
+
+    Gemini streams events only with ``?alt=sse``. OpenAI Chat Completions reports usage only
+    when the request sets ``stream_options``: pass
+    ``extra_params={"stream_options": {"include_usage": True}}``."""
+
+    def __init__(self, layout: str) -> None:
+        self._layout = layout
+        self._provider: Provider = _call("provider", layout=layout)
+        self._received = bytearray()
+        self._read = 0
+
+    def push(self, data: bytes) -> list[StreamDelta]:
+        """Takes the next bytes and returns the text they completed."""
+        self._received += data
+        # Only whole lines are sure to be whole characters.
+        end = self._received.rfind(b"\n") + 1
+        if b"\n" not in data or end <= self._read:
+            return []
+        lines = self._received[self._read : end].decode("utf-8", "replace")
+        result = _call("stream_deltas", provider=self._provider, data=lines)
+        self._read += result["consumed"]
+        return [StreamDelta(**delta) for delta in result["deltas"]]
+
+    def push_event(self, event: Mapping[str, Any]) -> list[StreamDelta]:
+        """Takes one event that a client library has already decoded."""
+        return self.push(f"data: {json.dumps(event, allow_nan=False)}\n\n".encode())
+
+    def finish(self) -> Reply:
+        """Ends the stream. Raises an ``incomplete_stream`` error when the connection closed
+        too early."""
+        body = self._received.decode("utf-8", "replace")
+        return Reply._from(_call("parse_reply", layout=self._layout, body=body, stream=True))
+
+
 @dataclass(frozen=True)
 class Layout:
     """A compiled context to continue from. Store it with :meth:`to_json`, somewhere only
@@ -356,15 +561,59 @@ class Layout:
     def append(self, turn: Turn | None = None, *, deltas: Sequence[Delta] = ()) -> Compiled:
         """Adds turns, then deltas, leaving the cached prefix untouched. Raises a
         ``budget`` error when they do not fit; :meth:`compact` first."""
-        if isinstance(turn, ContextBuilder):
-            raise TypeError("append takes a Turn, not a ContextBuilder")
+        return self._next("append", ops=_ops(turn), deltas=_deltas(deltas))
+
+    def parse_reply(self, body: str | bytes | Mapping[str, Any]) -> Reply:
+        """Reads the model's reply to this request, as text or decoded. Parse it with the
+        layout whose request you sent: that decides how far the reply is trusted."""
+        if isinstance(body, Mapping):
+            body = json.dumps(body, allow_nan=False)
+        elif isinstance(body, bytes):
+            body = body.decode("utf-8", "replace")
+        return Reply._from(_call("parse_reply", layout=self._json, body=body))
+
+    def stream_reply(self) -> ReplyStream:
+        """Reads the reply to this request while it streams in."""
+        return ReplyStream(self._json)
+
+    def append_reply(
+        self,
+        reply: Reply,
+        outputs: Sequence[ToolOutput] = (),
+        *,
+        then: Turn | None = None,
+        deltas: Sequence[Delta] = (),
+        derived_from: Sequence[str] = (),
+    ) -> Compiled:
+        """Adds the model's reply with the output of **every** tool it called, then
+        ``then`` and ``deltas``. After a reply with no tool calls, wait for the user's next
+        message and pass it as ``then``. ``derived_from`` names the items the reply is based
+        on; it goes stale with them.
+
+        On a ``budget`` error, :meth:`compact` and append the reply to the result."""
         return self._next(
-            "append",
-            ops=turn._history if turn else [],
-            deltas=[
-                {"id": d.id, "content": _content(d.content), "label": d.label} for d in deltas
+            "append_reply",
+            reply=reply._json,
+            outputs=[
+                {
+                    "call_id": o.call_id,
+                    "content": _content(o.content),
+                    "is_error": o.is_error,
+                    "label": o.label,
+                    "sources": o.sources,
+                }
+                for o in outputs
             ],
+            derived_from=derived_from,
+            ops=_ops(then),
+            deltas=_deltas(deltas),
         )
+
+    def refresh_sources(self, lineage: Lineage) -> Compiled:
+        """Records source versions and dependencies, and drops or flags what is out of date
+        now. :attr:`Compiled.stale` says what changed. Authorize the tool calls of a reply
+        **before** you refresh the layout it answers."""
+        return self._next("refresh_sources", lineage=lineage._ops)
 
     def compact(
         self,
@@ -408,6 +657,17 @@ class Layout:
 
 
 @dataclass(frozen=True)
+class Stale:
+    """Items that are out of date, by what was done with them. Each item has an ``id`` and
+    ``causes``, in the form of the Rust ``StaleItem``."""
+
+    dropped: list[dict[str, Any]]
+    flagged: list[dict[str, Any]]
+    current_again: list[str]
+    """Flagged earlier, and current again."""
+
+
+@dataclass(frozen=True)
 class Compiled:
     """A provider request, and what is needed to continue from it."""
 
@@ -427,6 +687,10 @@ class Compiled:
     redacted and dropped, and why. Later steps return the shorter ``StepReceipt``."""
     omitted_deltas: list[str]
     """IDs of deltas the policy left out."""
+    part_ids: list[str]
+    """IDs of the history parts this call added, in order, for :class:`Lineage`."""
+    stale: Stale
+    """What this call dropped or flagged as out of date."""
 
     @classmethod
     def _from(cls, result: dict[str, Any]) -> Compiled:
@@ -438,6 +702,8 @@ class Compiled:
             cache=result["cache"],
             receipt=result["receipt"],
             omitted_deltas=result["omitted_deltas"],
+            part_ids=result["part_ids"],
+            stale=Stale(**result["stale"]),
         )
 
 

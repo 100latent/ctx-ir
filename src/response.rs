@@ -365,12 +365,7 @@ impl ResponseContext {
         StreamParser {
             context: self.clone(),
             decoder: sse::Decoder::default(),
-            state: match self.provider {
-                ProviderTarget::Anthropic => StreamState::Anthropic(Default::default()),
-                ProviderTarget::OpenAI => StreamState::Chat(Default::default()),
-                ProviderTarget::OpenAiResponses => StreamState::Responses(Default::default()),
-                ProviderTarget::Gemini => StreamState::Gemini(Default::default()),
-            },
+            state: StreamState::new(self.provider),
         }
     }
 
@@ -473,7 +468,10 @@ impl ToolOutput {
 }
 
 /// A parsed reply.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// It can be stored while its tools run, and appended after a restart. Its label is part of
+/// the stored form, so keep that where only you can write.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ModelResponse {
     /// The provider's ID for the reply.
@@ -613,11 +611,80 @@ pub enum StreamDelta {
     Reasoning(String),
 }
 
+/// What [`stream_deltas`] found in a piece of a stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DecodedDeltas {
+    /// The text the piece completed.
+    pub deltas: Vec<StreamDelta>,
+    /// How many bytes were used, up to the end of the last whole event. Pass the rest
+    /// again, in front of the next bytes.
+    pub consumed: usize,
+}
+
+/// The text to show from a piece of an event stream, without keeping a [`StreamParser`].
+///
+/// For hosts that cannot hold Rust state between calls, such as the language bindings: keep
+/// all the bytes, show these deltas as they arrive, and at the end pass everything to one
+/// [`StreamParser`], which also checks what a single piece cannot show.
+pub fn stream_deltas(
+    provider: ProviderTarget,
+    bytes: &[u8],
+) -> Result<DecodedDeltas, ResponseError> {
+    let consumed = sse::whole_events(bytes);
+    let mut state = StreamState::new(provider);
+    let mut deltas = Vec::new();
+    for data in sse::Decoder::default().push(&bytes[..consumed]) {
+        if let Some(event) = parse_event(&data)? {
+            state.join_midway(&event);
+            state.event(&event, &mut deltas)?;
+        }
+    }
+    Ok(DecodedDeltas { deltas, consumed })
+}
+
+/// One event's JSON, or `None` for OpenAI's end marker.
+fn parse_event(data: &[u8]) -> Result<Option<Value>, ResponseError> {
+    if data.starts_with(b"[DONE]") {
+        return Ok(None);
+    }
+    serde_json::from_slice(data)
+        .map(Some)
+        .map_err(|e| malformed("stream", format!("event data is not JSON: {e}")))
+}
+
 enum StreamState {
     Anthropic(anthropic::StreamAccumulator),
     Chat(openai::ChatAccumulator),
     Responses(openai::ResponsesAccumulator),
     Gemini(gemini::StreamAccumulator),
+}
+
+impl StreamState {
+    fn new(provider: ProviderTarget) -> Self {
+        match provider {
+            ProviderTarget::Anthropic => Self::Anthropic(Default::default()),
+            ProviderTarget::OpenAI => Self::Chat(Default::default()),
+            ProviderTarget::OpenAiResponses => Self::Responses(Default::default()),
+            ProviderTarget::Gemini => Self::Gemini(Default::default()),
+        }
+    }
+
+    /// Accepts an event whose predecessors were not seen.
+    fn join_midway(&mut self, event: &Value) {
+        if let Self::Anthropic(a) = self {
+            a.join_midway(event);
+        }
+    }
+
+    fn event(&mut self, event: &Value, out: &mut Vec<StreamDelta>) -> Result<(), ResponseError> {
+        match self {
+            Self::Anthropic(a) => a.event(event, out),
+            Self::Chat(a) => a.event(event, out),
+            Self::Responses(a) => a.event(event, out),
+            Self::Gemini(a) => a.event(event, out),
+        }
+    }
 }
 
 /// Parses a server-sent event stream. ctx-ir does no I/O: pass in the bytes the HTTP
@@ -644,7 +711,7 @@ impl StreamParser {
     /// Takes one event that a client library has already decoded.
     pub fn push_event(&mut self, event: &Value) -> Result<Vec<StreamDelta>, ResponseError> {
         let mut deltas = Vec::new();
-        self.event(event, &mut deltas)?;
+        self.state.event(event, &mut deltas)?;
         Ok(deltas)
     }
 
@@ -665,20 +732,9 @@ impl StreamParser {
     }
 
     fn data(&mut self, data: &[u8], out: &mut Vec<StreamDelta>) -> Result<(), ResponseError> {
-        if data.starts_with(b"[DONE]") {
-            return Ok(());
-        }
-        let event: Value = serde_json::from_slice(data)
-            .map_err(|e| malformed("stream", format!("event data is not JSON: {e}")))?;
-        self.event(&event, out)
-    }
-
-    fn event(&mut self, event: &Value, out: &mut Vec<StreamDelta>) -> Result<(), ResponseError> {
-        match &mut self.state {
-            StreamState::Anthropic(a) => a.event(event, out),
-            StreamState::Chat(a) => a.event(event, out),
-            StreamState::Responses(a) => a.event(event, out),
-            StreamState::Gemini(a) => a.event(event, out),
+        match parse_event(data)? {
+            Some(event) => self.state.event(&event, out),
+            None => Ok(()),
         }
     }
 }

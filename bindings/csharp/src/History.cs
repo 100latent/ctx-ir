@@ -13,7 +13,10 @@ public abstract class History<T> where T : History<T>
 
     internal List<Dictionary<string, object?>> Items { get; } = [];
 
-    private protected static Dictionary<string, object?> Op(string name, params (string Name, object? Value)[] fields)
+    /// <summary>The list that holds the item just added.</summary>
+    private protected List<Dictionary<string, object?>>? Last { get; set; }
+
+    internal static Dictionary<string, object?> Op(string name, params (string Name, object? Value)[] fields)
     {
         var op = new Dictionary<string, object?> { ["op"] = name };
         foreach (var (field, value) in fields)
@@ -29,6 +32,23 @@ public abstract class History<T> where T : History<T>
     private T Add(string name, params (string, object?)[] fields)
     {
         Items.Add(Op(name, fields));
+        Last = Items;
+        return (T)this;
+    }
+
+    /// <summary>
+    /// The item just added was read from this version of a source. See <see cref="Lineage"/>.
+    /// </summary>
+    public T ReadFrom(string source, string version)
+    {
+        (Last ?? Items).Add(Op("read_from", ("source", source), ("version", version)));
+        return (T)this;
+    }
+
+    /// <summary>The item just added was derived from the items with these IDs.</summary>
+    public T DerivedFrom(params string[] parents)
+    {
+        (Last ?? Items).Add(Op("derived_from", ("parents", parents)));
         return (T)this;
     }
 

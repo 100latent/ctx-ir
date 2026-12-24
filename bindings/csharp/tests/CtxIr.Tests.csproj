@@ -12,5 +12,6 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
     <ProjectReference Include="../src/CtxIr.csproj" />
     <None Include="../../../tests/golden/*.json" LinkBase="golden" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../testdata/*" LinkBase="testdata" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

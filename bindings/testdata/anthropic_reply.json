@@ -1,0 +1,31 @@
+{
+  "type": "message",
+  "role": "assistant",
+  "id": "m1",
+  "model": "claude",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "Hm.",
+      "signature": "SIG"
+    },
+    {
+      "type": "text",
+      "text": "Let me look 📦"
+    },
+    {
+      "type": "tool_use",
+      "id": "c1",
+      "name": "lookup",
+      "input": {
+        "id": "7",
+        "n": 9007199254740993
+      }
+    }
+  ],
+  "stop_reason": "tool_use",
+  "usage": {
+    "input_tokens": 9,
+    "output_tokens": 5
+  }
+}

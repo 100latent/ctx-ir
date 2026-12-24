@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Replies and source versions in the bindings
+- **Replies**: every binding parses the model's reply, whole (`parse_reply`) or streamed (`stream_reply`), and adds it back with the tool outputs (`append_reply`). Text, tool calls, reasoning, stop reason and usage read the same for all four providers. Labels and reasoning replay follow the Rust rules, also when the history was compacted in between. A reply can be stored while its tools run.
+- **Source versions**: `read_from` and `derived_from` on the item just added, `sources` on tool outputs, a `Lineage` type and `refresh_sources`. Every compiled result has `part_ids`, which name history parts in lineage, and `stale`, which says what the call dropped or flagged.
+- **New error kinds**: `stale`, `reply`, `incomplete_stream` and `provider`.
+- **Rust**: `response::stream_deltas` reads the text to show from a piece of a stream without a `StreamParser`; `ModelResponse` can be serialized; `replay::needs_unchanged_history` is public.
+
+### Live provider tests
 - **Fixed**: Claude Sonnet 5.6 was given a minimum cacheable prompt of 1,024 tokens instead of 512, so `CachePlan::below_minimum` could say that a prefix is too short to cache when it is not. Requests do not change.
 - **`tests/live_providers.rs`** (new): opt-in tests against the live OpenAI, Anthropic and Gemini APIs. They cost money and never run in CI. See `docs/LIVE_TESTS.md`.
 

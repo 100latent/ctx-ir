@@ -15,8 +15,8 @@ use ctx_ir::{
     l3::{compile_l2_to_l3_checked, validate_wire_artifact},
     lineage::Lineage,
     response::{
-        label_model_output, output_label, Calibration, ModelResponse, ResponseContext,
-        ResponseError, StopReason, StreamDelta, ToolOutput,
+        label_model_output, output_label, stream_deltas, Calibration, ModelResponse,
+        ResponseContext, ResponseError, StopReason, StreamDelta, ToolOutput,
     },
     session::Session,
     CompilePipelineError,
@@ -1280,4 +1280,45 @@ fn a_parsed_reply_does_not_take_over_the_lineage_of_a_compacted_one() {
     let next = session.response_context().parse(&chat_body()).unwrap();
     let next = next.clone().into_turn(outputs_for(&next, "Sun")).unwrap();
     assert_ne!(next.parts[0].id, old);
+}
+
+#[test]
+fn deltas_can_be_read_without_keeping_a_parser() {
+    let gemini = |text: &str, reason: Value| json!({"candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": reason}]});
+    let cases = [
+        (ALL[0], anthropic_events()),
+        (ALL[1], chat_events()),
+        (
+            ALL[2],
+            vec![json!({"type": "response.output_text.delta", "delta": "Hé 📦"})],
+        ),
+        (
+            ALL[3],
+            vec![gemini("Hé", Value::Null), gemini(" 📦", json!("STOP"))],
+        ),
+    ];
+    for ((provider, model), events) in cases {
+        let bytes = sse(&events);
+        let expected = ResponseContext::from_layout(&layout(provider, model))
+            .stream()
+            .push(&bytes)
+            .unwrap();
+        assert!(!expected.is_empty());
+        for size in [1, 7, 64, bytes.len()] {
+            let (mut pending, mut got) = (Vec::new(), Vec::new());
+            for chunk in bytes.chunks(size) {
+                pending.extend_from_slice(chunk);
+                let decoded = stream_deltas(provider, &pending).unwrap();
+                pending.drain(..decoded.consumed);
+                got.extend(decoded.deltas);
+            }
+            assert_eq!(got, expected, "{provider:?} in pieces of {size}");
+            assert!(pending.is_empty());
+        }
+    }
+    let failed = b"data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"x\"}}\n\n";
+    assert!(matches!(
+        stream_deltas(ProviderTarget::Anthropic, failed),
+        Err(ResponseError::Provider { .. })
+    ));
 }

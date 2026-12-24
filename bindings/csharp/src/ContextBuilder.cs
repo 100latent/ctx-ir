@@ -47,6 +47,9 @@ public sealed record Settings
     /// <summary>Extra top-level request fields.</summary>
     public IReadOnlyDictionary<string, object?>? ExtraParams { get; init; }
 
+    /// <summary>Which source versions are current, and what to do with stale items.</summary>
+    public Lineage? Lineage { get; init; }
+
     /// <summary>Corrects the token estimate. See <see cref="Diagnostics.CalibrationPermille"/>.</summary>
     public uint? TokenScale { get; init; }
 }
@@ -61,6 +64,7 @@ public sealed class ContextBuilder(Provider provider, string model, Settings? se
     private ContextBuilder Unit(string name, params (string, object?)[] fields)
     {
         units.Add(Op(name, fields));
+        Last = units;
         return this;
     }
 
@@ -124,6 +128,7 @@ public sealed class ContextBuilder(Provider provider, string model, Settings? se
             ["top_p"] = settings.TopP,
             ["stop_sequences"] = settings.StopSequences,
             ["extra_params"] = settings.ExtraParams,
+            ["lineage"] = settings.Lineage?.Items,
             ["units"] = units,
             ["history"] = Items,
         }),

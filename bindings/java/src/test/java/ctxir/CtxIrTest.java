@@ -9,9 +9,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import ctxir.CtxIrException.Kind;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
@@ -239,5 +242,106 @@ class CtxIrTest {
         Layout layout = agent().compile().layout();
         String digest = layout.lower().digest();
         assertTrue(IntStream.range(0, 200).parallel().allMatch(i -> layout.lower().digest().equals(digest)));
+    }
+
+    private static final String ANSWER = """
+            {"type": "message", "role": "assistant", "content": [{"type": "text", "text": "ANSWER"}],
+             "stop_reason": "end_turn"}""";
+
+    private static String testData(String name) throws Exception {
+        return Files.readString(Path.of("../testdata", name));
+    }
+
+    @Test
+    void replyGoesBackWithItsToolOutputs() throws Exception {
+        Layout layout = agent().compile().layout();
+        Reply reply = layout.parseReply(testData("anthropic_reply.json"));
+        assertEquals(reply, Reply.fromJson(reply.json()));
+        assertEquals("m1", reply.id());
+        assertEquals("Let me look 📦", reply.text());
+        assertEquals("Hm.", reply.reasoning());
+        assertEquals("ToolUse", reply.stopReason());
+        assertEquals(new Reply.Usage(9, 0, 0, 5, 0), reply.usage());
+        Reply.ToolCall call = reply.toolCalls().get(0);
+        assertEquals("lookup", call.toolName());
+        assertEquals(9007199254740993L, call.arguments().get("n").longValue());
+        fails(Kind.INPUT, () -> layout.appendReply(reply, List.of()));
+
+        Compiled second = layout.appendReply(reply, List.of(new ToolOutput("c1", Map.of("status", "shipped"))));
+        assertTrue(second.body().contains("SIG") && second.body().contains("shipped"));
+        assertEquals(4, second.partIds().size());
+        Reply answer = second.layout().parseReply(ANSWER);
+        assertEquals(null, answer.usage());
+        String third = second.layout().appendReply(answer, new Turn().user("Thanks")).body();
+        assertTrue(third.contains("ANSWER") && third.contains("Thanks"));
+    }
+
+    @Test
+    void streamGivesTheSameReplyHoweverItIsCut() throws Exception {
+        Layout layout = agent().compile().layout();
+        Reply whole = layout.parseReply(testData("anthropic_reply.json"));
+        String text = testData("anthropic_stream.sse");
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        for (int size : new int[] {1, 5, bytes.length}) {
+            ReplyStream stream = layout.streamReply();
+            List<ReplyStream.Delta> deltas = new ArrayList<>();
+            for (int i = 0; i < bytes.length; i += size) {
+                deltas.addAll(stream.push(Arrays.copyOfRange(bytes, i, Math.min(bytes.length, i + size))));
+            }
+            assertEquals(
+                    List.of(
+                            new ReplyStream.Delta(ReplyStream.Delta.Kind.REASONING, "Hm."),
+                            new ReplyStream.Delta(ReplyStream.Delta.Kind.TEXT, "Let me "),
+                            new ReplyStream.Delta(ReplyStream.Delta.Kind.TEXT, "look 📦")),
+                    deltas);
+            assertEquals(whole, stream.finish());
+        }
+        ReplyStream cut = layout.streamReply();
+        text.lines()
+                .filter(line -> line.startsWith("data: ") && !line.contains("message_stop"))
+                .forEach(line -> cut.pushEvent(line.substring(6)));
+        fails(Kind.INCOMPLETE_STREAM, cut::finish);
+        String failure = """
+                {"type": "error",
+                 "error": {"type": "overloaded_error", "message": "busy"}}""";
+        fails(Kind.PROVIDER, () -> cut.pushEvent(failure));
+        fails(Kind.REPLY, () -> layout.parseReply("<html>"));
+    }
+
+    @Test
+    void contentFromAChangedSourceIsDroppedOrFlagged() throws Exception {
+        Compiled first = agent().lineage(new Lineage().current("kb", "v2"))
+                .memory("old", "OLD FACT")
+                .readFrom("kb", "v1")
+                .memory("new", "NEW FACT")
+                .readFrom("kb", "v2")
+                .memory("notes", "NOTES")
+                .derivedFrom("old")
+                .compile();
+        assertTrue(first.body().contains("NEW FACT"));
+        assertFalse(first.body().contains("OLD FACT") || first.body().contains("NOTES"));
+        assertEquals(2, first.stale().dropped().size());
+
+        Compiled second = first.layout()
+                .appendReply(
+                        first.layout().parseReply(testData("anthropic_reply.json")),
+                        List.of(new ToolOutput("c1", "ORDER v1").readFrom("orders/7", "v1")));
+        List<String> order = second.partIds().subList(3, 4);
+        Compiled third = second.layout()
+                .appendReply(
+                        second.layout().parseReply(ANSWER), List.of(), new Turn().user("Sure?"), List.of(), order);
+        Compiled fresh = third.layout().refreshSources(new Lineage().current("orders/7", "v2"));
+        assertFalse(fresh.body().contains("ORDER v1") || fresh.body().contains("ANSWER"));
+        assertEquals(order.get(0), fresh.stale().dropped().get(0).id());
+        Compiled flagged = third.layout()
+                .refreshSources(new Lineage().removed("orders/7").onStale(Lineage.OnStale.FLAG));
+        assertTrue(flagged.body().contains("ORDER v1") && flagged.body().contains("out_of_date"));
+        Compiled again = flagged.layout().refreshSources(new Lineage().current("orders/7", "v1"));
+        assertEquals(2, again.stale().currentAgain().size());
+
+        fails(Kind.STALE, () -> agent().lineage(new Lineage().current("p", "2"))
+                .playbook("p", "x")
+                .readFrom("p", "1")
+                .compile());
     }
 }

@@ -34,13 +34,19 @@ needs a Rust toolchain:
 
 # POST first.body to https://api.anthropic.com/v1/messages
 
-# Run the tool the model asked for, then add both sides. The cached prefix does not change.
-turn =
-  CtxIr.turn()
-  |> CtxIr.tool_call("call_1", "lookup_invoice", %{id: "42"})
-  |> CtxIr.tool_result("call_1", "lookup_invoice", %{status: "duplicate"})
+# Read what came back, run the tools and add their output. The cached prefix does not change.
+{:ok, reply} = CtxIr.parse_reply(first.layout, response_body)
 
-{:ok, second} = CtxIr.append(first.layout, turn)
+outputs =
+  for call <- reply.tool_calls do
+    # Fails when the call may not run.
+    :ok = CtxIr.authorize_tool_call(first.layout, call.tool_name)
+    {call.call_id, run(call.tool_name, call.arguments)}
+  end
+
+{:ok, second} = CtxIr.append_reply(first.layout, reply, outputs)
+# After a reply with no tool calls:
+#   CtxIr.append_reply(layout, reply, [], then: CtxIr.turn() |> CtxIr.user(next_message))
 ```
 
 - **Send `body` as it is.** Decoding and re-encoding it can break the prompt cache.
@@ -49,7 +55,15 @@ turn =
   `tool_labels: %{"fetch" => :external_web}`.
 - **Long conversations:** when `CtxIr.append/3` returns
   `{:error, %CtxIr.Error{kind: :budget}}`, call `CtxIr.compact/5` and append again.
-- **Storage:** `layout` is a string. Store it as it is.
+- **Storage:** `layout` is a string. Store it as it is. For a reply, store `reply.json` and
+  use `CtxIr.load_reply/1`.
+- **Streaming:** `CtxIr.stream_reply/1` reads server-sent events. Give each chunk to `CtxIr.push/2`, which
+  returns the text to show, then call `CtxIr.finish_stream/1` for the reply.
+- **Changing sources:** note the version of what you put in with `CtxIr.read_from/3`, or
+  with `:sources` on a tool output. When a file or page changes,
+  `CtxIr.refresh_sources/2` drops what was read from the old
+  version and everything derived from it, or flags it with `CtxIr.Lineage.on_stale/2`.
+  `compiled.stale` says what changed.
 - **Safe and risky tools in one request:** list every tool with `tool_permissions:
   %{"search_web" => :safe, "send_payment" => :risky}`. By default, content a risky tool may
   not act on is redacted. With `mixed_tool_rule: :refuse_calls` it stays readable, and you
