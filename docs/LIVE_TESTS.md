@@ -33,6 +33,8 @@ model without a listed price is counted at a high one.
 - **Reasoning settings**: every setting ctx-ir says the model takes is accepted.
 - **Output limits**: a reply that was cut short still parses.
 - **Estimates**: no request is billed more input tokens than ctx-ir estimated.
+- **OpenAI Chat Completions**: tools are tested with reasoning off, because OpenAI refuses
+  them otherwise.
 - **Caching**: a repeated prefix is read from the cache. For Gemini a miss is only reported,
   because Google does not promise implicit hits.
 - **Anthropic**: a request after compacting in the middle of a tool loop is accepted, and the

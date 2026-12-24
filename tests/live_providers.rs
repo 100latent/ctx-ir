@@ -357,10 +357,20 @@ fn find_string(v: &Value, keys: &[&str]) -> Option<String> {
     }
 }
 
+/// `effort`, except in Chat Completions: there OpenAI's reasoning models refuse tools
+/// unless reasoning is off.
+fn effort_with_tools(live: &Live, effort: ReasoningEffort) -> Reasoning {
+    if live.provider == ProviderTarget::OpenAI {
+        Reasoning::Off
+    } else {
+        Reasoning::Effort(effort)
+    }
+}
+
 /// Runs the chain task to its answer, and checks that all reasoning goes back each time.
 fn tool_loop(live: &Live, stream: bool) {
     let builder = with_tool(live.builder(stream))
-        .reasoning_effort(ReasoningEffort::Medium)
+        .reasoning_mode(effort_with_tools(live, ReasoningEffort::Medium))
         .user(FOLLOW_CHAIN);
     let (mut session, mut request, mut estimated) = start(builder);
     let mut state = Vec::new();
@@ -399,7 +409,7 @@ fn tool_loop(live: &Live, stream: bool) {
 /// Several calls in one reply, then their results in one request, then a new question.
 fn parallel_calls(live: &Live) {
     let builder = with_tool(live.builder(false))
-        .reasoning_effort(ReasoningEffort::Low)
+        .reasoning_mode(effort_with_tools(live, ReasoningEffort::Low))
         .user("Look up parts A7, B2 and C9 in parallel, in one step. Which has most stock?");
     let (mut session, request, estimated) = start(builder);
     let reply = live.step("parallel calls", &session, &request, estimated, false);
@@ -455,8 +465,12 @@ fn reasoning_settings(live: &Live) {
 /// A reply cut off by the output limit still parses, whole and streamed.
 fn output_limit(live: &Live) {
     for stream in [false, true] {
-        let builder = live
-            .builder(stream)
+        let mut builder = live.builder(stream);
+        if live.provider == ProviderTarget::OpenAI {
+            // With no text before the limit, Chat Completions answers with a 400.
+            builder = builder.reasoning_mode(Reasoning::Off);
+        }
+        let builder = builder
             .max_output_tokens(64)
             .system("sys", "You are a storyteller.")
             .user("Tell me a story of about a thousand words.");
@@ -573,8 +587,12 @@ mod openai_responses {
         let live = live();
         for store in [None, Some(false)] {
             let mut builder = with_tool(live.builder(false))
-                .reasoning_effort(ReasoningEffort::Medium)
-                .user(FOLLOW_CHAIN);
+                .reasoning_effort(ReasoningEffort::High)
+                .user(
+                    "One of the parts A7, B2 and C9 is the answer. Take the remainder of \
+                     7919 * 6131 divided by 3: 0 means A7, 1 means B2, 2 means C9. Work it \
+                     out first, then look up only that part.",
+                );
             if let Some(store) = store {
                 builder = builder.extra_param("store", json!(store));
             }

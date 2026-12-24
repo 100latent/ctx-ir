@@ -3,6 +3,7 @@
 use crate::l0::ProviderTarget;
 use crate::l3::L3Error;
 use crate::providers::check::*;
+use crate::replay::is_encrypted_reasoning_item;
 
 /// OpenAI message content: a string, or an array of text and image parts (Chat
 /// Completions `text` / `image_url`, Responses `input_text` / `input_image`), images only
@@ -17,6 +18,10 @@ fn validate_openai_content<'a>(
         ("input_text", "input_image")
     };
     for item in items {
+        // Goes back exactly as OpenAI sent it, and OpenAI sends `"content": []`.
+        if provider == ProviderTarget::OpenAiResponses && is_encrypted_reasoning_item(item) {
+            continue;
+        }
         let is_output = item["type"] == "function_call_output";
         let field = if is_output { "output" } else { "content" };
         let Some(parts) = item.get(field).and_then(|c| c.as_array()) else {

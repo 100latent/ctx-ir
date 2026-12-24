@@ -417,6 +417,12 @@ equivalent for, such as turning reasoning off on a model that always reasons, fa
 accepts is in `TargetCapabilities::{effort_levels, can_disable_reasoning}`; override those
 for a model ctx-ir has wrong.
 
+In Chat Completions, OpenAI answers a request that has tools with a 400 unless reasoning is
+off (checked 2026-12-24: an explicit effort from GPT-5.4 on, and the default too from GPT-5.6
+on). GPT-6 Astra and GPT-6.1 Sol cannot turn it off, so they take no tools there. ctx-ir does
+not check this, since other servers with the same API may accept it. Use
+`ProviderTarget::OpenAiResponses` for reasoning with tools, or `Reasoning::Off`.
+
 `ProviderDefault` reserves nothing, but many current models reason by default and count it
 against the output limit. Set an effort, or a larger `max_output_tokens`, for those.
 

@@ -301,13 +301,14 @@ fn responses_body() -> Value {
         "error": null, "incomplete_details": null,
         "output": [
             {"id": "rs_1", "type": "reasoning", "encrypted_content": "gAAAAB-one",
-             "summary": [{"type": "summary_text", "text": "Need weather."}]},
+             "content": [], "summary": [{"type": "summary_text", "text": "Need weather."}]},
             {"id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
              "phase": "commentary",
              "content": [{"type": "output_text", "text": "Checking.", "annotations": []}]},
             {"id": "fc_1", "type": "function_call", "status": "completed", "call_id": "call_1",
              "name": "weather", "arguments": "{\"unit\": \"C\", \"city\": \"Oslo\"}"},
-            {"id": "rs_2", "type": "reasoning", "encrypted_content": "gAAAAB-two", "summary": []},
+            {"id": "rs_2", "type": "reasoning", "encrypted_content": "gAAAAB-two", "summary": [],
+             "content": [{"type": "reasoning_text", "text": "Need the time."}]},
             {"id": "fc_2", "type": "function_call", "status": "completed", "call_id": "call_2",
              "name": "clock", "arguments": "{}"}
         ],
