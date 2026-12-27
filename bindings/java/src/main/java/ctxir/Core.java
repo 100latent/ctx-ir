@@ -50,7 +50,9 @@ final class Core {
         }
         JsonNode error = node.get("error");
         if (error != null) {
-            throw new CtxIrException(error.get("kind").textValue(), error.get("message").textValue());
+            JsonNode detailNode = error.get("detail");
+            String detail = detailNode != null && !detailNode.isNull() ? detailNode.textValue() : null;
+            throw new CtxIrException(error.get("kind").textValue(), error.get("message").textValue(), detail);
         }
         return node.get("ok");
     }

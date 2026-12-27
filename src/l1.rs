@@ -199,6 +199,7 @@ pub struct FramingAwareOracle {
     pub per_unit_framing_tokens: u32,
     pub per_turn_framing_tokens: u32,
     pub base_envelope_tokens: u32,
+    provider: Option<ProviderTarget>,
 }
 
 impl fmt::Debug for FramingAwareOracle {
@@ -235,12 +236,14 @@ impl FramingAwareOracle {
 
     /// An oracle tuned for `provider`, using the built-in [`HeuristicCounter`].
     pub fn for_provider(provider: ProviderTarget) -> Self {
-        Self::with_counter(
+        let mut oracle = Self::with_counter(
             Arc::new(HeuristicCounter::new(TokenizerProfile::for_provider(
                 provider,
             ))),
             WireFraming::for_provider(provider),
-        )
+        );
+        oracle.provider = Some(provider);
+        oracle
     }
 
     /// An oracle with a caller-supplied counter, such as an exact tokenizer.
@@ -251,6 +254,7 @@ impl FramingAwareOracle {
             per_unit_framing_tokens: 12,
             per_turn_framing_tokens: 8,
             base_envelope_tokens: 64,
+            provider: None,
         }
     }
 
@@ -275,6 +279,7 @@ impl FramingAwareOracle {
             per_unit_framing_tokens: k(self.per_unit_framing_tokens),
             per_turn_framing_tokens: k(self.per_turn_framing_tokens),
             base_envelope_tokens: k(self.base_envelope_tokens),
+            provider: self.provider,
         }
     }
 
@@ -318,7 +323,10 @@ impl MeasureOracle for FramingAwareOracle {
         _provenance: ProvenanceOrigin,
     ) -> u32 {
         // Images are billed per image, not by their bytes (see `crate::media`).
-        let media_extra = u64::from(crate::media::billed_media_tokens(atom));
+        let media_extra = u64::from(match self.provider {
+            Some(p) => crate::media::billed_media_tokens_for(atom, p),
+            None => crate::media::billed_media_tokens(atom),
+        });
         let mut tokens = self
             .atom_tokens(atom)
             .saturating_add(self.count(display_name));
@@ -382,7 +390,10 @@ impl MeasureOracle for FramingAwareOracle {
                 Ok(text) => self.count(&text),
                 Err(_) => u64::from(u32::MAX),
             };
-            let media_extra = u64::from(crate::media::billed_media_tokens(&part.atom));
+            let media_extra = u64::from(match self.provider {
+                Some(p) => crate::media::billed_media_tokens_for(&part.atom, p),
+                None => crate::media::billed_media_tokens(&part.atom),
+            });
             let part_cost = u64::from(self.per_unit_framing_tokens)
                 .saturating_add(u64::from(self.framing.per_message))
                 .saturating_add(content_tokens)
@@ -497,6 +508,12 @@ pub struct L1Plan {
     pub(crate) lineage: crate::lineage::LineageState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) server_tools: Vec<crate::l0::ServerTool>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub(crate) notice_reserve: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// Read access. The fields are private so a plan or layout can only come from the
@@ -513,6 +530,8 @@ impl L1Plan {
     /// or recompile from L0.
     pub fn verify(&self) -> Result<(), CompileError> {
         let bad = |msg: String| Err(CompileError::InconsistentState(msg));
+        self.context_profile.validate()?;
+        validate_server_tools(&self.policy, &self.server_tools)?;
         if self
             .opening_turn
             .as_deref()
@@ -529,6 +548,7 @@ impl L1Plan {
         }
         let mut taint = SecurityLabel::bottom();
         for u in &self.admitted_units {
+            crate::l0::validate_media(&u.unit_id, &u.effective_atom)?;
             if u.effective_tool.is_some()
                 && u.label.provenance != ProvenanceOrigin::TrustedDeterministic
             {
@@ -553,9 +573,19 @@ impl L1Plan {
                 IfcDecision::Omit(_) => {
                     return bad(format!("unit '{}' should have been omitted", u.unit_id))
                 }
-                IfcDecision::AdmitRedactedProjection { .. } => {
+                IfcDecision::AdmitRedactedProjection { elide_standing, .. } => {
                     if !u.redacted || !is_redacted_atom(&u.effective_atom) {
                         return bad(format!("unit '{}' is not stored redacted", u.unit_id));
+                    }
+                    if elide_standing {
+                        if let ContentAtom::Fact(fb) = &u.effective_atom {
+                            if fb.standing_score_bp.is_some() {
+                                return bad(format!(
+                                    "unit '{}' keeps standing_score_bp under blind_evaluation",
+                                    u.unit_id
+                                ));
+                            }
+                        }
                     }
                 }
                 IfcDecision::AdmitFull { elide_standing } => {
@@ -573,7 +603,9 @@ impl L1Plan {
             }
             taint = taint.join(&u.label);
         }
+        let mut seen_call_ids = std::collections::HashSet::new();
         for t in &self.admitted_turns {
+            crate::l0::validate_turn_group_with_seen(&t.group, &mut seen_call_ids)?;
             taint = taint.join(&t.group.aggregated_label);
             for part in &t.group.parts {
                 verify_projected_part(&self.policy, part)?;
@@ -590,6 +622,18 @@ impl L1Plan {
             .filter_map(|u| u.effective_tool.as_ref());
         if let Some(tool) = self.policy.unlisted_tool(tools.map(|t| t.name.as_str())) {
             return Err(L0Error::ToolWithoutPermission(tool.to_string()).into());
+        }
+        if let Some(crate::l0::ToolChoice::Tool(ref name)) = self.request_params.tool_choice {
+            let admitted = self
+                .admitted_units
+                .iter()
+                .filter_map(|u| u.effective_tool.as_ref())
+                .any(|t| t.name == *name);
+            if !admitted {
+                return bad(format!(
+                    "tool_choice names tool '{name}' that is not admitted"
+                ));
+            }
         }
         check_attempt_taint(&self.policy, &self.attempt_taint)
             .map_err(CompileError::AttemptRefusedByPolicy)?;
@@ -680,7 +724,7 @@ pub(crate) fn verify_projected_part(
                 part.id
             )))
         }
-        IfcDecision::AdmitRedactedProjection { .. } => {
+        IfcDecision::AdmitRedactedProjection { elide_standing, .. } => {
             let args_ok = match &part.role {
                 TurnPartRole::AssistantToolUse { arguments, .. } => is_redacted_json(arguments),
                 TurnPartRole::AssistantReasoning { .. } => false,
@@ -696,8 +740,29 @@ pub(crate) fn verify_projected_part(
                     part.id
                 )));
             }
+            if elide_standing {
+                if let ContentAtom::Fact(fb) = &part.atom {
+                    if fb.standing_score_bp.is_some() {
+                        return Err(CompileError::InconsistentState(format!(
+                            "history part '{}' keeps standing_score_bp under blind_evaluation",
+                            part.id
+                        )));
+                    }
+                }
+            }
         }
-        IfcDecision::AdmitFull { .. } => {}
+        IfcDecision::AdmitFull { elide_standing } => {
+            if elide_standing {
+                if let ContentAtom::Fact(fb) = &part.atom {
+                    if fb.standing_score_bp.is_some() {
+                        return Err(CompileError::InconsistentState(format!(
+                            "history part '{}' keeps standing_score_bp under blind_evaluation",
+                            part.id
+                        )));
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -729,6 +794,19 @@ pub fn compile_l0_to_l1(
     check_attempt_taint(&input.policy, &selection.attempt_taint)
         .map_err(CompileError::AttemptRefusedByPolicy)?;
 
+    if let Some(crate::l0::ToolChoice::Tool(ref name)) = input.request_params.tool_choice {
+        let admitted = selection
+            .units
+            .iter()
+            .filter_map(|u| u.effective_tool.as_ref())
+            .any(|t| t.name == *name);
+        if !admitted {
+            return Err(CompileError::InconsistentState(format!(
+                "tool_choice names tool '{name}' that was not admitted"
+            )));
+        }
+    }
+
     let mut omissions = prepared.omissions;
     omissions.extend(selection.omissions);
     let optional_total_used =
@@ -745,6 +823,7 @@ pub fn compile_l0_to_l1(
         opening_turn: input.opening_turn.clone(),
         lineage: prepared.state,
         server_tools: input.server_tools.clone(),
+        notice_reserve: prepared.notice_reserve,
         attempt_taint: selection.attempt_taint,
         admitted_units: selection.units,
         admitted_turns: selection.turns,
@@ -778,6 +857,7 @@ pub(crate) fn validate_server_tools(
             }
             if !server_url.starts_with("https://")
                 || server_url.len() > crate::media::MAX_IMAGE_URL_LEN
+                || !server_url.bytes().all(|b| (0x21..0x7f).contains(&b))
                 || server_url
                     .strip_prefix("https://")
                     .and_then(|r| r.split(['/', '?', '#']).next())

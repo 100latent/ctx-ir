@@ -3,7 +3,7 @@
 
 use pyo3::prelude::*;
 
-/// Runs one JSON request. Raises `CtxIrError(kind, message)`.
+/// Runs one JSON request. Raises `CtxIrError(kind, message, detail)`.
 #[pyfunction]
 fn handle(py: Python<'_>, request: &str) -> PyResult<String> {
     match py.detach(|| ctx_ir_bindings_core::handle(request)) {
@@ -12,7 +12,7 @@ fn handle(py: Python<'_>, request: &str) -> PyResult<String> {
             let error = py
                 .import("ctx_ir._errors")?
                 .getattr("CtxIrError")?
-                .call1((e.kind, e.message))?;
+                .call1((e.kind, e.message, e.detail))?;
             Err(PyErr::from_value(error))
         }
     }

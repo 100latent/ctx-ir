@@ -26,19 +26,52 @@ pub(crate) fn capabilities(model: &str) -> TargetCapabilities {
 
 /// Anthropic's minimum cacheable prompt length by model family.
 fn anthropic_min_cacheable(model: &str) -> u32 {
-    let has = |s: &str| model.contains(s);
-    let recent_sonnet = has("sonnet") && anthropic_version(model).is_some_and(|v| v >= (5, 5));
-    if has("opus-4-5") || has("opus-4-6") || has("haiku-4-5") {
-        4_096
-    } else if has("opus-4-7") || has("mythos-preview") {
-        2_048
-    } else if recent_sonnet || has("haiku-5") || has("opus-5") || has("fable-5") || has("mythos-5")
-    {
-        512
-    } else {
-        // Sonnet 5, Opus 4.8, Sonnet 4.6, Opus 4.1, Opus 4, Sonnet 4, and unknown models.
-        1_024
+    let family = anthropic_family(model);
+    let version = anthropic_version(model);
+    match (family, version) {
+        (Some("opus"), Some((4, 5) | (4, 6))) | (Some("haiku"), Some((4, 5))) => 4_096,
+        (Some("opus"), Some((4, 7))) => 2_048,
+        (Some("mythos"), None)
+            if normalize_anthropic_id(model)
+                .split(['-', '.'])
+                .any(|t| t == "preview") =>
+        {
+            2_048
+        }
+        (Some("sonnet"), Some(v)) if v >= (5, 5) => 512,
+        (Some("haiku" | "opus" | "fable" | "mythos"), Some((major, _))) if major >= 5 => 512,
+        _ => {
+            // Sonnet 5, Opus 4.8, Sonnet 4.6, Opus 4.1, Opus 4, Sonnet 4, and unknown models.
+            1_024
+        }
     }
+}
+
+/// Normalizes an Anthropic model ID across first-party, Bedrock, Vertex, and path-style forms.
+fn normalize_anthropic_id(model_id: &str) -> String {
+    let lower = model_id.to_ascii_lowercase();
+    let mut id = lower.as_str();
+    if let Some(pos) = id.rfind('/') {
+        id = &id[pos + 1..];
+    }
+    if let Some(pos) = id.rfind("anthropic.") {
+        id = &id[pos + "anthropic.".len()..];
+    }
+    id.split(['@', ':']).next().unwrap_or(id).to_string()
+}
+
+/// Extracts the Claude family token (`opus`, `sonnet`, `haiku`, `fable`, `mythos`).
+fn anthropic_family(model_id: &str) -> Option<&'static str> {
+    let id = normalize_anthropic_id(model_id);
+    let rest = id.strip_prefix("claude-")?;
+    rest.split(['-', '.']).find_map(|t| match t {
+        "opus" => Some("opus"),
+        "sonnet" => Some("sonnet"),
+        "haiku" => Some("haiku"),
+        "fable" => Some("fable"),
+        "mythos" => Some("mythos"),
+        _ => None,
+    })
 }
 
 /// Effort levels by model (checked 2026-12-23). Claude 4.5 and earlier get a token budget:
@@ -77,15 +110,7 @@ pub(crate) fn anthropic_model_uses_budget_thinking(model_id: &str) -> bool {
 /// The `(major, minor)` version in an Anthropic model ID, in any of the forms
 /// [`anthropic_model_uses_budget_thinking`] accepts.
 fn anthropic_version(model_id: &str) -> Option<(u32, u32)> {
-    let lower = model_id.to_ascii_lowercase();
-    let mut id = lower.as_str();
-    if let Some(pos) = id.rfind('/') {
-        id = &id[pos + 1..];
-    }
-    if let Some(pos) = id.rfind("anthropic.") {
-        id = &id[pos + "anthropic.".len()..];
-    }
-    let id = id.split(['@', ':']).next().unwrap_or(id);
+    let id = normalize_anthropic_id(model_id);
     let rest = id.strip_prefix("claude-")?;
     let is_version =
         |t: &str| !t.is_empty() && t.len() <= 2 && t.bytes().all(|b| b.is_ascii_digit());

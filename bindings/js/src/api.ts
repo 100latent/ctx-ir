@@ -813,7 +813,7 @@ export interface ForkSubagentOptions {
   allowedToolNames?: readonly string[];
   forceIrreversibleActions?: boolean;
   forceBlindEvaluation?: boolean;
-  extraCaveats?: readonly string[];
+  extraCaveats?: readonly (string | Record<string, unknown>)[];
 }
 
 export interface GeminiCachedSplit {

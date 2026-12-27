@@ -9,7 +9,7 @@ use ctx_ir::{
     lineage::Lineage,
     receipt::CacheFingerprint,
     replay::needs_unchanged_history,
-    response::{ModelResponse, StopReason, TokenUsage, ToolOutput},
+    response::{Citation, ModelResponse, ServerToolExchange, StopReason, TokenUsage, ToolOutput},
     FramingAwareOracle, L2Layout, Session,
 };
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,8 @@ pub(crate) struct ReplyJson {
     other_stop_reason: Option<String>,
     usage: Option<TokenUsage>,
     discarded_tool_calls: usize,
+    citations: Vec<Citation>,
+    server_tool_exchanges: Vec<ServerToolExchange>,
     label: SecurityLabel,
     /// [`StoredReply`], kept as a string so no host JSON parser rewrites its numbers.
     reply: String,
@@ -138,6 +140,8 @@ impl ReplyJson {
             other_stop_reason,
             usage: response.usage,
             discarded_tool_calls: response.discarded_tool_calls,
+            citations: response.citations.clone(),
+            server_tool_exchanges: response.server_tool_exchanges.clone(),
             label: response.label().clone(),
             reply: to_json(&stored)?,
         })

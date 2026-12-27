@@ -241,12 +241,17 @@ fn admit_history(
             Err(e) => return Err(e),
         }
     }
-    let pin_start = pin_offset;
-    let pinned_turns: Vec<AdmittedTurn> = if candidate_turns.is_empty() {
+    let pin_start = pin_offset.min(candidate_turns.len());
+    let mut pinned_turns: Vec<AdmittedTurn> = if candidate_turns.is_empty() {
         Vec::new()
     } else {
         candidate_turns.split_off(pin_start)
     };
+    if pinned_turns.is_empty() {
+        if let Some(last) = candidate_turns.pop() {
+            pinned_turns.push(last);
+        }
+    }
     Ok(AdmittedHistory {
         pinned: pinned_turns,
         candidates: candidate_turns,

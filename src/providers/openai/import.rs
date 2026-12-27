@@ -134,15 +134,28 @@ pub fn import_openai_chat(
                     })?;
                     for (ci, call) in calls.iter().enumerate() {
                         let cpath = format!("{path}.tool_calls[{ci}]");
+                        match call["type"].as_str() {
+                            Some("function") => {}
+                            Some(other) => {
+                                return Err(ImportError::UnsupportedContent {
+                                    path: format!("{cpath}.type"),
+                                    kind: other.to_string(),
+                                })
+                            }
+                            None => {
+                                return Err(malformed(
+                                    &format!("{cpath}.type"),
+                                    "expected `function`",
+                                ))
+                            }
+                        }
                         let id = text_of(&call["id"], &format!("{cpath}.id"))?;
                         let name =
                             text_of(&call["function"]["name"], &format!("{cpath}.function.name"))?;
-                        let raw = call["function"]["arguments"].as_str().unwrap_or("{}");
-                        let args: Value =
-                            serde_json::from_str(if raw.trim().is_empty() { "{}" } else { raw })
-                                .map_err(|e| {
-                                    malformed(&format!("{cpath}.function.arguments"), e.to_string())
-                                })?;
+                        let args = parse_openai_tool_args(
+                            &call["function"]["arguments"],
+                            &format!("{cpath}.function.arguments"),
+                        )?;
                         g.tool_call(id, name, args);
                     }
                 }
@@ -161,6 +174,20 @@ pub fn import_openai_chat(
         }
     }
     g.finish(system)
+}
+
+fn parse_openai_tool_args(val: &Value, path: &str) -> Result<Value, ImportError> {
+    let raw = match val {
+        Value::Null => "",
+        Value::String(s) => s.as_str(),
+        _ => return Err(malformed(path, "expected a JSON string")),
+    };
+    let text = if raw.trim().is_empty() { "{}" } else { raw };
+    match serde_json::from_str::<Value>(text) {
+        Ok(v @ Value::Object(_)) => Ok(v),
+        Ok(_) => Err(malformed(path, "tool arguments must be a JSON object")),
+        Err(e) => Err(malformed(path, e.to_string())),
+    }
 }
 
 /// Text content of an OpenAI message: a string or an array of `text` parts.
@@ -226,10 +253,8 @@ pub fn import_openai_responses(
             "function_call" => {
                 let call_id = text_of(&item["call_id"], &format!("{path}.call_id"))?;
                 let name = text_of(&item["name"], &format!("{path}.name"))?;
-                let raw = item["arguments"].as_str().unwrap_or("{}");
-                let args: Value =
-                    serde_json::from_str(if raw.trim().is_empty() { "{}" } else { raw })
-                        .map_err(|e| malformed(&format!("{path}.arguments"), e.to_string()))?;
+                let args =
+                    parse_openai_tool_args(&item["arguments"], &format!("{path}.arguments"))?;
                 g.tool_call(call_id, name, args);
             }
             "function_call_output" => {
@@ -257,7 +282,18 @@ pub fn import_openai_responses(
                                 }
                             }
                         }
-                        first_image.unwrap_or_else(|| ContentAtom::Text(texts.join("\n")))
+                        if let Some(img) = first_image {
+                            if !texts.is_empty() {
+                                return Err(ImportError::UnsupportedContent {
+                                    path: format!("{path}.output"),
+                                    kind: "mixed text and image in function_call_output"
+                                        .to_string(),
+                                });
+                            }
+                            img
+                        } else {
+                            ContentAtom::Text(texts.join("\n"))
+                        }
                     }
                     _ => {
                         return Err(malformed(
@@ -377,7 +413,13 @@ pub fn import_openai_responses(
                                 }
                             }
                         }
-                        _ => {}
+                        Value::String(_) | Value::Null => {}
+                        _ => {
+                            return Err(malformed(
+                                &format!("{path}.content"),
+                                "expected a string, array, or null",
+                            ))
+                        }
                     },
                     other => {
                         return Err(malformed(

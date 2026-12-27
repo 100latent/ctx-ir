@@ -40,11 +40,13 @@ class CtxIrError(Exception):
 
     kind: ErrorKind
     message: str
+    detail: str | None
 
-    def __init__(self, kind: ErrorKind, message: str) -> None:
+    def __init__(self, kind: ErrorKind, message: str, detail: str | None = None) -> None:
         super().__init__(kind, message)
         self.kind = kind
         self.message = message
+        self.detail = detail
 
     def __str__(self) -> str:
         return f"{self.kind}: {self.message}"

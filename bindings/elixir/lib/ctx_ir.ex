@@ -108,7 +108,8 @@ defmodule CtxIr do
   defp setting(:tool_permissions, limits) do
     Map.new(limits, fn
       {tool, limit} when limit in [:safe, :risky] -> {tool, limit}
-      {tool, provenance} -> {tool, camelize(provenance)}
+      {tool, provenance} when is_atom(provenance) -> {tool, camelize(provenance)}
+      {tool, provenance} -> {tool, provenance}
     end)
   end
 
@@ -118,7 +119,8 @@ defmodule CtxIr do
               :reasoning_summary,
               :disclosure,
               :instruction_role,
-              :mixed_tool_rule
+              :mixed_tool_rule,
+              :tool_choice
             ] and is_atom(value),
        do: camelize(value)
 
@@ -390,13 +392,44 @@ defmodule CtxIr do
         # Only whole lines are sure to be whole characters.
         {last, 1} = List.last(found)
         size = byte_size(stream.pending) - byte_size(data) + last + 1
-        lines = stream.pending |> binary_part(0, size) |> String.replace_invalid()
+        raw = binary_part(stream.pending, 0, size)
+        lines = String.replace_invalid(raw)
 
         with {:ok, result} <- call(:stream_deltas, %{provider: stream.provider, data: lines}) do
-          used = min(result["consumed"], byte_size(stream.pending))
+          used = raw_consumed(raw, lines, result["consumed"])
           pending = binary_part(stream.pending, used, byte_size(stream.pending) - used)
           {:ok, Enum.map(result["deltas"], &delta/1), %{stream | pending: pending}}
         end
+    end
+  end
+
+  defp raw_consumed(raw, lines, consumed) do
+    cond do
+      String.valid?(raw) ->
+        consumed
+
+      consumed >= byte_size(lines) ->
+        byte_size(raw)
+
+      true ->
+        newlines =
+          lines
+          |> binary_part(0, consumed)
+          |> :binary.matches("\n")
+          |> length()
+
+        advance_past_newlines(raw, newlines, 0)
+    end
+  end
+
+  defp advance_past_newlines(_raw, 0, offset), do: offset
+
+  defp advance_past_newlines(raw, remaining, offset) do
+    rest = binary_part(raw, offset, byte_size(raw) - offset)
+
+    case :binary.match(rest, "\n") do
+      {pos, 1} -> advance_past_newlines(raw, remaining - 1, offset + pos + 1)
+      :nomatch -> byte_size(raw)
     end
   end
 
@@ -464,6 +497,7 @@ defmodule CtxIr do
   defp output({call_id, content, opts}) do
     opts
     |> Keyword.validate!([:label, :is_error, :sources])
+    |> Enum.reject(fn {_key, value} -> value == nil end)
     |> Map.new()
     |> Map.merge(%{call_id: call_id, content: content(content)})
   end
@@ -698,9 +732,9 @@ defmodule CtxIr do
       {:ok, response} ->
         {:ok, JSON.decode!(response)}
 
-      {:error, {kind, message}} ->
+      {:error, {kind, message, detail}} ->
         # The kinds are a fixed set in the Rust library.
-        {:error, %Error{kind: String.to_atom(kind), message: message}}
+        {:error, %Error{kind: String.to_atom(kind), message: message, detail: detail}}
     end
   end
 end

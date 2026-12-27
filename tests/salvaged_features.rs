@@ -154,7 +154,8 @@ fn fork_subagent_enforces_attenuation_permissions_and_handover_safety() {
     bad_mm.handover_units = vec![mismatch];
     assert!(fork_subagent(&parent, &bad_mm).is_err());
 
-    // Trusted handover unit gets floored to MissionSpec + SenderSupplied.
+    // Trusted handover unit gets floored to at least MissionSpec, and keeps any weaker
+    // parent taint authority (here UserInput from the parent's user turn).
     let trusted_handover = SourceUnit::new(
         "note",
         SecurityLabel::trusted(AuthorityTier::SystemInstruction),
@@ -165,7 +166,7 @@ fn fork_subagent_enforces_attenuation_permissions_and_handover_safety() {
     ok_handover.handover_units = vec![trusted_handover];
     let child_h = fork_subagent(&parent, &ok_handover).unwrap();
     let unit = child_h.units.iter().find(|u| u.id == "note").unwrap();
-    assert_eq!(unit.authority, AuthorityTier::MissionSpec);
+    assert_eq!(unit.authority, AuthorityTier::UserInput);
     assert!(unit.label.provenance >= ProvenanceOrigin::SenderSupplied);
 }
 

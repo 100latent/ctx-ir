@@ -41,7 +41,10 @@ pub fn is_replayable(role: &TurnPartRole, atom: &ContentAtom, target: ProviderTa
         return false;
     }
     match target {
-        ProviderTarget::Anthropic => true,
+        ProviderTarget::Anthropic if !redacted => signature.as_ref().is_some_and(|s| !s.is_empty()),
+        ProviderTarget::Anthropic => {
+            matches!(atom, ContentAtom::Text(s) if !s.is_empty())
+        }
         ProviderTarget::OpenAI => false,
         ProviderTarget::OpenAiResponses | ProviderTarget::Gemini if !redacted => {
             signature.as_ref().is_some_and(|s| !s.is_empty())
@@ -81,10 +84,38 @@ pub(crate) fn bound_state(role: &TurnPartRole) -> Option<&str> {
     }
 }
 
+/// Like [`bound_state`], but only matches when the reasoning originated from `target`.
+#[allow(dead_code)]
+pub(crate) fn bound_state_for(role: &TurnPartRole, target: ProviderTarget) -> Option<&str> {
+    match role {
+        TurnPartRole::AssistantReasoning {
+            origin,
+            signature: Some(s),
+            redacted: false,
+        } if *origin == target
+            && matches!(
+                origin,
+                ProviderTarget::Gemini | ProviderTarget::OpenAiResponses
+            )
+            && !s.is_empty() =>
+        {
+            Some(s)
+        }
+        _ => None,
+    }
+}
+
 /// A Responses reasoning item that can be sent back without relying on state stored at
 /// OpenAI: only the encrypted content makes it self-contained.
 pub(crate) fn is_encrypted_reasoning_item(item: &Value) -> bool {
-    item["type"] == "reasoning"
+    item.as_object().is_some_and(|m| {
+        m.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "id" | "type" | "summary" | "encrypted_content" | "content" | "status"
+            )
+        })
+    }) && item["type"] == "reasoning"
         && item["encrypted_content"]
             .as_str()
             .is_some_and(|s| !s.is_empty())

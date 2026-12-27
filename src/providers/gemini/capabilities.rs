@@ -11,7 +11,7 @@ pub(crate) fn capabilities(model: &str) -> TargetCapabilities {
         max_cache_breakpoints: 0,
         reserved_tail_breakpoints: 0,
         cache_lookback_blocks: 0,
-        min_cacheable_tokens: if model.contains("2.5") || model.contains("2-5") {
+        min_cacheable_tokens: if gemini_version(model) == Some((2, 5)) {
             2_048
         } else {
             4_096
@@ -21,13 +21,41 @@ pub(crate) fn capabilities(model: &str) -> TargetCapabilities {
         thinking: ThinkingMode::GenerationConfig,
         effort_levels: effort_levels(model),
         // Gemini 3 and later always think, and so does 2.5 Pro.
-        can_disable_reasoning: takes_budget_only(model) && !model.contains("pro"),
+        can_disable_reasoning: takes_budget_only(model) && !has_token(model, "pro"),
     }
+}
+
+fn base_name(model: &str) -> &str {
+    model.rsplit('/').next().unwrap_or(model)
+}
+
+/// Parses the `(major, minor)` version following `gemini-` in the model's base name.
+fn gemini_version(model: &str) -> Option<(u32, u32)> {
+    let base = base_name(model);
+    let (_, v) = base.rsplit_once("gemini-")?;
+    let mut parts = v.split(['-', '.', '@', ':']);
+    let major_str = parts.next()?;
+    if major_str.is_empty() || !major_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let major = major_str.parse::<u32>().ok()?;
+    let minor = parts
+        .next()
+        .filter(|s| !s.is_empty() && s.len() <= 2 && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor))
+}
+
+fn has_token(model: &str, token: &str) -> bool {
+    base_name(model)
+        .split(['-', '.', '@', ':', '_'])
+        .any(|t| t == token)
 }
 
 /// Gemini 2.5 and earlier take a thinking budget and no level.
 fn takes_budget_only(model: &str) -> bool {
-    model.contains("gemini-2") || model.contains("gemini-1")
+    gemini_version(model).is_some_and(|(major, _)| major < 3)
 }
 
 /// Thinking levels by model (checked 2026-12-23).
@@ -35,9 +63,9 @@ fn effort_levels(model: &str) -> Vec<ReasoningEffort> {
     use ReasoningEffort::{High, Low, Medium, Minimal};
     if takes_budget_only(model) {
         vec![]
-    } else if model.contains("gemini-3-pro") {
+    } else if gemini_version(model) == Some((3, 0)) && has_token(model, "pro") {
         vec![Low, High]
-    } else if model.contains("flash") && !model.contains("3.8") {
+    } else if has_token(model, "flash") && gemini_version(model) != Some((3, 8)) {
         vec![Minimal, Low, Medium, High]
     } else {
         vec![Low, Medium, High]

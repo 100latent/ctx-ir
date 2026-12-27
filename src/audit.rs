@@ -240,11 +240,33 @@ pub fn verify_independent_audit(
     crate::l0::validate_policy(&manifest.policy).map_err(|_| AuditError::PolicyMismatch)?;
     crate::ifc::check_attempt_taint(&manifest.policy, &manifest.attempt_taint)
         .map_err(|_| AuditError::AttemptTaintMismatch)?;
+    crate::ifc::check_attempt_taint(&manifest.policy, &manifest.layout_attempt_taint)
+        .map_err(|_| AuditError::AttemptTaintMismatch)?;
+    let norm_layout_taint = manifest.layout_attempt_taint.normalized();
+    let norm_attempt_taint = manifest.attempt_taint.normalized();
+    if norm_layout_taint.join(&norm_attempt_taint) != norm_layout_taint {
+        return Err(AuditError::AttemptTaintMismatch);
+    }
     if manifest.envelope.provider != manifest.provider {
         return Err(AuditError::Lens(L3Error::ValidationFailed(
             "manifest.envelope.provider != manifest.provider".into(),
         )));
     }
+    if manifest.envelope.model_id != manifest.model_id {
+        return Err(AuditError::Lens(L3Error::ValidationFailed(
+            "manifest.envelope.model_id != manifest.model_id".into(),
+        )));
+    }
+
+    if forwarded_wire_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Err(AuditError::NonCanonicalWireEncoding);
+    }
+    let wire_val: serde_json::Value = serde_json::from_slice(forwarded_wire_bytes)
+        .map_err(|_| AuditError::NonCanonicalWireEncoding)?;
+    if !wire_val.is_object() {
+        return Err(AuditError::NonCanonicalWireEncoding);
+    }
+    let known_wire_tools = collect_known_wire_tools(&wire_val);
 
     let actual_digest = sha256_hex(forwarded_wire_bytes);
     if actual_digest != manifest.whole_request_digest {
@@ -276,13 +298,28 @@ pub fn verify_independent_audit(
 
     let mut recomputed_taint = SecurityLabel::bottom();
     let mut rebuilt_key_index: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for span in &lifted.spans {
+    for (span, decoded) in lifted.spans.iter().zip(&lifted.decoded_segments) {
         if span.origin != span.security_label.provenance {
             return Err(AuditError::WireTrustBoundaryViolation {
                 slot_index: span.slot_index,
                 producer_ref: span.producer_ref.clone(),
                 origin: span.origin,
             });
+        }
+        let norm_label = span.security_label.normalized();
+        let mut sorted_keys = span.content_key_ids.clone();
+        sorted_keys.sort();
+        sorted_keys.dedup();
+        if sorted_keys != norm_label.content_key_ids {
+            return Err(AuditError::AttemptTaintMismatch);
+        }
+        if span.origin != ProvenanceOrigin::TrustedDeterministic
+            && manifest
+                .policy
+                .redaction_for(span.security_label.provenance)
+                .is_some()
+        {
+            verify_redacted_slot(span, decoded, &known_wire_tools)?;
         }
         recomputed_taint = recomputed_taint.join(&span.security_label);
         for key in &span.content_key_ids {
@@ -296,13 +333,11 @@ pub fn verify_independent_audit(
         indices.sort_unstable();
         indices.dedup();
     }
-    if recomputed_taint != manifest.attempt_taint.normalized()
-        || rebuilt_key_index != manifest.key_slot_index
-    {
+    if recomputed_taint != norm_attempt_taint || rebuilt_key_index != manifest.key_slot_index {
         return Err(AuditError::AttemptTaintMismatch);
     }
 
-    let trusted_ranges = find_system_boundary_ranges(manifest.provider, forwarded_wire_bytes);
+    let trusted_ranges = find_system_boundary_ranges(manifest.provider, forwarded_wire_bytes)?;
     let mut system_boundary_slot_count = 0usize;
     for span in &lifted.spans {
         // Use interval overlap (not just containment) to catch boundary-straddling slots.
@@ -632,12 +667,32 @@ fn verify_shredded_audit_internal(
             SlotState::Tombstoned {
                 expected_decoded_digest,
                 erased_key_ids,
-                ..
+                reason,
             } => {
-                if let Some(ref req) = expected_tombstoned {
-                    if !req.contains(&idx) {
+                if let Some(plan) = authorized_plan {
+                    if let Some(ref req) = expected_tombstoned {
+                        if !req.contains(&idx) {
+                            return Err(AuditError::InvalidErasurePlan(format!(
+                                "slot {idx} was tombstoned without authorization from erasure plan"
+                            )));
+                        }
+                    }
+                    let mut expected_keys: Vec<String> = env_slot
+                        .content_key_ids
+                        .iter()
+                        .filter(|k| plan.affected_key_ids.contains(*k))
+                        .cloned()
+                        .collect();
+                    expected_keys.sort();
+                    expected_keys.dedup();
+                    if erased_key_ids != &expected_keys {
                         return Err(AuditError::InvalidErasurePlan(format!(
-                            "slot {idx} was tombstoned without authorization from erasure plan"
+                            "tombstone slot {idx} erased_key_ids do not match plan intersection"
+                        )));
+                    }
+                    if reason != &plan.reason {
+                        return Err(AuditError::InvalidErasurePlan(format!(
+                            "tombstone slot {idx} reason does not match authorized plan"
                         )));
                     }
                 }
@@ -692,6 +747,175 @@ fn verify_shredded_audit_internal(
     })
 }
 
+fn is_opaque_handle(s: &str) -> bool {
+    s.len() == 34 && s.starts_with("h-") && s[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn unescape_xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        if let Some(after) = tail.strip_prefix("&lt;") {
+            out.push('<');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("&gt;") {
+            out.push('>');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("&amp;") {
+            out.push('&');
+            rest = after;
+        } else {
+            out.push('&');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn unwrap_redacted_retrieved_data(s: &str) -> Option<&str> {
+    let rest = s.strip_prefix("<retrieved-data id=\"")?;
+    let (id, after_id) = rest.split_once("\" provenance=\"")?;
+    if !is_opaque_handle(id) {
+        return None;
+    }
+    let (_prov, after_prov) = after_id.split_once("\">")?;
+    after_prov.strip_suffix("</retrieved-data>")
+}
+
+fn is_redacted_wire_value(val: &serde_json::Value) -> bool {
+    if crate::ifc::is_redacted_json(val) {
+        return true;
+    }
+    let Some(map) = val.as_object() else {
+        return false;
+    };
+    // Redacted DigestOnlyRef projection
+    if map.len() == 3
+        && map.get("byte_len").is_some_and(serde_json::Value::is_u64)
+        && map
+            .get("digest_sha256")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(is_hex64)
+        && map.get("summary_hint") == Some(&serde_json::Value::Null)
+    {
+        return true;
+    }
+    // Redacted FactBlock projection
+    let valid_fact_keys = map.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "fact_id" | "metadata" | "standing_score_bp" | "statement" | "status"
+        )
+    });
+    if valid_fact_keys
+        && map
+            .get("fact_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(is_opaque_handle)
+        && map
+            .get("statement")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| s.strip_prefix("[REDACTED: "))
+            .and_then(|s| s.strip_suffix(']'))
+            .is_some_and(is_opaque_handle)
+        && map
+            .get("metadata")
+            .is_some_and(crate::ifc::is_redacted_json)
+        && map.get("status").is_some_and(serde_json::Value::is_string)
+        && map
+            .get("standing_score_bp")
+            .map_or(true, |v| v.is_null() || v.is_u64())
+    {
+        return true;
+    }
+    false
+}
+
+fn collect_known_wire_tools(wire_val: &serde_json::Value) -> BTreeSet<String> {
+    let mut tools = BTreeSet::new();
+    let Some(arr) = wire_val.get("tools").and_then(serde_json::Value::as_array) else {
+        return tools;
+    };
+    for entry in arr {
+        if let Some(name) = entry.get("name").and_then(serde_json::Value::as_str) {
+            tools.insert(name.to_string());
+        }
+        if let Some(name) = entry
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(serde_json::Value::as_str)
+        {
+            tools.insert(name.to_string());
+        }
+        if let Some(decls) = entry
+            .get("functionDeclarations")
+            .and_then(serde_json::Value::as_array)
+        {
+            for d in decls {
+                if let Some(name) = d.get("name").and_then(serde_json::Value::as_str) {
+                    tools.insert(name.to_string());
+                }
+            }
+        }
+    }
+    tools
+}
+
+fn verify_redacted_slot(
+    span: &SegmentSpan,
+    decoded: &[u8],
+    known_wire_tools: &BTreeSet<String>,
+) -> Result<(), AuditError> {
+    let violation = || AuditError::WireTrustBoundaryViolation {
+        slot_index: span.slot_index,
+        producer_ref: span.producer_ref.clone(),
+        origin: span.origin,
+    };
+    match span.encoding {
+        SlotEncoding::RawJson => {
+            let val: serde_json::Value = serde_json::from_slice(decoded).map_err(|_| violation())?;
+            if !is_redacted_wire_value(&val) {
+                return Err(violation());
+            }
+        }
+        SlotEncoding::JsonString => {
+            let text = std::str::from_utf8(decoded).map_err(|_| violation())?;
+            if span.producer_ref.ends_with(":call_id")
+                || span.producer_ref.ends_with(":tool_use_id")
+                || span.producer_ref.ends_with(":tool_call_id")
+            {
+                if !is_opaque_handle(text) {
+                    return Err(violation());
+                }
+                return Ok(());
+            }
+            if span.producer_ref.ends_with(":tool_name") {
+                if !is_opaque_handle(text) && !known_wire_tools.contains(text) {
+                    return Err(violation());
+                }
+                return Ok(());
+            }
+            let inner = if let Some(wrapped_body) = unwrap_redacted_retrieved_data(text) {
+                unescape_xml_text(wrapped_body)
+            } else {
+                text.to_string()
+            };
+            let val: serde_json::Value = serde_json::from_str(&inner).map_err(|_| violation())?;
+            if !is_redacted_wire_value(&val) {
+                return Err(violation());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Scans a JSON value starting at `start` and returns the exclusive end byte offset.
 fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start;
@@ -706,7 +930,12 @@ fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
             i += 1;
             while i < bytes.len() {
                 match bytes[i] {
-                    b'\\' => i += 2,
+                    b'\\' => {
+                        if i + 1 >= bytes.len() {
+                            return None;
+                        }
+                        i += 2;
+                    }
                     b'"' => return Some(i + 1),
                     _ => i += 1,
                 }
@@ -732,6 +961,9 @@ fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
                         b'"' => in_str = true,
                         b'{' | b'[' => depth += 1,
                         b'}' | b']' => {
+                            if depth == 0 {
+                                return None;
+                            }
                             depth -= 1;
                             if depth == 0 {
                                 return Some(i + 1);
@@ -745,52 +977,72 @@ fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
             None
         }
         _ => {
+            let token_start = i;
             while i < bytes.len()
                 && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
             {
                 i += 1;
             }
-            Some(i)
+            (i > token_start).then_some(i)
         }
     }
 }
 
 /// Returns ALL top-level occurrences of `target_key` (defeating duplicate-key bypasses).
-fn find_all_top_level_key_spans(bytes: &[u8], target_key: &str) -> Vec<(usize, usize)> {
+/// Fails closed on malformed object syntax or trailing garbage.
+fn find_all_top_level_key_spans(
+    bytes: &[u8],
+    target_key: &str,
+) -> Result<Vec<(usize, usize)>, AuditError> {
     let mut spans = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
     if bytes.get(i) != Some(&b'{') {
-        return spans;
+        return Err(AuditError::NonCanonicalWireEncoding);
     }
     i += 1;
-    while i < bytes.len() {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'}') {
+        i += 1;
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if bytes.get(i) == Some(&b'}') {
-            break;
+        return if i == bytes.len() {
+            Ok(spans)
+        } else {
+            Err(AuditError::NonCanonicalWireEncoding)
+        };
+    }
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
         }
         if bytes.get(i) != Some(&b'"') {
-            break;
+            return Err(AuditError::NonCanonicalWireEncoding);
         }
         let key_start = i;
-        let Some(key_end) = skip_json_value(bytes, key_start) else {
-            break;
-        };
-        let Ok(key_str) = serde_json::from_slice::<String>(&bytes[key_start..key_end]) else {
-            break;
-        };
+        let key_end =
+            skip_json_value(bytes, key_start).ok_or(AuditError::NonCanonicalWireEncoding)?;
+        let key_str = serde_json::from_slice::<String>(&bytes[key_start..key_end])
+            .map_err(|_| AuditError::NonCanonicalWireEncoding)?;
         i = key_end;
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b':') {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b':') {
+            return Err(AuditError::NonCanonicalWireEncoding);
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         let val_start = i;
-        let Some(val_end) = skip_json_value(bytes, val_start) else {
-            break;
-        };
+        let val_end =
+            skip_json_value(bytes, val_start).ok_or(AuditError::NonCanonicalWireEncoding)?;
         if key_str == target_key {
             spans.push((val_start, val_end));
         }
@@ -798,61 +1050,99 @@ fn find_all_top_level_key_spans(bytes: &[u8], target_key: &str) -> Vec<(usize, u
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if bytes.get(i) == Some(&b',') {
-            i += 1;
+        match bytes.get(i) {
+            Some(b',') => {
+                i += 1;
+            }
+            Some(b'}') => {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                return if i == bytes.len() {
+                    Ok(spans)
+                } else {
+                    Err(AuditError::NonCanonicalWireEncoding)
+                };
+            }
+            _ => return Err(AuditError::NonCanonicalWireEncoding),
         }
     }
-    spans
 }
 
-fn find_developer_message_ranges(bytes: &[u8], array_key: &str) -> Vec<(usize, usize)> {
+fn find_developer_message_ranges(
+    bytes: &[u8],
+    array_key: &str,
+) -> Result<Vec<(usize, usize)>, AuditError> {
     let mut out = Vec::new();
-    for (arr_start, arr_end) in find_all_top_level_key_spans(bytes, array_key) {
+    for (arr_start, arr_end) in find_all_top_level_key_spans(bytes, array_key)? {
         if bytes.get(arr_start) != Some(&b'[') {
             continue;
         }
         let mut i = arr_start + 1;
+        while i < arr_end && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < arr_end && bytes[i] == b']' {
+            continue;
+        }
         while i < arr_end {
-            while i < arr_end && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            while i < arr_end && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            if i >= arr_end || bytes[i] == b']' {
-                break;
-            }
             let elem_start = i;
-            let Some(elem_end) = skip_json_value(bytes, elem_start) else {
-                break;
-            };
+            let elem_end =
+                skip_json_value(bytes, elem_start).ok_or(AuditError::NonCanonicalWireEncoding)?;
+            if elem_end > arr_end {
+                return Err(AuditError::NonCanonicalWireEncoding);
+            }
             // Scan ALL top-level `role` occurrences inside the element object to defeat
             // duplicate-key JSON collapsing (`serde_json::from_slice` keeps only the last key).
             let elem_bytes = &bytes[elem_start..elem_end];
-            let has_trusted_role = find_all_top_level_key_spans(elem_bytes, "role")
-                .into_iter()
-                .any(|(rs, re)| {
-                    serde_json::from_slice::<String>(&elem_bytes[rs..re])
-                        .is_ok_and(|role| role == "developer" || role == "system")
-                });
-            if has_trusted_role {
-                out.push((elem_start, elem_end));
+            if elem_bytes.first() == Some(&b'{') {
+                let has_trusted_role = find_all_top_level_key_spans(elem_bytes, "role")?
+                    .into_iter()
+                    .any(|(rs, re)| {
+                        serde_json::from_slice::<String>(&elem_bytes[rs..re])
+                            .is_ok_and(|role| role == "developer" || role == "system")
+                    });
+                if has_trusted_role {
+                    out.push((elem_start, elem_end));
+                }
             }
             i = elem_end;
+            while i < arr_end && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            match bytes.get(i) {
+                Some(b',') => i += 1,
+                Some(b']') => break,
+                _ => return Err(AuditError::NonCanonicalWireEncoding),
+            }
         }
     }
-    out
+    Ok(out)
 }
 
-fn find_system_boundary_ranges(provider: ProviderTarget, bytes: &[u8]) -> Vec<(usize, usize)> {
+fn find_system_boundary_ranges(
+    provider: ProviderTarget,
+    bytes: &[u8],
+) -> Result<Vec<(usize, usize)>, AuditError> {
     let mut ranges = match provider {
-        ProviderTarget::Anthropic => find_all_top_level_key_spans(bytes, "system"),
-        ProviderTarget::Gemini => find_all_top_level_key_spans(bytes, "systemInstruction"),
-        ProviderTarget::OpenAI => find_developer_message_ranges(bytes, "messages"),
+        ProviderTarget::Anthropic => find_all_top_level_key_spans(bytes, "system")?,
+        ProviderTarget::Gemini => {
+            let mut r = find_all_top_level_key_spans(bytes, "systemInstruction")?;
+            r.extend(find_all_top_level_key_spans(bytes, "system_instruction")?);
+            r
+        }
+        ProviderTarget::OpenAI => find_developer_message_ranges(bytes, "messages")?,
         ProviderTarget::OpenAiResponses => {
-            let mut r = find_developer_message_ranges(bytes, "input");
-            r.extend(find_all_top_level_key_spans(bytes, "instructions"));
+            let mut r = find_developer_message_ranges(bytes, "input")?;
+            r.extend(find_all_top_level_key_spans(bytes, "instructions")?);
             r
         }
     };
     // Zone 0 (`tools`) is also strictly TrustedDeterministic across every provider.
-    ranges.extend(find_all_top_level_key_spans(bytes, "tools"));
-    ranges
+    ranges.extend(find_all_top_level_key_spans(bytes, "tools")?);
+    Ok(ranges)
 }

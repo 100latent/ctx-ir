@@ -30,10 +30,27 @@ fn gemini_file_media(
     uri: &str,
     mime: Option<&str>,
 ) -> Result<ContentAtom, ImportError> {
-    if mime.is_some_and(|m| m.eq_ignore_ascii_case("application/pdf")) {
-        ContentAtom::pdf_url(uri, None).map_err(|e| malformed(path, e.to_string()))
-    } else {
-        image_from_url(path, uri)
+    match mime {
+        Some(m) if m.eq_ignore_ascii_case("application/pdf") => {
+            ContentAtom::pdf_url(uri, None).map_err(|e| malformed(path, e.to_string()))
+        }
+        Some(m) if m.to_ascii_lowercase().starts_with("image/") => {
+            let m_lower = m.to_ascii_lowercase();
+            ContentAtom::image_url(uri, Some(&m_lower), None).map_err(|e| match e {
+                crate::media::MediaError::UnsupportedMimeType(kind) => {
+                    ImportError::UnsupportedContent {
+                        path: path.to_string(),
+                        kind,
+                    }
+                }
+                other => malformed(path, other.to_string()),
+            })
+        }
+        Some(other) => Err(ImportError::UnsupportedContent {
+            path: path.to_string(),
+            kind: other.to_string(),
+        }),
+        None => image_from_url(path, uri),
     }
 }
 
@@ -46,17 +63,19 @@ pub fn import_gemini_contents(
         .as_array()
         .ok_or_else(|| malformed("contents", "expected an array"))?;
     let mut system = Vec::new();
-    if let Some(sys) = system_instruction {
-        if let Some(parts) = sys.get("parts").and_then(Value::as_array) {
-            for (i, p) in parts.iter().enumerate() {
-                if let Some(t) = p.get("text").and_then(Value::as_str) {
-                    system.push(t.to_string());
-                } else {
-                    return Err(ImportError::UnsupportedContent {
-                        path: format!("systemInstruction.parts[{i}]"),
-                        kind: "non-text systemInstruction part".into(),
-                    });
-                }
+    if let Some(sys) = system_instruction.filter(|v| !v.is_null()) {
+        let parts = sys
+            .get("parts")
+            .and_then(Value::as_array)
+            .ok_or_else(|| malformed("systemInstruction.parts", "expected an array"))?;
+        for (i, p) in parts.iter().enumerate() {
+            if let Some(t) = p.get("text").and_then(Value::as_str) {
+                system.push(t.to_string());
+            } else {
+                return Err(ImportError::UnsupportedContent {
+                    path: format!("systemInstruction.parts[{i}]"),
+                    kind: "non-text systemInstruction part".into(),
+                });
             }
         }
     }
@@ -74,8 +93,10 @@ pub fn import_gemini_contents(
             .ok_or_else(|| malformed(&format!("{path}.parts"), "expected an array"))?;
 
         if role == "user" {
-            let has_non_func = parts.iter().any(|p| p.get("functionResponse").is_none());
-            if has_non_func {
+            let opens_with_result = parts
+                .first()
+                .is_some_and(|p| p.get("functionResponse").is_some());
+            if !opens_with_result {
                 g.start_turn();
             }
         } else if role != "model" {
@@ -87,9 +108,10 @@ pub fn import_gemini_contents(
 
         for (pi, part) in parts.iter().enumerate() {
             let ppath = format!("{path}.parts[{pi}]");
-            let sig = part
-                .get("thoughtSignature")
-                .and_then(Value::as_str)
+            let sig = ["thoughtSignature", "thought_signature"]
+                .iter()
+                .find_map(|k| part[*k].as_str())
+                .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let is_thought = part
                 .get("thought")
@@ -97,20 +119,33 @@ pub fn import_gemini_contents(
                 .unwrap_or(false);
 
             if is_thought {
-                let text = part
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                if role != "model" {
+                    return Err(malformed(
+                        &ppath,
+                        "thought part is only valid for role `model`",
+                    ));
+                }
+                let text = match part.get("text") {
+                    None | Some(Value::Null) => String::new(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(_) => {
+                        return Err(malformed(&format!("{ppath}.text"), "expected a string"))
+                    }
+                };
                 if let Some(s) = sig {
+                    let item = serde_json::json!({
+                        "text": text,
+                        "thought": true,
+                        "thoughtSignature": s,
+                    });
                     g.push(
                         TurnPartRole::AssistantReasoning {
                             origin: ProviderTarget::Gemini,
-                            redacted: false,
-                            signature: Some(s),
+                            redacted: true,
+                            signature: None,
                         },
                         labels.assistant.clone(),
-                        text.into(),
+                        ContentAtom::TypedJson(item),
                     );
                 } else if !text.is_empty() {
                     g.push(
@@ -127,6 +162,12 @@ pub fn import_gemini_contents(
             }
 
             if let Some(fc) = part.get("functionCall") {
+                if role != "model" {
+                    return Err(malformed(
+                        &ppath,
+                        "functionCall part is only valid for role `model`",
+                    ));
+                }
                 if let Some(s) = sig {
                     g.push(
                         TurnPartRole::AssistantReasoning {
@@ -142,15 +183,22 @@ pub fn import_gemini_contents(
                 let id = fc
                     .get("id")
                     .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| {
                         call_seq += 1;
                         format!("gemini-call-{call_seq}")
                     });
-                let args = fc
-                    .get("args")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({}));
+                let args = match fc.get("args") {
+                    None | Some(Value::Null) => serde_json::json!({}),
+                    Some(v @ Value::Object(_)) => v.clone(),
+                    Some(_) => {
+                        return Err(malformed(
+                            &format!("{ppath}.functionCall.args"),
+                            "expected a JSON object",
+                        ))
+                    }
+                };
                 pending_by_name
                     .entry(name.clone())
                     .or_default()
@@ -160,26 +208,71 @@ pub fn import_gemini_contents(
             }
 
             if let Some(fr) = part.get("functionResponse") {
+                if role != "user" {
+                    return Err(malformed(
+                        &ppath,
+                        "functionResponse part is only valid for role `user`",
+                    ));
+                }
                 let name = text_of(&fr["name"], &format!("{ppath}.functionResponse.name"))?;
-                let id = fr
+                let explicit_id = fr
                     .get("id")
                     .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| pending_by_name.get_mut(&name).and_then(VecDeque::pop_front))
-                    .ok_or_else(|| ImportError::UnknownToolCall {
-                        path: ppath.clone(),
-                        call_id: name.clone(),
-                    })?;
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let id = if let Some(eid) = explicit_id {
+                    if let Some(q) = pending_by_name.get_mut(&name) {
+                        if let Some(pos) = q.iter().position(|x| x == &eid) {
+                            q.remove(pos);
+                        }
+                    }
+                    eid
+                } else {
+                    pending_by_name
+                        .get_mut(&name)
+                        .and_then(VecDeque::pop_front)
+                        .ok_or_else(|| ImportError::UnknownToolCall {
+                            path: ppath.clone(),
+                            call_id: name.clone(),
+                        })?
+                };
                 let resp = fr.get("response").unwrap_or(&Value::Null);
                 let is_error = resp
                     .get("is_error")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let atom = if let Some(media_part) = fr
-                    .get("parts")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                {
+                let fr_part = match fr.get("parts") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Array(arr)) if arr.is_empty() => None,
+                    Some(Value::Array(arr)) if arr.len() == 1 => Some(&arr[0]),
+                    Some(Value::Array(_)) => {
+                        return Err(ImportError::UnsupportedContent {
+                            path: format!("{ppath}.functionResponse.parts"),
+                            kind: "multiple parts in functionResponse".into(),
+                        })
+                    }
+                    Some(_) => {
+                        return Err(malformed(
+                            &format!("{ppath}.functionResponse.parts"),
+                            "expected an array",
+                        ))
+                    }
+                };
+                let atom = if let Some(media_part) = fr_part {
+                    let is_wrapper = match resp.get("content") {
+                        None | Some(Value::Null) => true,
+                        Some(Value::String(s)) => {
+                            s.starts_with("<retrieved-data ") && s.ends_with("</retrieved-data>")
+                        }
+                        Some(_) => false,
+                    };
+                    if !is_wrapper {
+                        return Err(ImportError::UnsupportedContent {
+                            path: format!("{ppath}.functionResponse"),
+                            kind: "mixed response.content and media parts in functionResponse"
+                                .into(),
+                        });
+                    }
                     if let Some(inline) = media_part.get("inlineData") {
                         let mime = text_of(
                             &inline["mimeType"],
@@ -198,11 +291,10 @@ pub fn import_gemini_contents(
                         let mime = file.get("mimeType").and_then(Value::as_str);
                         gemini_file_media(&ppath, &uri, mime)?
                     } else {
-                        match resp.get("content") {
-                            Some(Value::String(s)) => ContentAtom::Text(s.clone()),
-                            Some(other) => ContentAtom::TypedJson(other.clone()),
-                            None => ContentAtom::TypedJson(resp.clone()),
-                        }
+                        return Err(ImportError::UnsupportedContent {
+                            path: format!("{ppath}.functionResponse.parts[0]"),
+                            kind: "unsupported functionResponse part".into(),
+                        });
                     }
                 } else {
                     match resp.get("content") {
@@ -216,6 +308,12 @@ pub fn import_gemini_contents(
             }
 
             if let Some(inline) = part.get("inlineData") {
+                if role != "user" {
+                    return Err(malformed(
+                        &ppath,
+                        "inlineData part is only valid for role `user`",
+                    ));
+                }
                 let mime = text_of(&inline["mimeType"], &format!("{ppath}.inlineData.mimeType"))?;
                 let data = text_of(&inline["data"], &format!("{ppath}.inlineData.data"))?;
                 let atom = gemini_inline_media(&ppath, &mime, &data)?;
@@ -224,6 +322,12 @@ pub fn import_gemini_contents(
             }
 
             if let Some(file) = part.get("fileData") {
+                if role != "user" {
+                    return Err(malformed(
+                        &ppath,
+                        "fileData part is only valid for role `user`",
+                    ));
+                }
                 let uri = text_of(&file["fileUri"], &format!("{ppath}.fileData.fileUri"))?;
                 let mime = file.get("mimeType").and_then(Value::as_str);
                 let atom = gemini_file_media(&ppath, &uri, mime)?;
@@ -234,6 +338,22 @@ pub fn import_gemini_contents(
             if let Some(t) = part.get("text").and_then(Value::as_str) {
                 if role == "model" {
                     if let Some(s) = sig {
+                        if t.is_empty() {
+                            let item = serde_json::json!({
+                                "text": "",
+                                "thoughtSignature": s,
+                            });
+                            g.push(
+                                TurnPartRole::AssistantReasoning {
+                                    origin: ProviderTarget::Gemini,
+                                    redacted: true,
+                                    signature: None,
+                                },
+                                labels.assistant.clone(),
+                                ContentAtom::TypedJson(item),
+                            );
+                            continue;
+                        }
                         g.push(
                             TurnPartRole::AssistantReasoning {
                                 origin: ProviderTarget::Gemini,
