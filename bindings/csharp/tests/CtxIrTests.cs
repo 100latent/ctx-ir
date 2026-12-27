@@ -301,4 +301,52 @@ public class CtxIrTests
         Fails(ErrorKind.Stale, Agent(now).Playbook("p", "x").ReadFrom("kb", "v1").Compile);
         Fails(ErrorKind.Input, new ContextBuilder(Provider.Anthropic, "claude-sonnet-5-5").ReadFrom("a", "1").Compile);
     }
+
+    [Fact]
+    public void NewWrappersAndImporters()
+    {
+        var compiled = new ContextBuilder(Provider.Anthropic, "claude-sonnet-5-5", new Settings
+        {
+            ContextProfile = "mcp_stable",
+            StructuredOutput = new
+            {
+                name = "ans",
+                schema = new { type = "object", properties = new { ok = new { type = "boolean" } } },
+                strict = true,
+            },
+        })
+            .System("sys", "Be concise.")
+            .Tool("zeta", "z", new { type = "object" }, strict: true)
+            .Tool("alpha", "a", new { type = "object" })
+            .AnthropicMessages([new { role = "user", content = "hi" }], system: "sys prompt")
+            .Compile();
+
+        using var doc = JsonDocument.Parse(compiled.Body);
+        var tools = doc.RootElement.GetProperty("tools");
+        Assert.Equal("alpha", tools[0].GetProperty("name").GetString());
+        Assert.Equal("zeta", tools[1].GetProperty("name").GetString());
+        Assert.True(tools[1].GetProperty("strict").GetBoolean());
+
+        Assert.Equal("NotNeeded", compiled.Layout.CompactionAdvice(null, 100).GetProperty("urgency").GetString());
+        Assert.True(compiled.Layout.MeasureTurn(new Turn().User("hello world")) > 0);
+        var child = compiled.Layout.ForkSubagent("child-1", new ForkSubagentOptions { ExtraCaveats = ["NoExternalContent"] });
+        Assert.Equal("child-1", child.GetProperty("execution_id").GetString());
+        var erased = compiled.Layout.Erase(keyIds: ["nonexistent"]);
+        Assert.Equal("nonexistent", erased.Report.GetProperty("erased_keys")[0].GetString());
+
+        var gem = new ContextBuilder(Provider.Gemini, "gemini-4-neon")
+            .System("sys", "Be concise.")
+            .GeminiContents([new { role = "user", parts = new[] { new { text = "hello" } } }])
+            .Compile();
+        var split = gem.Layout.GeminiCachedSplit("cachedContents/test", ttlSeconds: 600);
+        Assert.Contains("cachedContents/test", split.GenerateContentSuffix);
+
+        var resp = new ContextBuilder(Provider.OpenAiResponses, "gpt-6.2-sol")
+            .System("sys", "Be concise.")
+            .OpenAiResponsesMessages(
+                [new { role = "user", content = new[] { new { type = "input_text", text = "hi" } } }],
+                instructions: "be brief")
+            .Compile();
+        Assert.Contains("hi", resp.Body);
+    }
 }

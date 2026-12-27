@@ -464,3 +464,64 @@ def test_appended_turns_keep_their_sources():
 
     assert kind(agent(lineage=Lineage().current("p", "2")).playbook("p", "x").read_from("p", "1").compile) == "stale"
     assert kind(ContextBuilder("Anthropic", "claude-sonnet-5-5").read_from("a", "1").user("x").compile) == "input"
+
+
+def test_new_wrappers_and_importers():
+    # Strict tool + structured output + mcp_stable
+    compiled = (
+        ContextBuilder(
+            "Anthropic",
+            "claude-sonnet-5-5",
+            context_profile="mcp_stable",
+            structured_output={
+                "name": "ans",
+                "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+                "strict": True,
+            },
+        )
+        .system("sys", "Be concise.")
+        .tool("zeta", "z", {"type": "object"}, strict=True)
+        .tool("alpha", "a", {"type": "object"})
+        .anthropic_messages(
+            [{"role": "user", "content": "hi"}],
+            system="sys prompt",
+        )
+        .compile()
+    )
+    body = json.loads(compiled.body)
+    assert [t["name"] for t in body["tools"]] == ["alpha", "zeta"]
+    assert body["tools"][1]["strict"] is True
+    assert body["output_config"]["format"]["type"] == "json_schema"
+
+    # Layout operations: compaction_advice, measure_turn, fork_subagent, erase
+    advice = compiled.layout.compaction_advice({}, 100)
+    assert advice["urgency"] == "NotNeeded"
+    tokens = compiled.layout.measure_turn(Turn().user("hello world"))
+    assert tokens > 0
+    child = compiled.layout.fork_subagent("child-1", extra_caveats=["NoExternalContent"])
+    assert child["execution_id"] == "child-1"
+    erased = compiled.layout.erase(key_ids=["nonexistent"])
+    assert erased.report["erased_keys"] == ["nonexistent"]
+
+    # Gemini cached split + gemini_contents importer
+    gem = (
+        ContextBuilder("Gemini", "gemini-4-neon")
+        .system("sys", "Be concise.")
+        .gemini_contents([{"role": "user", "parts": [{"text": "hello"}]}])
+        .compile()
+    )
+    split = gem.layout.gemini_cached_split("cachedContents/test", ttl_seconds=600)
+    assert b"cachedContents/test" in split.generate_content_suffix
+    assert b"600s" in split.create_cached_content
+
+    # OpenAI Responses importer
+    resp = (
+        ContextBuilder("OpenAiResponses", "gpt-6.2-sol")
+        .system("sys", "Be concise.")
+        .openai_responses_messages(
+            [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            instructions="be brief",
+        )
+        .compile()
+    )
+    assert b"hi" in resp.body

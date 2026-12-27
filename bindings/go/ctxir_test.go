@@ -329,3 +329,68 @@ func TestConcurrentUse(t *testing.T) {
 	}
 	group.Wait()
 }
+
+func TestNewWrappersAndImporters(t *testing.T) {
+	c := New(Anthropic, "claude-sonnet-5-5", Settings{
+		ContextProfile: "mcp_stable",
+		StructuredOutput: obj{
+			"name":   "ans",
+			"schema": obj{"type": "object", "properties": obj{"ok": obj{"type": "boolean"}}},
+			"strict": true,
+		},
+	})
+	c.System("sys", "Be concise.")
+	c.ToolStrict("zeta", "z", obj{"type": "object"})
+	c.Tool("alpha", "a", obj{"type": "object"})
+	c.AnthropicMessages([]obj{{"role": "user", "content": "hi"}}, "sys prompt", nil)
+	compiled := must[*Compiled](t)(c.Compile())
+
+	var body struct {
+		Tools []struct {
+			Name   string `json:"name"`
+			Strict bool   `json:"strict"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(compiled.Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Tools) != 2 || body.Tools[0].Name != "alpha" || body.Tools[1].Name != "zeta" || !body.Tools[1].Strict {
+		t.Fatalf("unexpected tools: %+v", body.Tools)
+	}
+
+	if _, err := compiled.Layout.CompactionAdvice(nil, 100); err != nil {
+		t.Fatal(err)
+	}
+	turn := &Turn{}
+	turn.User("hello world")
+	if n := must[uint32](t)(compiled.Layout.MeasureTurn(turn)); n == 0 {
+		t.Fatal("expected non-zero turn tokens")
+	}
+	if _, err := compiled.Layout.ForkSubagent(ForkSubagentSpec{
+		ChildExecutionID: "child-1",
+		ExtraCaveats:     []string{"NoExternalContent"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := compiled.Layout.Erase([]string{"nonexistent"}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	g := New(Gemini, "gemini-4-neon", Settings{})
+	g.System("sys", "Be concise.")
+	g.GeminiContents([]obj{{"role": "user", "parts": []obj{{"text": "hello"}}}}, nil, nil)
+	gc := must[*Compiled](t)(g.Compile())
+	ttl := uint32(600)
+	split := must[*GeminiCachedSplit](t)(gc.Layout.GeminiCachedSplit("cachedContents/test", &ttl))
+	if !bytes.Contains(split.GenerateContentSuffix, []byte("cachedContents/test")) {
+		t.Fatalf("missing cachedContent in suffix: %s", split.GenerateContentSuffix)
+	}
+
+	r := New(OpenAIResponses, "gpt-6.2-sol", Settings{})
+	r.System("sys", "Be concise.")
+	r.OpenAIResponsesMessages([]obj{{"role": "user", "content": []obj{{"type": "input_text", "text": "hi"}}}}, "be brief", nil)
+	rc := must[*Compiled](t)(r.Compile())
+	if !bytes.Contains(rc.Body, []byte("hi")) {
+		t.Fatalf("missing message in responses body: %s", rc.Body)
+	}
+}

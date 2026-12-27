@@ -129,4 +129,22 @@ public abstract sealed class History<T extends History<T>> permits ContextBuilde
     public T openAiMessages(Object messages, Map<String, Label> toolLabels) {
         return add("openai_messages", "messages", messages, "tool_labels", toolLabels);
     }
+
+    /** Imports an OpenAI Responses API item list. {@code instructions} and {@code toolLabels} may be null. */
+    public T openAiResponsesMessages(Object items, Object instructions, Map<String, Label> toolLabels) {
+        return add(
+                "openai_responses_messages",
+                "items", items,
+                "instructions", instructions,
+                "tool_labels", toolLabels);
+    }
+
+    /** Imports a Gemini {@code contents} list. {@code systemInstruction} and {@code toolLabels} may be null. */
+    public T geminiContents(Object contents, Object systemInstruction, Map<String, Label> toolLabels) {
+        return add(
+                "gemini_contents",
+                "contents", contents,
+                "system_instruction", systemInstruction,
+                "tool_labels", toolLabels);
+    }
 }

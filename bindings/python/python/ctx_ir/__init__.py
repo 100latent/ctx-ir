@@ -36,8 +36,10 @@ __all__ = [
     "ContextBuilder",
     "CtxIrError",
     "Delta",
+    "EraseResult",
     "ErrorKind",
     "Fact",
+    "GeminiCachedSplit",
     "Image",
     "Layout",
     "Lineage",
@@ -294,6 +296,37 @@ class Turn:
         name."""
         return self._add("openai_messages", messages=messages, tool_labels=tool_labels or {})
 
+    def openai_responses_messages(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        instructions: str | None = None,
+        tool_labels: Mapping[str, Label] | None = None,
+    ) -> Self:
+        """Imports an OpenAI Responses API item list. ``tool_labels`` labels results by tool
+        name."""
+        return self._add(
+            "openai_responses_messages",
+            items=items,
+            instructions=instructions,
+            tool_labels=tool_labels or {},
+        )
+
+    def gemini_contents(
+        self,
+        contents: Sequence[Mapping[str, Any]],
+        *,
+        system_instruction: Mapping[str, Any] | str | None = None,
+        tool_labels: Mapping[str, Label] | None = None,
+    ) -> Self:
+        """Imports a Gemini ``contents`` list. ``tool_labels`` labels results by tool name."""
+        return self._add(
+            "gemini_contents",
+            contents=contents,
+            system_instruction=system_instruction,
+            tool_labels=tool_labels or {},
+        )
+
 
 class ContextBuilder(Turn):
     """Everything that could go into a request. Settings left out use the Rust defaults."""
@@ -317,11 +350,23 @@ class ContextBuilder(Turn):
         disclosure: Disclosure | None = None,
         instruction_role: Literal["Developer", "System"] | None = None,
         opening_turn: str | None = None,
-        context_profile: Literal["standard", "two_segment"] | Mapping[str, Any] | None = None,
+        context_profile: Literal["standard", "two_segment", "mcp_stable"]
+        | Mapping[str, Any]
+        | None = None,
         temperature: float | None = None,
         top_p: float | None = None,
         stop_sequences: Sequence[str] | None = None,
         extra_params: Mapping[str, Any] | None = None,
+        structured_output: Mapping[str, Any] | None = None,
+        tool_choice: str | Mapping[str, Any] | None = None,
+        parallel_tool_calls: bool | None = None,
+        include_encrypted_reasoning: bool | None = None,
+        reasoning_summary: Literal["Auto", "Concise", "Detailed"] | None = None,
+        include_thoughts: bool | None = None,
+        multimodal_tool_responses: bool | None = None,
+        capabilities: Mapping[str, Any] | None = None,
+        server_tools: Sequence[str | Mapping[str, Any]] | None = None,
+        max_disclosure: Mapping[str, Disclosure] | None = None,
         lineage: Lineage | None = None,
     ) -> None:
         """``irreversible_actions=True`` redacts web content. Set it for any run that can
@@ -357,6 +402,16 @@ class ContextBuilder(Turn):
             "top_p": top_p,
             "stop_sequences": stop_sequences,
             "extra_params": extra_params or {},
+            "structured_output": structured_output,
+            "tool_choice": tool_choice,
+            "parallel_tool_calls": parallel_tool_calls,
+            "include_encrypted_reasoning": include_encrypted_reasoning,
+            "reasoning_summary": reasoning_summary,
+            "include_thoughts": include_thoughts,
+            "multimodal_tool_responses": multimodal_tool_responses,
+            "capabilities": capabilities,
+            "server_tools": list(server_tools) if server_tools is not None else [],
+            "max_disclosure": dict(max_disclosure) if max_disclosure is not None else None,
             "lineage": lineage._ops if lineage else [],
         }
 
@@ -381,9 +436,23 @@ class ContextBuilder(Turn):
         """A fact your application has checked."""
         return self._unit("fact", id=id, statement=statement, status=status)
 
-    def tool(self, name: str, description: str, input_schema: Mapping[str, Any]) -> Self:
+    def tool(
+        self,
+        name: str,
+        description: str,
+        input_schema: Mapping[str, Any],
+        *,
+        strict: bool = False,
+    ) -> Self:
         """A tool definition, with a JSON Schema for its input."""
-        return self._unit("tool", name=name, description=description, input_schema=input_schema)
+        fields: dict[str, Any] = {
+            "name": name,
+            "description": description,
+            "input_schema": input_schema,
+        }
+        if strict:
+            fields["strict"] = True
+        return self._unit("tool", **fields)
 
     def memory(self, id: str, content: Content, priority: Priority = "P2Normal") -> Self:
         """Memory your application wrote. Dropped by priority when the budget is tight."""
@@ -669,8 +738,98 @@ class Layout:
         """The request for this layout again, for example after loading it."""
         return self._next("lower")
 
+    def compaction_advice(
+        self, settings: Mapping[str, Any], incoming_tokens: int
+    ) -> dict[str, Any]:
+        """Reports whether and how far to compact before appending ``incoming_tokens``."""
+        result: dict[str, Any] = _call(
+            "compaction_advice",
+            layout=self._json,
+            settings=dict(settings),
+            incoming_tokens=incoming_tokens,
+        )
+        return result
+
+    def fork_subagent(
+        self,
+        child_execution_id: str,
+        *,
+        allow_narrowed_tools: bool = False,
+        allowed_tool_names: Sequence[str] = (),
+        force_irreversible_actions: bool = False,
+        force_blind_evaluation: bool = False,
+        extra_caveats: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Spawns a privilege-attenuated child L0 input JSON object from this layout."""
+        result: dict[str, Any] = _call(
+            "fork_subagent",
+            layout=self._json,
+            child_execution_id=child_execution_id,
+            allow_narrowed_tools=allow_narrowed_tools,
+            allowed_tool_names=list(allowed_tool_names),
+            force_irreversible_actions=force_irreversible_actions,
+            force_blind_evaluation=force_blind_evaluation,
+            extra_caveats=list(extra_caveats),
+        )
+        return result
+
+    def gemini_cached_split(
+        self, cached_content_name: str, *, ttl_seconds: int | None = None
+    ) -> GeminiCachedSplit:
+        """Lowers a Gemini layout as an explicit ``cachedContents`` split."""
+        result = _call(
+            "gemini_cached_split",
+            layout=self._json,
+            cached_content_name=cached_content_name,
+            ttl_seconds=ttl_seconds,
+        )
+        return GeminiCachedSplit(
+            create_cached_content=result["create_cached_content"].encode("utf-8"),
+            generate_content_suffix=result["generate_content_suffix"].encode("utf-8"),
+            cached_prefix_digest=result["cached_prefix_digest"],
+            layout=Layout(result["layout"]),
+            receipt=result["receipt"],
+        )
+
+    def measure_turn(self, turn: Turn) -> int:
+        """Estimates the tokens for ``turn`` using this layout's oracle."""
+        result = _call("measure_turn", layout=self._json, ops=_ops(turn))
+        tokens: int = result["tokens"]
+        return tokens
+
+    def erase(
+        self, *, key_ids: Sequence[str] = (), subjects: Sequence[str] = ()
+    ) -> EraseResult:
+        """Transitively erases matching key IDs and subjects from this layout."""
+        result = _call(
+            "erase",
+            layout=self._json,
+            key_ids=list(key_ids),
+            subjects=list(subjects),
+        )
+        return EraseResult(layout=Layout(result["layout"]), report=result["report"])
+
     def _next(self, name: str, **arguments: Any) -> Compiled:
         return Compiled._from(_call(name, layout=self._json, **arguments))
+
+
+@dataclass(frozen=True)
+class GeminiCachedSplit:
+    """Result of :meth:`Layout.gemini_cached_split`."""
+
+    create_cached_content: bytes
+    generate_content_suffix: bytes
+    cached_prefix_digest: str
+    layout: Layout
+    receipt: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class EraseResult:
+    """Result of :meth:`Layout.erase`."""
+
+    layout: Layout
+    report: dict[str, Any]
 
 
 @dataclass(frozen=True)

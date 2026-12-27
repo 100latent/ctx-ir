@@ -193,7 +193,88 @@ public sealed record Layout(string Json)
     /// </summary>
     public Layout WithTokenScale(uint permille) =>
         new(Core.Call("set_token_scale", new() { ["layout"] = Json, ["token_scale"] = permille }).GetString()!);
+
+    /// <summary>Reports whether and how far to compact before appending <paramref name="incomingTokens"/>.</summary>
+    public JsonElement CompactionAdvice(object? settings, uint incomingTokens) =>
+        Core.Call("compaction_advice", new()
+        {
+            ["layout"] = Json,
+            ["settings"] = settings ?? new Dictionary<string, object?>(),
+            ["incoming_tokens"] = incomingTokens,
+        });
+
+    /// <summary>Spawns a privilege-attenuated child L0 input JSON object from this layout.</summary>
+    public JsonElement ForkSubagent(string childExecutionId, ForkSubagentOptions? options = null)
+    {
+        var opts = options ?? new ForkSubagentOptions();
+        return Core.Call("fork_subagent", new()
+        {
+            ["layout"] = Json,
+            ["child_execution_id"] = childExecutionId,
+            ["allow_narrowed_tools"] = opts.AllowNarrowedTools,
+            ["allowed_tool_names"] = opts.AllowedToolNames ?? [],
+            ["force_irreversible_actions"] = opts.ForceIrreversibleActions,
+            ["force_blind_evaluation"] = opts.ForceBlindEvaluation,
+            ["extra_caveats"] = opts.ExtraCaveats ?? [],
+        });
+    }
+
+    /// <summary>Lowers a Gemini layout as an explicit <c>cachedContents</c> split.</summary>
+    public GeminiCachedSplit GeminiCachedSplit(string cachedContentName, uint? ttlSeconds = null)
+    {
+        var args = new Dictionary<string, object?>
+        {
+            ["layout"] = Json,
+            ["cached_content_name"] = cachedContentName,
+        };
+        if (ttlSeconds is uint ttl) args["ttl_seconds"] = ttl;
+        var result = Core.Call("gemini_cached_split", args);
+        return new GeminiCachedSplit(
+            result.GetProperty("create_cached_content").GetString()!,
+            result.GetProperty("generate_content_suffix").GetString()!,
+            result.GetProperty("cached_prefix_digest").GetString()!,
+            new Layout(result.GetProperty("layout").GetString()!),
+            result.GetProperty("receipt"));
+    }
+
+    /// <summary>Estimates the tokens for <paramref name="turn"/> using this layout's oracle.</summary>
+    public uint MeasureTurn(Turn turn) =>
+        Core.Call("measure_turn", new() { ["layout"] = Json, ["ops"] = turn.Items })
+            .GetProperty("tokens").GetUInt32();
+
+    /// <summary>Transitively erases matching key IDs and subjects from this layout.</summary>
+    public EraseResult Erase(IEnumerable<string>? keyIds = null, IEnumerable<string>? subjects = null)
+    {
+        var result = Core.Call("erase", new()
+        {
+            ["layout"] = Json,
+            ["key_ids"] = (keyIds ?? []).ToList(),
+            ["subjects"] = (subjects ?? []).ToList(),
+        });
+        return new EraseResult(new Layout(result.GetProperty("layout").GetString()!), result.GetProperty("report"));
+    }
 }
+
+/// <summary>Options for <see cref="Layout.ForkSubagent"/>.</summary>
+public sealed record ForkSubagentOptions
+{
+    public bool AllowNarrowedTools { get; init; }
+    public IReadOnlyList<string>? AllowedToolNames { get; init; }
+    public bool ForceIrreversibleActions { get; init; }
+    public bool ForceBlindEvaluation { get; init; }
+    public IReadOnlyList<string>? ExtraCaveats { get; init; }
+}
+
+/// <summary>Result of <see cref="Layout.GeminiCachedSplit"/>.</summary>
+public sealed record GeminiCachedSplit(
+    string CreateCachedContent,
+    string GenerateContentSuffix,
+    string CachedPrefixDigest,
+    Layout Layout,
+    JsonElement Receipt);
+
+/// <summary>Result of <see cref="Layout.Erase"/>.</summary>
+public sealed record EraseResult(Layout Layout, JsonElement Report);
 
 /// <summary>What a prompt cache can still reuse.</summary>
 public sealed record CacheExplanation(

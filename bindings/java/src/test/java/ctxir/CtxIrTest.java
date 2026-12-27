@@ -344,4 +344,53 @@ class CtxIrTest {
                 .readFrom("p", "1")
                 .compile());
     }
+
+    @Test
+    void newWrappersAndImporters() throws Exception {
+        Compiled compiled = new ContextBuilder(Provider.ANTHROPIC, "claude-sonnet-5-5")
+                .contextProfile("mcp_stable")
+                .structuredOutput(Map.of(
+                        "name", "ans",
+                        "schema", Map.of("type", "object", "properties", Map.of("ok", Map.of("type", "boolean"))),
+                        "strict", true))
+                .system("sys", "Be concise.")
+                .toolStrict("zeta", "z", Map.of("type", "object"))
+                .tool("alpha", "a", Map.of("type", "object"))
+                .anthropicMessages(List.of(Map.of("role", "user", "content", "hi")), "sys prompt", Map.of())
+                .compile();
+        var body = JSON.readTree(compiled.body());
+        assertEquals("alpha", body.get("tools").get(0).get("name").textValue());
+        assertEquals("zeta", body.get("tools").get(1).get("name").textValue());
+        assertTrue(body.get("tools").get(1).get("strict").booleanValue());
+        assertEquals("json_schema", body.get("output_config").get("format").get("type").textValue());
+
+        assertEquals("NotNeeded", compiled.layout().compactionAdvice(Map.of(), 100).get("urgency").textValue());
+        assertTrue(compiled.layout().measureTurn(new Turn().user("hello world")) > 0);
+        assertEquals(
+                "child-1",
+                compiled.layout()
+                        .forkSubagent(new Layout.ForkSpec(
+                                "child-1", false, List.of(), false, false, List.of("NoExternalContent")))
+                        .get("execution_id")
+                        .textValue());
+        assertEquals(
+                "nonexistent",
+                compiled.layout().erase(List.of("nonexistent"), List.of()).report().get("erased_keys").get(0).textValue());
+
+        Compiled gem = new ContextBuilder(Provider.GEMINI, "gemini-4-neon")
+                .system("sys", "Be concise.")
+                .geminiContents(List.of(Map.of("role", "user", "parts", List.of(Map.of("text", "hello")))), null, Map.of())
+                .compile();
+        var split = gem.layout().geminiCachedSplit("cachedContents/test", 600);
+        assertTrue(split.generateContentSuffix().contains("cachedContents/test"));
+
+        Compiled resp = new ContextBuilder(Provider.OPENAI_RESPONSES, "gpt-6.2-sol")
+                .system("sys", "Be concise.")
+                .openAiResponsesMessages(
+                        List.of(Map.of("role", "user", "content", List.of(Map.of("type", "input_text", "text", "hi")))),
+                        "be brief",
+                        Map.of())
+                .compile();
+        assertTrue(resp.body().contains("hi"));
+    }
 }
