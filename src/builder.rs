@@ -183,6 +183,12 @@ impl ContextBuilder {
         self
     }
 
+    /// Enables or disables blind evaluation (strips `standing_score_bp` from facts).
+    pub fn blind_evaluation(mut self, on: bool) -> Self {
+        self.input.policy.blind_evaluation = on;
+        self
+    }
+
     /// Marks the recipient as a hired delegate outside the trust boundary. Pair it with
     /// `Caveat::NoExternalContent` (private side) or `Caveat::DisclosableOnly` (outside
     /// side); see [`AttemptPolicy::hired_delegation`].
@@ -258,6 +264,54 @@ impl ContextBuilder {
     /// An extra top-level request field passed through verbatim, such as `metadata`.
     pub fn extra_param(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
         self.input.request_params.extra.insert(key.into(), value);
+        self
+    }
+
+    /// Constrained JSON Schema structured output mapped to each provider's native field.
+    pub fn structured_output(mut self, output: crate::l0::StructuredOutput) -> Self {
+        self.input.request_params.structured_output = Some(output);
+        self
+    }
+
+    /// Portable tool-selection control (`Auto`, `Any`, `None`, or `Tool(name)`).
+    pub fn tool_choice(mut self, choice: crate::l0::ToolChoice) -> Self {
+        self.input.request_params.tool_choice = Some(choice);
+        self
+    }
+
+    /// Controls parallel tool calling where the provider supports it.
+    pub fn parallel_tool_calls(mut self, enabled: bool) -> Self {
+        self.input.request_params.parallel_tool_calls = Some(enabled);
+        self
+    }
+
+    /// Requests encrypted reasoning items from OpenAI Responses for stateless replay.
+    pub fn include_encrypted_reasoning(mut self, enabled: bool) -> Self {
+        self.input.request_params.include_encrypted_reasoning = enabled;
+        self
+    }
+
+    /// Requests reasoning summary verbosity from OpenAI Responses.
+    pub fn reasoning_summary(mut self, summary: crate::l0::ReasoningSummary) -> Self {
+        self.input.request_params.reasoning_summary = Some(summary);
+        self
+    }
+
+    /// Requests thought summaries (`thinkingConfig.includeThoughts: true`) from Gemini.
+    pub fn include_thoughts(mut self, enabled: bool) -> Self {
+        self.input.request_params.include_thoughts = enabled;
+        self
+    }
+
+    /// Opts into native Gemini 3 `functionResponse.parts` for tool-result media.
+    pub fn multimodal_tool_responses(mut self, enabled: bool) -> Self {
+        self.input.request_params.multimodal_tool_responses = enabled;
+        self
+    }
+
+    /// Adds a provider-executed server tool (web search, code execution, remote MCP, etc.).
+    pub fn server_tool(mut self, tool: crate::l0::ServerTool) -> Self {
+        self.input.server_tools.push(tool);
         self
     }
 
@@ -416,6 +470,92 @@ impl ContextBuilder {
         })
     }
 
+    /// A tool definition (Zone 0) with `strict: true` for providers that enforce strict schemas.
+    pub fn tool_strict(
+        self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: serde_json::Value,
+    ) -> Self {
+        let name = name.into();
+        let label = self.labelled(SecurityLabel::trusted(AuthorityTier::SystemInstruction));
+        self.unit(SourceUnit {
+            id: format!("tool:{name}"),
+            display_name: name.clone(),
+            authority: AuthorityTier::SystemInstruction,
+            label,
+            retention: Retention::Required(RequiredReason::ToolCatalog),
+            verifiable_claim: true,
+            atom: ContentAtom::Text(String::new()),
+            alternates: Vec::new(),
+            tool_definition: Some(ToolDefinition {
+                name,
+                description: description.into(),
+                input_schema,
+                strict: true,
+            }),
+        })
+    }
+
+    /// A safety constraint unit (Zone 1, `RequiredReason::SafetyConstraint`).
+    pub fn safety_constraint(self, id: impl Into<String>, text: impl Into<String>) -> Self {
+        self.trusted_required(
+            id,
+            AuthorityTier::OrgPolicy,
+            RequiredReason::SafetyConstraint,
+            ContentAtom::Text(text.into()),
+        )
+    }
+
+    /// An optional unit placed in the specified [`OptionalZone`].
+    pub fn optional_in_zone(
+        self,
+        id: impl Into<String>,
+        content: impl Into<ContentAtom>,
+        label: SecurityLabel,
+        priority: PriorityTier,
+        zone: OptionalZone,
+    ) -> Self {
+        let id = id.into();
+        let label = self.labelled(label);
+        let score_bp = match priority {
+            PriorityTier::P0Critical => 9_000,
+            PriorityTier::P1High => 7_000,
+            PriorityTier::P2Normal => 5_000,
+            PriorityTier::P3Low => 2_000,
+        };
+        self.unit(SourceUnit {
+            display_name: id.clone(),
+            id,
+            authority: label.authority,
+            label,
+            retention: Retention::Optional {
+                tier: priority,
+                score_bp,
+                zone_hint: zone,
+            },
+            verifiable_claim: false,
+            atom: content.into(),
+            alternates: Vec::new(),
+            tool_definition: None,
+        })
+    }
+
+    /// Adds a verbatim provider reasoning item (such as an OpenAI Responses encrypted reasoning item).
+    pub fn reasoning_item(mut self, origin: ProviderTarget, item: serde_json::Value) -> Self {
+        let label = self.assistant_label.clone();
+        self.push_part(
+            TurnPartRole::AssistantReasoning {
+                origin,
+                signature: None,
+                redacted: true,
+            },
+            label,
+            ContentAtom::TypedJson(item),
+        );
+        self
+    }
+
     /// Mission memory the application produced (Zone 4), dropped first under budget
     /// pressure according to `priority`.
     pub fn memory(
@@ -503,7 +643,20 @@ impl ContextBuilder {
 
     /// Adds an imported conversation: each system text becomes a system unit
     /// (`imported-system-N`) and each turn group is appended to the history.
-    pub fn import(mut self, conversation: crate::import::ImportedConversation) -> Self {
+    pub fn import(mut self, mut conversation: crate::import::ImportedConversation) -> Self {
+        crate::response::label_model_output(&mut conversation.history);
+        for (i, text) in conversation.system.into_iter().enumerate() {
+            self = self.system(format!("imported-system-{i}"), text);
+        }
+        for group in conversation.history {
+            self = self.turn(group);
+        }
+        self
+    }
+
+    /// Like [`ContextBuilder::import`], but keeps imported assistant labels as supplied
+    /// without running [`crate::response::label_model_output`].
+    pub fn import_unlabeled(mut self, conversation: crate::import::ImportedConversation) -> Self {
         for (i, text) in conversation.system.into_iter().enumerate() {
             self = self.system(format!("imported-system-{i}"), text);
         }
@@ -539,6 +692,45 @@ impl ContextBuilder {
             image,
             SecurityLabel::sender_supplied(AuthorityTier::UserInput),
         )
+    }
+
+    /// Adds an image with an explicit [`crate::media::ImageDetail`] tier.
+    pub fn user_image_with_detail(
+        self,
+        image: ContentAtom,
+        detail: crate::media::ImageDetail,
+    ) -> Self {
+        self.user_image(image.with_image_detail(detail))
+    }
+
+    /// Adds a PDF document from raw bytes to the user's message.
+    pub fn user_pdf(
+        self,
+        bytes: &[u8],
+        page_count: Option<u32>,
+    ) -> Result<Self, crate::media::MediaError> {
+        let atom = ContentAtom::pdf_bytes(bytes, page_count)?;
+        Ok(self.user_image(atom))
+    }
+
+    /// Adds a PDF document fetched from an `https://` URL to the user's message.
+    pub fn user_pdf_url(
+        self,
+        url: &str,
+        page_count: Option<u32>,
+    ) -> Result<Self, crate::media::MediaError> {
+        let atom = ContentAtom::pdf_url(url, page_count)?;
+        Ok(self.user_image(atom))
+    }
+
+    /// Adds an audio clip from raw bytes to the user's message.
+    pub fn user_audio(
+        self,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Result<Self, crate::media::MediaError> {
+        let atom = ContentAtom::audio_bytes(mime_type, bytes)?;
+        Ok(self.user_image(atom))
     }
 
     /// Like [`ContextBuilder::user_image`] with `label`.
@@ -693,6 +885,8 @@ pub struct TurnBuilder {
     parts: Vec<TurnPartNode>,
     assistant_label: SecurityLabel,
     disclosure: DisclosureScope,
+    lineage: crate::lineage::Lineage,
+    last_item: Option<String>,
 }
 
 impl TurnBuilder {
@@ -706,6 +900,8 @@ impl TurnBuilder {
                 ..SecurityLabel::sender_supplied(AuthorityTier::UserInput)
             },
             disclosure: DisclosureScope::Internal,
+            lineage: crate::lineage::Lineage::new(),
+            last_item: None,
         }
     }
 
@@ -732,6 +928,74 @@ impl TurnBuilder {
     /// Adds user content, such as an image, under `label`.
     pub fn user_with_label(self, content: impl Into<ContentAtom>, label: SecurityLabel) -> Self {
         self.part(TurnPartRole::UserText, label, content.into())
+    }
+
+    /// Adds an image to the user message in this turn.
+    pub fn user_image(self, image: ContentAtom) -> Self {
+        let label = self.labelled(SecurityLabel::sender_supplied(AuthorityTier::UserInput));
+        self.user_with_label(image, label)
+    }
+
+    /// Adds a PDF document from raw bytes to this turn.
+    pub fn user_pdf(
+        self,
+        bytes: &[u8],
+        page_count: Option<u32>,
+    ) -> Result<Self, crate::media::MediaError> {
+        Ok(self.user_image(ContentAtom::pdf_bytes(bytes, page_count)?))
+    }
+
+    /// Adds an audio clip from raw bytes to this turn.
+    pub fn user_audio(
+        self,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Result<Self, crate::media::MediaError> {
+        Ok(self.user_image(ContentAtom::audio_bytes(mime_type, bytes)?))
+    }
+
+    /// Records that the part just added was read from `source` at `version`.
+    pub fn read_from(mut self, source: impl Into<String>, version: impl Into<String>) -> Self {
+        if let Some(id) = self.last_item.clone() {
+            self.lineage = self.lineage.read(id, source, version);
+        }
+        self
+    }
+
+    /// Records that the part just added was derived from `parents`.
+    pub fn derived_from<I, S>(mut self, parents: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        if let Some(id) = self.last_item.clone() {
+            self.lineage = self.lineage.derived(id, parents);
+        }
+        self
+    }
+
+    /// ID of the part just added.
+    pub fn last_item_id(&self) -> Option<&str> {
+        self.last_item.as_deref()
+    }
+
+    /// Adds a verbatim provider reasoning item (e.g. encrypted OpenAI Responses reasoning).
+    pub fn reasoning_item(self, origin: ProviderTarget, item: serde_json::Value) -> Self {
+        let label = self.assistant_label.clone();
+        self.part(
+            TurnPartRole::AssistantReasoning {
+                origin,
+                signature: None,
+                redacted: true,
+            },
+            label,
+            ContentAtom::TypedJson(item),
+        )
+    }
+
+    /// Returns both the built [`TurnGroup`] and any [`crate::lineage::Lineage`] attached to its parts.
+    pub fn into_turn_and_lineage(self) -> (TurnGroup, crate::lineage::Lineage) {
+        (TurnGroup::new(self.turn_index, self.parts), self.lineage)
     }
 
     /// Adds assistant text.
@@ -822,6 +1086,7 @@ impl TurnBuilder {
 
     fn part(mut self, role: TurnPartRole, label: SecurityLabel, atom: ContentAtom) -> Self {
         let id = format!("t{}-p{}", self.turn_index, self.parts.len() + 1);
+        self.last_item = Some(id.clone());
         self.parts.push(TurnPartNode::new(id, role, label, atom));
         self
     }

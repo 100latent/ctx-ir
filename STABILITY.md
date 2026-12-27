@@ -26,7 +26,7 @@ or variant does not break you. To ask whether an error means "compact and try ag
 
 ## Internals
 
-The compiler stages (`ifc`, `l1`, `l2`, `l3`) are private unless you turn on the
+The compiler stages (`audit`, `ifc`, `l1`, `l2`, `l3`) are private unless you turn on the
 `unstable-internals` feature:
 
 ```toml

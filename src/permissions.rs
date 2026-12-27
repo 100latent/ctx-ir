@@ -38,7 +38,9 @@
 
 use crate::ifc::{evaluate_ifc, is_redacted_atom, is_redacted_json, AtomClass, IfcDecision};
 use crate::ifc::{RedactionReason, RetentionClass};
-use crate::l0::{AttemptPolicy, ContentAtom, ProvenanceOrigin, SecurityLabel, TurnPartRole};
+use crate::l0::{
+    AttemptPolicy, ContentAtom, DisclosureScope, ProvenanceOrigin, SecurityLabel, TurnPartRole,
+};
 use crate::l1::CompileError;
 use crate::l2::{L2Layout, TailEntry};
 use serde::{Deserialize, Serialize};
@@ -77,6 +79,9 @@ pub enum MixedToolRule {
 pub struct ToolPermissions {
     /// Tool name to the most tainted provenance the model may have read when calling it.
     pub max_provenance: BTreeMap<String, ProvenanceOrigin>,
+    /// Tool name to the highest disclosure tier that may be visible when calling it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub max_disclosure: BTreeMap<String, DisclosureScope>,
     #[serde(default)]
     pub when_mixed: MixedToolRule,
 }
@@ -114,6 +119,16 @@ impl ToolPermissions {
         self.when_mixed = rule;
         self
     }
+
+    /// Limits the highest [`DisclosureScope`] visible to the model when calling `tool`.
+    /// Listing a tool twice keeps the stricter (lower) limit.
+    pub fn max_disclosure(mut self, tool: impl Into<String>, scope: DisclosureScope) -> Self {
+        self.max_disclosure
+            .entry(tool.into())
+            .and_modify(|cur| *cur = (*cur).min(scope))
+            .or_insert(scope);
+        self
+    }
 }
 
 /// Why [`L2Layout::authorize_tool_call`] refused a call.
@@ -128,6 +143,12 @@ pub enum ToolCallRefusal {
         max: ProvenanceOrigin,
         visible: ProvenanceOrigin,
     },
+    /// The model had read content at a higher disclosure tier than the tool may send.
+    DisclosureAboveLimit {
+        tool: String,
+        max: DisclosureScope,
+        visible: DisclosureScope,
+    },
     /// The layout failed [`L2Layout::verify`], so nothing can be concluded from it.
     InvalidLayout(CompileError),
 }
@@ -137,6 +158,10 @@ impl fmt::Display for ToolCallRefusal {
         match self {
             Self::NotOffered { tool } => write!(f, "tool '{tool}' was not offered"),
             Self::ContentAboveLimit { tool, max, visible } => write!(
+                f,
+                "tool '{tool}' may act on content up to {max:?}, but the model read {visible:?} content"
+            ),
+            Self::DisclosureAboveLimit { tool, max, visible } => write!(
                 f,
                 "tool '{tool}' may act on content up to {max:?}, but the model read {visible:?} content"
             ),
@@ -271,13 +296,30 @@ impl L2Layout {
             Some(max) if offered => max,
             _ => return Err(ToolCallRefusal::NotOffered { tool: tool.into() }),
         };
-        let visible = self.visible_label().provenance;
+        let visible_label = self.visible_label();
+        let visible = visible_label.provenance;
         if visible > max {
             return Err(ToolCallRefusal::ContentAboveLimit {
                 tool: tool.into(),
                 max,
                 visible,
             });
+        }
+        if let Some(max_disc) = self
+            .policy
+            .tool_permissions
+            .as_ref()
+            .and_then(|p| p.max_disclosure.get(tool))
+            .copied()
+        {
+            let visible_disc = visible_label.disclosure;
+            if visible_disc > max_disc {
+                return Err(ToolCallRefusal::DisclosureAboveLimit {
+                    tool: tool.into(),
+                    max: max_disc,
+                    visible: visible_disc,
+                });
+            }
         }
         Ok(())
     }

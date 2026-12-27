@@ -52,28 +52,47 @@ use crate::cache::{plan_cache, CachePlan};
 use crate::compaction::{
     compaction_advice, without_reasoning, CompactionAdvice, CompactionSettings,
 };
-use crate::l0::{L0ContextInput, ProviderTarget, SecurityLabel, TurnGroup};
-use crate::l1::{CompileError, MeasureOracle};
+use crate::l0::{AttemptPolicy, L0ContextInput, ProviderTarget, SecurityLabel, TurnGroup};
+use crate::l1::{CompileError, FramingAwareOracle, MeasureOracle};
 use crate::l2::{
-    append_delta, compact_turns_with_sources, FactSegmentInput, KeptPrefixReport, L2Layout,
-    TailDeltaInput,
+    append_delta, compact_turns_with_sources, fork_subagent, FactSegmentInput, KeptPrefixReport,
+    L2Layout, LiveErasureReport, SubagentForkSpec, TailDeltaInput,
 };
-use crate::l3::{compile_l2_to_l3_checked, measure_artifact, L3WireArtifact};
+use crate::l3::{
+    compile_l2_to_gemini_cached_split, compile_l2_to_l3_checked, measure_artifact,
+    GeminiCachedSplitArtifact, L3WireArtifact,
+};
 use crate::lineage::{Lineage, StaleReport};
+use crate::permissions::ToolCallRefusal;
 use crate::receipt::{explain_cache, CacheExplanation, CacheFingerprint, CompilationReceipt};
-use crate::response::{ModelResponse, ResponseContext, ToolOutput};
+use crate::response::{Calibration, ModelResponse, ResponseContext, TokenUsage, ToolOutput};
+use crate::stored::SessionSnapshot;
 use crate::{compile, CompilePipelineError};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Snapshot of the last rendered request used to enforce TOCTOU-free tool authorization.
+#[derive(Clone, Debug)]
+struct RenderedSnapshot {
+    layout: L2Layout,
+}
 
 /// The context of one agent loop. See the [module docs](self).
 #[derive(Clone, Debug)]
 pub struct Session<O> {
     layout: L2Layout,
     oracle: O,
+    base_oracle: Option<O>,
     /// Fingerprint of the last request rendered, to explain the next one's cache use.
     last_request: Option<CacheFingerprint>,
     /// For the reply to the last request rendered.
     response_context: ResponseContext,
+    /// Layout snapshot from the last render so `authorize_tool_call` is TOCTOU-free.
+    rendered_snapshot: RenderedSnapshot,
+    /// Observed provider token usage calibration.
+    calibration: Calibration,
+    /// SHA-256 digest of the initial L0 input, when known.
+    l0_digest: Option<String>,
     /// Whether the layout has changed since that request.
     changed_since_request: bool,
 }
@@ -119,6 +138,9 @@ pub struct StepReceipt {
     /// What the provider's cache can reuse from the previous request of this session.
     /// `None` for the first request after [`Session::from_layout`].
     pub cache_change: Option<CacheExplanation>,
+    /// Join of labels of content the model can actually read in this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_label: Option<SecurityLabel>,
 }
 
 impl<O: MeasureOracle> Session<O> {
@@ -130,9 +152,15 @@ impl<O: MeasureOracle> Session<O> {
         let result = compile(input, &oracle)?;
         let session = Self {
             response_context: ResponseContext::from_layout(&result.layout),
+            rendered_snapshot: RenderedSnapshot {
+                layout: result.layout.clone(),
+            },
+            calibration: Calibration::new(),
+            l0_digest: result.receipt.l0_digest.clone(),
             changed_since_request: false,
             layout: result.layout,
             oracle,
+            base_oracle: None,
             last_request: Some(result.receipt.cache.clone()),
         };
         Ok((session, result.artifact, result.receipt))
@@ -145,11 +173,47 @@ impl<O: MeasureOracle> Session<O> {
         layout.verify()?;
         Ok(Self {
             response_context: ResponseContext::from_layout(&layout),
+            rendered_snapshot: RenderedSnapshot {
+                layout: layout.clone(),
+            },
+            calibration: Calibration::new(),
+            l0_digest: None,
             changed_since_request: false,
             layout,
             oracle,
+            base_oracle: None,
             last_request: None,
         })
+    }
+
+    /// Restores a session from a [`SessionSnapshot`] written via [`crate::stored::to_session_json`].
+    pub fn from_snapshot(
+        snapshot: SessionSnapshot,
+        oracle: O,
+    ) -> Result<Self, CompilePipelineError> {
+        snapshot.layout.verify()?;
+        Ok(Self {
+            response_context: ResponseContext::from_layout(&snapshot.layout),
+            rendered_snapshot: RenderedSnapshot {
+                layout: snapshot.layout.clone(),
+            },
+            calibration: snapshot.calibration,
+            l0_digest: snapshot.l0_digest,
+            changed_since_request: false,
+            layout: snapshot.layout,
+            oracle,
+            base_oracle: None,
+            last_request: snapshot.last_request,
+        })
+    }
+
+    /// Captures the current session state as a serializable [`SessionSnapshot`].
+    pub fn snapshot(&self) -> SessionSnapshot {
+        let mut snap = SessionSnapshot::new(self.layout.clone());
+        snap.last_request = self.last_request.clone();
+        snap.calibration = self.calibration;
+        snap.l0_digest = self.l0_digest.clone();
+        snap
     }
 
     /// The current layout, to store or inspect.
@@ -164,6 +228,110 @@ impl<O: MeasureOracle> Session<O> {
 
     pub fn oracle(&self) -> &O {
         &self.oracle
+    }
+
+    /// Mutable access to the session's token oracle.
+    pub fn oracle_mut(&mut self) -> &mut O {
+        &mut self.oracle
+    }
+
+    /// Accumulated provider token usage calibration.
+    pub fn calibration(&self) -> &Calibration {
+        &self.calibration
+    }
+
+    /// Records observed provider token usage against the request artifact.
+    pub fn observe_usage(&mut self, artifact: &L3WireArtifact, usage: &TokenUsage) {
+        let measure_with: &O = self.base_oracle.as_ref().unwrap_or(&self.oracle);
+        self.calibration.observe(artifact, measure_with, usage);
+    }
+
+    /// Authorizes a tool call against the exact layout snapshot from the last render
+    /// (preventing TOCTOU drift if `self.layout` was mutated after rendering).
+    pub fn authorize_tool_call(&self, tool: &str) -> Result<(), ToolCallRefusal> {
+        self.rendered_snapshot.layout.authorize_tool_call(tool)
+    }
+
+    /// Spawns a privilege-attenuated subagent input from the current layout.
+    pub fn fork(&self, spec: &SubagentForkSpec) -> Result<L0ContextInput, CompileError> {
+        fork_subagent(&self.layout, spec)
+    }
+
+    /// Erases content matching `key_ids` or `subjects` (transitively) from this session.
+    pub fn erase(
+        &mut self,
+        key_ids: &BTreeSet<String>,
+        subjects: &BTreeSet<String>,
+    ) -> Result<LiveErasureReport, CompilePipelineError> {
+        let (next, report) = self.layout.erase(key_ids, subjects, &self.oracle)?;
+        self.layout = next;
+        self.changed_since_request = true;
+        Ok(report)
+    }
+
+    /// Monotonically tightens the session's policy and recompiles from the current layout.
+    /// Rejects any attempt to loosen flags, drop caveats, or widen tool permissions.
+    pub fn tighten_policy(&mut self, tighter: AttemptPolicy) -> Result<(), CompilePipelineError> {
+        let cur = &self.layout.policy;
+        if (cur.irreversible_actions && !tighter.irreversible_actions)
+            || (cur.blind_evaluation && !tighter.blind_evaluation)
+            || (cur.hired_delegation && !tighter.hired_delegation)
+        {
+            return Err(CompileError::InconsistentState(
+                "tighten_policy cannot clear irreversible_actions, blind_evaluation, or hired_delegation".into(),
+            )
+            .into());
+        }
+        for c in &cur.disclosure_caveats {
+            if !tighter.disclosure_caveats.contains(c) {
+                return Err(CompileError::InconsistentState(format!(
+                    "tighten_policy cannot remove caveat {c:?}"
+                ))
+                .into());
+            }
+        }
+        if let Some(old_tp) = &cur.tool_permissions {
+            let new_tp = tighter.tool_permissions.as_ref().ok_or_else(|| {
+                CompileError::InconsistentState(
+                    "tighten_policy cannot remove tool_permissions".into(),
+                )
+            })?;
+            if old_tp.when_mixed == crate::permissions::MixedToolRule::RedactContent
+                && new_tp.when_mixed == crate::permissions::MixedToolRule::RefuseCalls
+            {
+                return Err(CompileError::InconsistentState(
+                    "tighten_policy cannot loosen MixedToolRule from RedactContent to RefuseCalls"
+                        .into(),
+                )
+                .into());
+            }
+            for (tool, old_max) in &old_tp.max_provenance {
+                if let Some(new_max) = new_tp.max_provenance.get(tool) {
+                    if new_max > old_max {
+                        return Err(CompileError::InconsistentState(format!(
+                            "tighten_policy cannot widen max_provenance for tool '{tool}'"
+                        ))
+                        .into());
+                    }
+                }
+            }
+        }
+        let mut l0 = self.layout.to_l0_input()?;
+        l0.policy = tighter;
+        let res = compile(&l0, &self.oracle)?;
+        self.layout = res.layout;
+        self.changed_since_request = true;
+        Ok(())
+    }
+
+    /// Builds an independent audit manifest for `artifact` produced by this session.
+    #[cfg(feature = "unstable-internals")]
+    pub fn audit_manifest(&self, artifact: &L3WireArtifact) -> crate::audit::AuditManifest {
+        let digest = self
+            .l0_digest
+            .clone()
+            .unwrap_or_else(|| self.layout.frozen_prefix_digest().to_owned());
+        crate::audit::build_audit_manifest(digest, &self.layout, artifact)
     }
 
     /// Starts building the turn that follows the last one, with its index and part IDs
@@ -210,13 +378,23 @@ impl<O: MeasureOracle> Session<O> {
         response: &ModelResponse,
         outputs: &[ToolOutput],
     ) -> Result<KeptPrefixReport, CompilePipelineError> {
+        self.append_response_with_deltas(response, outputs, vec![])
+    }
+
+    /// Like [`Session::append_response`], also appending Zone 5 tail deltas atomically.
+    pub fn append_response_with_deltas(
+        &mut self,
+        response: &ModelResponse,
+        outputs: &[ToolOutput],
+        deltas: Vec<TailDeltaInput>,
+    ) -> Result<KeptPrefixReport, CompilePipelineError> {
         let mut turn = response.clone().into_turn(outputs.to_vec())?;
         if self.changed_since_request
             && crate::replay::needs_unchanged_history(self.layout.target_model())
         {
             turn = without_reasoning(&turn).unwrap_or(turn);
         }
-        self.append(turn, vec![])
+        self.append(turn, deltas)
     }
 
     /// Whether to compact before appending `incoming_tokens` more, and how (see
@@ -281,8 +459,29 @@ impl<O: MeasureOracle> Session<O> {
         let receipt = self.step_receipt(&artifact)?;
         self.last_request = Some(receipt.cache.clone());
         self.response_context = ResponseContext::from_layout(&self.layout);
+        self.rendered_snapshot = RenderedSnapshot {
+            layout: self.layout.clone(),
+        };
         self.changed_since_request = false;
         Ok((artifact, receipt))
+    }
+
+    /// Lowers the current layout as a Gemini explicit cached-content split.
+    pub fn render_gemini_cached_split(
+        &mut self,
+        cached_content_name: &str,
+        ttl_seconds: Option<u32>,
+    ) -> Result<(GeminiCachedSplitArtifact, StepReceipt), CompilePipelineError> {
+        let split =
+            compile_l2_to_gemini_cached_split(&self.layout, cached_content_name, ttl_seconds)?;
+        let receipt = self.step_receipt(&split.generate_content_suffix)?;
+        self.last_request = Some(receipt.cache.clone());
+        self.response_context = ResponseContext::from_layout(&self.layout);
+        self.rendered_snapshot = RenderedSnapshot {
+            layout: self.layout.clone(),
+        };
+        self.changed_since_request = false;
+        Ok((split, receipt))
     }
 
     fn step_receipt(&self, artifact: &L3WireArtifact) -> Result<StepReceipt, CompileError> {
@@ -313,6 +512,19 @@ impl<O: MeasureOracle> Session<O> {
                 .as_ref()
                 .map(|previous| explain_cache(previous, &cache)),
             cache,
+            visible_label: Some(layout.visible_label()),
         })
+    }
+}
+
+impl Session<FramingAwareOracle> {
+    /// Applies the accumulated usage [`Calibration`] to this session's oracle without
+    /// compound scaling across repeated calls.
+    pub fn apply_calibration(&mut self) {
+        let base = self
+            .base_oracle
+            .get_or_insert_with(|| self.oracle.clone())
+            .clone();
+        self.oracle = base.scaled(self.calibration.permille());
     }
 }

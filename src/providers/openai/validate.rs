@@ -65,6 +65,30 @@ fn validate_openai_content<'a>(
                         "OpenAI image detail {detail} is not low, high, auto or original"
                     )));
                 }
+            } else if (provider == ProviderTarget::OpenAI && ty == "file")
+                || (provider == ProviderTarget::OpenAiResponses && ty == "input_file")
+            {
+                if item["role"] != "user" && !is_output {
+                    return Err(L3Error::ValidationFailed(
+                        "OpenAI file parts may only appear in user messages and function call outputs".into(),
+                    ));
+                }
+            } else if provider == ProviderTarget::OpenAI && ty == "input_audio" {
+                if item["role"] != "user" {
+                    return Err(L3Error::ValidationFailed(
+                        "OpenAI input_audio parts may only appear in user messages".into(),
+                    ));
+                }
+                let fmt = part["input_audio"]["format"].as_str().unwrap_or("");
+                if !matches!(fmt, "wav" | "mp3")
+                    || part["input_audio"]["data"]
+                        .as_str()
+                        .map_or(true, str::is_empty)
+                {
+                    return Err(L3Error::ValidationFailed(
+                        "OpenAI input_audio requires non-empty data and format wav or mp3".into(),
+                    ));
+                }
             } else {
                 return Err(L3Error::ValidationFailed(format!(
                     "OpenAI content part type {ty:?} is not `{text_type}` or `{image_type}`"
@@ -112,7 +136,16 @@ pub(crate) fn validate(
             let tool_obj = tool.as_object().ok_or_else(|| {
                 L3Error::ValidationFailed("OpenAI tool entry must be a JSON object".into())
             })?;
-            if tool_obj.get("type").and_then(|v| v.as_str()) != Some("function") {
+            let ty = tool_obj.get("type").and_then(|v| v.as_str());
+            if provider == ProviderTarget::OpenAiResponses
+                && matches!(
+                    ty,
+                    Some("web_search" | "code_interpreter" | "file_search" | "mcp")
+                )
+            {
+                continue;
+            }
+            if ty != Some("function") {
                 return Err(L3Error::ValidationFailed(
                     "OpenAI tool entry must have `type: \"function\"`".into(),
                 ));

@@ -495,6 +495,8 @@ pub struct L1Plan {
         skip_serializing_if = "crate::lineage::LineageState::is_empty"
     )]
     pub(crate) lineage: crate::lineage::LineageState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) server_tools: Vec<crate::l0::ServerTool>,
 }
 
 /// Read access. The fields are private so a plan or layout can only come from the
@@ -517,6 +519,13 @@ impl L1Plan {
             .is_some_and(|t| t.trim().is_empty())
         {
             return bad("opening_turn is empty or whitespace".into());
+        }
+        let max_usable = compute_usable_budget(&self.target_model)?;
+        if self.budget.usable_input_budget > max_usable {
+            return bad(format!(
+                "usable_input_budget ({}) exceeds model maximum ({max_usable})",
+                self.budget.usable_input_budget
+            ));
         }
         let mut taint = SecurityLabel::bottom();
         for u in &self.admitted_units {
@@ -549,7 +558,18 @@ impl L1Plan {
                         return bad(format!("unit '{}' is not stored redacted", u.unit_id));
                     }
                 }
-                IfcDecision::AdmitFull { .. } => {}
+                IfcDecision::AdmitFull { elide_standing } => {
+                    if elide_standing {
+                        if let ContentAtom::Fact(fb) = &u.effective_atom {
+                            if fb.standing_score_bp.is_some() {
+                                return bad(format!(
+                                    "unit '{}' keeps standing_score_bp under blind_evaluation",
+                                    u.unit_id
+                                ));
+                            }
+                        }
+                    }
+                }
             }
             taint = taint.join(&u.label);
         }
@@ -696,6 +716,7 @@ pub fn compile_l0_to_l1(
     // Stale content is dropped before anything is judged or budgeted.
     let prepared = crate::lineage::prepare_input(input, oracle)?;
     let input = prepared.input.as_ref();
+    validate_server_tools(&input.policy, &input.server_tools)?;
     let usable_input_budget = compute_usable_budget(&input.target_model)?;
     let fixed_overhead =
         budget::measure_fixed(input, oracle).saturating_add(prepared.notice_reserve);
@@ -723,6 +744,7 @@ pub fn compile_l0_to_l1(
         context_profile: input.context_profile.clone(),
         opening_turn: input.opening_turn.clone(),
         lineage: prepared.state,
+        server_tools: input.server_tools.clone(),
         attempt_taint: selection.attempt_taint,
         admitted_units: selection.units,
         admitted_turns: selection.turns,
@@ -736,6 +758,62 @@ pub fn compile_l0_to_l1(
             total_used: budget.mandatory_total.saturating_add(optional_total_used),
         },
     })
+}
+
+pub(crate) fn validate_server_tools(
+    policy: &AttemptPolicy,
+    server_tools: &[crate::l0::ServerTool],
+) -> Result<(), CompileError> {
+    for st in server_tools {
+        if let crate::l0::ServerTool::RemoteMcp {
+            server_label,
+            server_url,
+            ..
+        } = st
+        {
+            if server_label.trim().is_empty() {
+                return Err(CompileError::InconsistentState(
+                    "RemoteMcp server_label must not be empty".into(),
+                ));
+            }
+            if !server_url.starts_with("https://")
+                || server_url.len() > crate::media::MAX_IMAGE_URL_LEN
+                || server_url
+                    .strip_prefix("https://")
+                    .and_then(|r| r.split(['/', '?', '#']).next())
+                    .map_or(true, |a| a.is_empty() || a.contains('@'))
+            {
+                return Err(CompileError::InconsistentState(
+                    "RemoteMcp server_url must be a credential-free https:// URL".into(),
+                ));
+            }
+        }
+        if st.touches_external_web() {
+            if policy.irreversible_actions {
+                return Err(CompileError::AttemptRefusedByPolicy(
+                    IfcRefusalReason::MaxProvenanceExceeded,
+                ));
+            }
+            if policy.provenance_ceiling() < ProvenanceOrigin::ExternalWeb {
+                return Err(CompileError::AttemptRefusedByPolicy(
+                    IfcRefusalReason::MaxProvenanceExceeded,
+                ));
+            }
+            if let Some(tp) = &policy.tool_permissions {
+                if tp.when_mixed == crate::permissions::MixedToolRule::RedactContent
+                    && tp
+                        .max_provenance
+                        .values()
+                        .any(|m| *m < ProvenanceOrigin::ExternalWeb)
+                {
+                    return Err(CompileError::AttemptRefusedByPolicy(
+                        IfcRefusalReason::MaxProvenanceExceeded,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -827,6 +905,7 @@ mod tests {
             context_profile: Default::default(),
             opening_turn: None,
             lineage: Default::default(),
+            server_tools: Vec::new(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -865,6 +944,7 @@ mod tests {
             context_profile: Default::default(),
             opening_turn: None,
             lineage: Default::default(),
+            server_tools: Vec::new(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),
@@ -1014,6 +1094,7 @@ mod tests {
                 context_profile: Default::default(),
                 opening_turn: None,
                 lineage: Default::default(),
+            server_tools: Vec::new(),
                 schema_version: 1,
                 tenant_id: "t1".into(),
                 execution_id: "e1".into(),
@@ -1093,6 +1174,7 @@ mod tests {
             context_profile: Default::default(),
             opening_turn: None,
             lineage: Default::default(),
+            server_tools: Vec::new(),
             schema_version: 1,
             tenant_id: "t1".into(),
             execution_id: "e1".into(),

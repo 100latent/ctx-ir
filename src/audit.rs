@@ -237,6 +237,9 @@ pub fn verify_independent_audit(
     if &manifest.policy != expected_policy {
         return Err(AuditError::PolicyMismatch);
     }
+    crate::l0::validate_policy(&manifest.policy).map_err(|_| AuditError::PolicyMismatch)?;
+    crate::ifc::check_attempt_taint(&manifest.policy, &manifest.attempt_taint)
+        .map_err(|_| AuditError::AttemptTaintMismatch)?;
     if manifest.envelope.provider != manifest.provider {
         return Err(AuditError::Lens(L3Error::ValidationFailed(
             "manifest.envelope.provider != manifest.provider".into(),
@@ -820,16 +823,17 @@ fn find_developer_message_ranges(bytes: &[u8], array_key: &str) -> Vec<(usize, u
             let Some(elem_end) = skip_json_value(bytes, elem_start) else {
                 break;
             };
-            // Parse the element object and inspect ONLY its top-level `role` field.
-            if let Ok(serde_json::Value::Object(map)) =
-                serde_json::from_slice::<serde_json::Value>(&bytes[elem_start..elem_end])
-            {
-                if matches!(
-                    map.get("role").and_then(serde_json::Value::as_str),
-                    Some("developer" | "system")
-                ) {
-                    out.push((elem_start, elem_end));
-                }
+            // Scan ALL top-level `role` occurrences inside the element object to defeat
+            // duplicate-key JSON collapsing (`serde_json::from_slice` keeps only the last key).
+            let elem_bytes = &bytes[elem_start..elem_end];
+            let has_trusted_role = find_all_top_level_key_spans(elem_bytes, "role")
+                .into_iter()
+                .any(|(rs, re)| {
+                    serde_json::from_slice::<String>(&elem_bytes[rs..re])
+                        .is_ok_and(|role| role == "developer" || role == "system")
+                });
+            if has_trusted_role {
+                out.push((elem_start, elem_end));
             }
             i = elem_end;
         }
@@ -838,14 +842,17 @@ fn find_developer_message_ranges(bytes: &[u8], array_key: &str) -> Vec<(usize, u
 }
 
 fn find_system_boundary_ranges(provider: ProviderTarget, bytes: &[u8]) -> Vec<(usize, usize)> {
-    match provider {
+    let mut ranges = match provider {
         ProviderTarget::Anthropic => find_all_top_level_key_spans(bytes, "system"),
         ProviderTarget::Gemini => find_all_top_level_key_spans(bytes, "systemInstruction"),
         ProviderTarget::OpenAI => find_developer_message_ranges(bytes, "messages"),
         ProviderTarget::OpenAiResponses => {
-            let mut ranges = find_developer_message_ranges(bytes, "input");
-            ranges.extend(find_all_top_level_key_spans(bytes, "instructions"));
-            ranges
+            let mut r = find_developer_message_ranges(bytes, "input");
+            r.extend(find_all_top_level_key_spans(bytes, "instructions"));
+            r
         }
-    }
+    };
+    // Zone 0 (`tools`) is also strictly TrustedDeterministic across every provider.
+    ranges.extend(find_all_top_level_key_spans(bytes, "tools"));
+    ranges
 }

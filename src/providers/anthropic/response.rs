@@ -16,6 +16,8 @@ pub(crate) fn parse(body: &Value) -> Result<Reply, ResponseError> {
         .as_array()
         .ok_or_else(|| malformed("content", "expected an array"))?;
     let mut parts = Vec::with_capacity(content.len());
+    let mut citations = Vec::new();
+    let mut server_tool_exchanges = Vec::new();
     for (i, block) in content.iter().enumerate() {
         let path = format!("content[{i}]");
         let field = |name: &str| {
@@ -24,10 +26,21 @@ pub(crate) fn parse(body: &Value) -> Result<Reply, ResponseError> {
                 .ok_or_else(|| malformed(format!("{path}.{name}"), "expected a string"))
         };
         match block["type"].as_str().unwrap_or("") {
-            "text" => parts.push(ReplyPart::Text {
-                text: field("text")?.to_string(),
-                bound: None,
-            }),
+            "text" => {
+                if let Some(cits) = block.get("citations").and_then(Value::as_array) {
+                    for c in cits {
+                        citations.push(crate::response::Citation::new(
+                            c["title"].as_str().map(str::to_string),
+                            c["url"].as_str().map(str::to_string),
+                            c["cited_text"].as_str().map(str::to_string),
+                        ));
+                    }
+                }
+                parts.push(ReplyPart::Text {
+                    text: field("text")?.to_string(),
+                    bound: None,
+                });
+            }
             "thinking" => {
                 // A thinking block cut off before its signature cannot be sent back.
                 if let Some(sig) = block["signature"].as_str().filter(|s| !s.is_empty()) {
@@ -52,6 +65,16 @@ pub(crate) fn parse(body: &Value) -> Result<Reply, ResponseError> {
                 },
                 bound: None,
             }),
+            kind @ ("server_tool_use"
+            | "web_search_tool_result"
+            | "code_execution_tool_result"
+            | "mcp_tool_use"
+            | "mcp_tool_result") => {
+                server_tool_exchanges.push(crate::response::ServerToolExchange::new(
+                    kind,
+                    block.clone(),
+                ));
+            }
             other => return Err(unsupported(path, other)),
         }
     }
@@ -72,6 +95,8 @@ pub(crate) fn parse(body: &Value) -> Result<Reply, ResponseError> {
             None => return Err(malformed("stop_reason", "expected a string")),
         },
         usage: usage(&body["usage"]),
+        citations,
+        server_tool_exchanges,
     })
 }
 
@@ -135,6 +160,14 @@ impl StreamAccumulator {
                 {
                     out.push(StreamDelta::Text(t.to_string()));
                 }
+                if e["content_block"]["type"].as_str() == Some("tool_use") {
+                    let id = e["content_block"]["id"].as_str().unwrap_or("").to_string();
+                    let name = e["content_block"]["name"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    out.push(StreamDelta::ToolCallStart { id, name });
+                }
                 self.blocks.insert(
                     index,
                     Block {
@@ -164,7 +197,17 @@ impl StreamAccumulator {
                         }
                     }
                     "signature_delta" => append(&mut block.value["signature"], s("signature")),
-                    "input_json_delta" => block.partial_json.push_str(s("partial_json")),
+                    "input_json_delta" => {
+                        let part = s("partial_json");
+                        block.partial_json.push_str(part);
+                        if !part.is_empty() {
+                            let id = block.value["id"].as_str().unwrap_or("").to_string();
+                            out.push(StreamDelta::ToolCallArguments {
+                                id,
+                                arguments_delta: part.to_string(),
+                            });
+                        }
+                    }
                     _ => {}
                 }
             }

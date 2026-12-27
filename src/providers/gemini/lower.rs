@@ -3,15 +3,19 @@
 use crate::l0::{ContentAtom, ProvenanceOrigin, ProviderTarget, SecurityLabel, TurnPartRole};
 use crate::l2::{L2Layout, LoweredTurnPart, TailEntry};
 use crate::l3::{L3Error, L3WireArtifact};
-use crate::media::MediaSource;
 use crate::providers::wire::*;
 use crate::reasoning::ReasoningPlan;
 use crate::replay::bound_state;
 
 /// Top-level request keys this lowering writes itself; `RequestParams::extra` may not set
 /// them.
-const RESERVED_REQUEST_KEYS: &[&str] =
-    &["contents", "generationConfig", "systemInstruction", "tools"];
+const RESERVED_REQUEST_KEYS: &[&str] = &[
+    "cachedContent",
+    "contents",
+    "generationConfig",
+    "systemInstruction",
+    "tools",
+];
 
 /// Written inside `generationConfig`.
 const SAMPLING_KEYS: SamplingKeys = SamplingKeys {
@@ -20,29 +24,28 @@ const SAMPLING_KEYS: SamplingKeys = SamplingKeys {
     stop: Some("stopSequences"),
 };
 
-/// Gemini image part: `inlineData` for base64, `fileData` for a URL. Gemini takes PNG,
-/// JPEG and WebP (and HEIC/HEIF, which ctx-ir does not send); it refuses GIF, and a
-/// `fileData` part needs a known MIME type.
+/// Gemini media part: `inlineData` for base64, `fileData` for a URL. Gemini takes PNG,
+/// JPEG, WebP, PDF (`application/pdf`), and supported audio MIME types; it refuses GIF.
 fn emit_gemini_image(
     b: &mut WireJsonBuilder,
     img: &WireImage<'_>,
     meta: SlotMeta,
 ) -> Result<(), L3Error> {
-    if !matches!(img.mime_type, "image/png" | "image/jpeg" | "image/webp") {
+    if !matches!(img.mime_type, "image/png" | "image/jpeg" | "image/webp")
+        && !img.is_pdf()
+        && !img.is_audio()
+    {
         return Err(L3Error::ValidationFailed(format!(
-            "Gemini does not accept {} images ('{}'); send PNG, JPEG or WebP",
+            "Gemini does not accept {} media ('{}'); send PNG, JPEG, WebP, PDF, or audio",
             img.mime_type, meta.producer_ref
         )));
     }
-    match img.source {
-        MediaSource::Base64 { data } => {
-            b.push_literal("{\"inlineData\":{\"data\":");
-            b.push_media_slot(data, image_meta(&meta), img.billed_tokens)?;
-        }
-        MediaSource::Url { url } => {
-            b.push_literal("{\"fileData\":{\"fileUri\":");
-            b.push_media_slot(url, image_meta(&meta), img.billed_tokens)?;
-        }
+    if let Some(data) = img.source.as_base64() {
+        b.push_literal("{\"inlineData\":{\"data\":");
+        b.push_media_slot(data, image_meta(&meta), img.billed_tokens)?;
+    } else if let Some(url) = img.source.as_url() {
+        b.push_literal("{\"fileData\":{\"fileUri\":");
+        b.push_media_slot(url, image_meta(&meta), img.billed_tokens)?;
     }
     b.push_literal(",\"mimeType\":");
     b.push_json_literal(img.mime_type)?;
@@ -117,43 +120,73 @@ fn emit_system_instruction(b: &mut WireJsonBuilder, layout: &L2Layout) -> Result
 }
 
 fn emit_tools(b: &mut WireJsonBuilder, layout: &L2Layout) -> Result<(), L3Error> {
-    if !layout.zone0_tool_catalog.is_empty() {
-        b.push_literal(",\"tools\":[{\"functionDeclarations\":[");
-        for (idx, t) in layout.zone0_tool_catalog.iter().enumerate() {
-            if idx > 0 {
+    if !layout.zone0_tool_catalog.is_empty() || !layout.server_tools.is_empty() {
+        b.push_literal(",\"tools\":[");
+        let mut emitted = 0usize;
+        if !layout.zone0_tool_catalog.is_empty() {
+            emitted += 1;
+            b.push_literal("{\"functionDeclarations\":[");
+            for (idx, t) in layout.zone0_tool_catalog.iter().enumerate() {
+                if idx > 0 {
+                    b.push_literal(",");
+                }
+                b.push_literal("{\"description\":");
+                b.push_json_string_slot(
+                    &t.tool.description,
+                    SlotMeta {
+                        origin: t.label.provenance,
+                        producer_ref: format!("{}:description", t.unit_id),
+                        security_label: t.label.clone(),
+                    },
+                )?;
+                b.push_literal(",\"name\":");
+                b.push_json_string_slot(
+                    &t.tool.name,
+                    SlotMeta {
+                        origin: t.label.provenance,
+                        producer_ref: format!("{}:name", t.unit_id),
+                        security_label: t.label.clone(),
+                    },
+                )?;
+                b.push_literal(",\"parameters\":");
+                let sanitized_schema = strip_cache_control_from_schema(&t.tool.input_schema);
+                b.push_raw_json_slot(
+                    &sanitized_schema,
+                    SlotMeta {
+                        origin: t.label.provenance,
+                        producer_ref: format!("{}:schema", t.unit_id),
+                        security_label: t.label.clone(),
+                    },
+                )?;
+                b.push_literal("}");
+            }
+            b.push_literal("]}");
+        }
+        for (si, st) in layout.server_tools.iter().enumerate() {
+            let entry = match st {
+                crate::l0::ServerTool::WebSearch { .. } => serde_json::json!({"googleSearch": {}}),
+                crate::l0::ServerTool::CodeExecution => serde_json::json!({"codeExecution": {}}),
+                crate::l0::ServerTool::UrlContext => serde_json::json!({"urlContext": {}}),
+                other => {
+                    return Err(L3Error::ValidationFailed(format!(
+                        "Gemini does not support server tool {other:?}"
+                    )));
+                }
+            };
+            if emitted > 0 {
                 b.push_literal(",");
             }
-            b.push_literal("{\"description\":");
-            b.push_json_string_slot(
-                &t.tool.description,
-                SlotMeta {
-                    origin: t.label.provenance,
-                    producer_ref: format!("{}:description", t.unit_id),
-                    security_label: t.label.clone(),
-                },
-            )?;
-            b.push_literal(",\"name\":");
-            b.push_json_string_slot(
-                &t.tool.name,
-                SlotMeta {
-                    origin: t.label.provenance,
-                    producer_ref: format!("{}:name", t.unit_id),
-                    security_label: t.label.clone(),
-                },
-            )?;
-            b.push_literal(",\"parameters\":");
-            let sanitized_schema = strip_cache_control_from_schema(&t.tool.input_schema);
+            emitted += 1;
             b.push_raw_json_slot(
-                &sanitized_schema,
+                &entry,
                 SlotMeta {
-                    origin: t.label.provenance,
-                    producer_ref: format!("{}:schema", t.unit_id),
-                    security_label: t.label.clone(),
+                    origin: ProvenanceOrigin::TrustedDeterministic,
+                    producer_ref: format!("server_tool:{si}"),
+                    security_label: SecurityLabel::bottom(),
                 },
             )?;
-            b.push_literal("}");
         }
-        b.push_literal("]}]");
+        b.push_literal("]");
     }
     Ok(())
 }
@@ -180,6 +213,12 @@ pub(crate) fn lower_cached_split(
         return Err(L3Error::EmptyConversation);
     }
 
+    let cache_zone4 = layout
+        .context_profile
+        .segments
+        .iter()
+        .any(|s| s.stable && s.first_zone <= 4 && s.last_zone >= 4);
+
     let mut b = WireJsonBuilder::new(ProviderTarget::Gemini, layout.target_model.model_id.clone());
     b.push_literal("{\"model\":");
     b.push_json_string_slot(
@@ -190,6 +229,30 @@ pub(crate) fn lower_cached_split(
             security_label: SecurityLabel::bottom(),
         },
     )?;
+    if cache_zone4 && !layout.zone4_mission_memory.is_empty() {
+        b.push_literal(",\"contents\":[{\"parts\":[");
+        for (idx, d) in layout.zone4_mission_memory.iter().enumerate() {
+            if idx > 0 {
+                b.push_literal(",");
+            }
+            let meta = SlotMeta {
+                origin: d.label.provenance,
+                producer_ref: d.unit_id.clone(),
+                security_label: d.label.clone(),
+            };
+            if let Some(img) = wire_image(&d.atom, &d.unit_id)? {
+                b.push_literal("{\"text\":");
+                b.push_json_string_slot(&d.escaped_xml, meta.clone())?;
+                b.push_literal("},");
+                emit_gemini_image(&mut b, &img, meta)?;
+            } else {
+                b.push_literal("{\"text\":");
+                b.push_json_string_slot(&d.escaped_xml, meta)?;
+                b.push_literal("}");
+            }
+        }
+        b.push_literal("],\"role\":\"user\"}]");
+    }
     emit_system_instruction(&mut b, layout)?;
     emit_tools(&mut b, layout)?;
     if let Some(secs) = ttl_seconds {
@@ -197,7 +260,25 @@ pub(crate) fn lower_cached_split(
     }
     b.push_literal("}");
 
-    let create_cached_content = b.finish(SecurityLabel::bottom(), 1);
+    let mut prefix_taint = SecurityLabel::bottom();
+    for t in &layout.zone0_tool_catalog {
+        prefix_taint = prefix_taint.join(&t.label);
+    }
+    for p in &layout.zone1_tenant_policy {
+        prefix_taint = prefix_taint.join(&p.label);
+    }
+    for r in &layout.zone2_role_playbook {
+        prefix_taint = prefix_taint.join(&r.label);
+    }
+    for f in &layout.zone3_frozen_facts {
+        prefix_taint = prefix_taint.join(&f.label);
+    }
+    if cache_zone4 {
+        for d in &layout.zone4_mission_memory {
+            prefix_taint = prefix_taint.join(&d.label);
+        }
+    }
+    let create_cached_content = b.finish(prefix_taint, 1);
     let cached_prefix_digest = create_cached_content.whole_request_digest.clone();
     let generate_content_suffix = lower_with_cache(layout, Some(cached_content_name))?;
     Ok(crate::l3::GeminiCachedSplitArtifact {
@@ -230,17 +311,26 @@ fn lower_with_cache(
 
     let mut grouped_contents: Vec<(&'static str, Vec<UserOrTurnPart<'_>>)> = Vec::new();
 
-    for d in &layout.zone4_mission_memory {
-        push_grouped_part(
-            &mut grouped_contents,
-            "user",
-            UserOrTurnPart::Zone4Data {
-                unit_id: &d.unit_id,
-                text: &d.escaped_xml,
-                label: &d.label,
-                atom: &d.atom,
-            },
-        );
+    let zone4_already_cached = cached_content_name.is_some()
+        && layout
+            .context_profile
+            .segments
+            .iter()
+            .any(|s| s.stable && s.first_zone <= 4 && s.last_zone >= 4);
+
+    if !zone4_already_cached {
+        for d in &layout.zone4_mission_memory {
+            push_grouped_part(
+                &mut grouped_contents,
+                "user",
+                UserOrTurnPart::Zone4Data {
+                    unit_id: &d.unit_id,
+                    text: &d.escaped_xml,
+                    label: &d.label,
+                    atom: &d.atom,
+                },
+            );
+        }
     }
     if let Some(text) = opening_turn_to_send(layout) {
         push_grouped_part(
@@ -448,18 +538,32 @@ fn lower_with_cache(
                                 security_label: part.label.clone(),
                             },
                         )?;
-                        b.push_literal(",\"response\":{\"content\":");
-                        b.push_json_string_slot(
-                            &part.rendered_content,
-                            SlotMeta {
-                                origin: part.label.provenance,
-                                producer_ref: part.part_id.clone(),
-                                security_label: part.label.clone(),
-                            },
-                        )?;
-                        b.push_literal(",\"is_error\":");
-                        b.push_literal(if *is_error { "true" } else { "false" });
-                        b.push_literal("}}}");
+                        let tool_media =
+                            if gemini_3 && layout.request_params.multimodal_tool_responses {
+                                wire_image(&part.atom, &part.part_id)?
+                            } else {
+                                None
+                            };
+                        if let Some(img) = tool_media {
+                            b.push_literal(",\"parts\":[");
+                            emit_gemini_image(&mut b, &img, part_meta(part))?;
+                            b.push_literal("],\"response\":{\"is_error\":");
+                            b.push_literal(if *is_error { "true" } else { "false" });
+                            b.push_literal(",\"status\":\"ok\"}}}");
+                        } else {
+                            b.push_literal(",\"response\":{\"content\":");
+                            b.push_json_string_slot(
+                                &part.rendered_content,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: part.part_id.clone(),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            b.push_literal(",\"is_error\":");
+                            b.push_literal(if *is_error { "true" } else { "false" });
+                            b.push_literal("}}}");
+                        }
                     }
                 },
             }
@@ -480,6 +584,9 @@ fn lower_with_cache(
     b.push_literal(",\"generationConfig\":{\"maxOutputTokens\":");
     b.push_literal(&max_tokens.to_string());
     match layout.target_model.reasoning_plan() {
+        ReasoningPlan::ProviderDefault if layout.request_params.include_thoughts => {
+            b.push_literal(",\"thinkingConfig\":{\"includeThoughts\":true}");
+        }
         ReasoningPlan::ProviderDefault => {}
         ReasoningPlan::Off => {
             require_reasoning_off(
@@ -488,17 +595,74 @@ fn lower_with_cache(
             )?;
             b.push_literal(",\"thinkingConfig\":{\"thinkingBudget\":0}");
         }
-        ReasoningPlan::Effort(level) => b.push_literal(&format!(
-            ",\"thinkingConfig\":{{\"thinkingLevel\":\"{}\"}}",
-            level.wire_name()
-        )),
-        ReasoningPlan::Budget(tokens) => b.push_literal(&format!(
-            ",\"thinkingConfig\":{{\"thinkingBudget\":{tokens}}}"
-        )),
+        ReasoningPlan::Effort(level) => {
+            if layout.request_params.include_thoughts {
+                b.push_literal(&format!(
+                    ",\"thinkingConfig\":{{\"includeThoughts\":true,\"thinkingLevel\":\"{}\"}}",
+                    level.wire_name()
+                ));
+            } else {
+                b.push_literal(&format!(
+                    ",\"thinkingConfig\":{{\"thinkingLevel\":\"{}\"}}",
+                    level.wire_name()
+                ));
+            }
+        }
+        ReasoningPlan::Budget(tokens) => {
+            if layout.request_params.include_thoughts {
+                b.push_literal(&format!(
+                    ",\"thinkingConfig\":{{\"includeThoughts\":true,\"thinkingBudget\":{tokens}}}"
+                ));
+            } else {
+                b.push_literal(&format!(
+                    ",\"thinkingConfig\":{{\"thinkingBudget\":{tokens}}}"
+                ));
+            }
+        }
+    }
+    if let Some(so) = &layout.request_params.structured_output {
+        b.push_literal(",\"responseJsonSchema\":");
+        b.push_raw_json_slot(
+            &so.schema,
+            SlotMeta {
+                origin: ProvenanceOrigin::TrustedDeterministic,
+                producer_ref: "request_params:structured_output".into(),
+                security_label: SecurityLabel::bottom(),
+            },
+        )?;
+        b.push_literal(",\"responseMimeType\":\"application/json\"");
     }
     // Gemini sampling settings live inside `generationConfig`.
     emit_sampling_params(&mut b, &layout.request_params, &SAMPLING_KEYS)?;
     b.push_literal("}");
+
+    if let Some(tc) = &layout.request_params.tool_choice {
+        if layout.request_params.extra.contains_key("toolConfig") {
+            return Err(L3Error::ValidationFailed(
+                "request_params.extra may not set `toolConfig` when typed tool_choice is set"
+                    .into(),
+            ));
+        }
+        b.push_literal(",\"toolConfig\":{\"functionCallingConfig\":{");
+        match tc {
+            crate::l0::ToolChoice::Auto => b.push_literal("\"mode\":\"AUTO\""),
+            crate::l0::ToolChoice::Any => b.push_literal("\"mode\":\"ANY\""),
+            crate::l0::ToolChoice::None => b.push_literal("\"mode\":\"NONE\""),
+            crate::l0::ToolChoice::Tool(name) => {
+                b.push_literal("\"allowedFunctionNames\":[");
+                b.push_json_string_slot(
+                    name,
+                    SlotMeta {
+                        origin: ProvenanceOrigin::TrustedDeterministic,
+                        producer_ref: "request_params:tool_choice".into(),
+                        security_label: SecurityLabel::bottom(),
+                    },
+                )?;
+                b.push_literal("],\"mode\":\"ANY\"");
+            }
+        }
+        b.push_literal("}}");
+    }
 
     if cached_content_name.is_none() {
         emit_system_instruction(&mut b, layout)?;

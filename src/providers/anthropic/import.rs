@@ -62,18 +62,11 @@ pub fn import_anthropic_messages(
                             g.push(TurnPartRole::UserText, labels.user.clone(), text.into());
                         }
                         "image" => {
-                            let src = &block["source"];
-                            let atom = match src["type"].as_str() {
-                                Some("base64") => image_from_base64(
-                                    &bpath,
-                                    src["media_type"].as_str().unwrap_or(""),
-                                    src["data"].as_str().unwrap_or(""),
-                                )?,
-                                Some("url") => {
-                                    image_from_url(&bpath, src["url"].as_str().unwrap_or(""))?
-                                }
-                                _ => return Err(malformed(&bpath, "unknown image source")),
-                            };
+                            let atom = anthropic_image(&block["source"], &bpath)?;
+                            g.push(TurnPartRole::UserText, labels.user.clone(), atom);
+                        }
+                        "document" => {
+                            let atom = anthropic_document(&block["source"], &bpath)?;
                             g.push(TurnPartRole::UserText, labels.user.clone(), atom);
                         }
                         "tool_result" => {
@@ -153,16 +146,60 @@ pub fn import_anthropic_messages(
     g.finish(system_texts)
 }
 
+fn anthropic_image(src: &Value, path: &str) -> Result<ContentAtom, ImportError> {
+    match src["type"].as_str() {
+        Some("base64") => image_from_base64(
+            path,
+            src["media_type"].as_str().unwrap_or(""),
+            src["data"].as_str().unwrap_or(""),
+        ),
+        Some("url") => image_from_url(path, src["url"].as_str().unwrap_or("")),
+        _ => Err(malformed(path, "unknown image source")),
+    }
+}
+
+fn anthropic_document(src: &Value, path: &str) -> Result<ContentAtom, ImportError> {
+    match src["type"].as_str() {
+        Some("base64") => {
+            let data = src["data"].as_str().unwrap_or("");
+            let bytes =
+                crate::media::base64_decode(data).map_err(|e| malformed(path, e.to_string()))?;
+            ContentAtom::pdf_bytes(&bytes, None).map_err(|e| malformed(path, e.to_string()))
+        }
+        Some("url") => {
+            let url = src["url"].as_str().unwrap_or("");
+            ContentAtom::pdf_url(url, None).map_err(|e| malformed(path, e.to_string()))
+        }
+        _ => Err(malformed(path, "unknown document source")),
+    }
+}
+
 fn anthropic_tool_result_content(content: &Value, path: &str) -> Result<ContentAtom, ImportError> {
     match content {
         Value::Null => Ok(ContentAtom::Text(String::new())),
         Value::String(s) => Ok(ContentAtom::Text(s.clone())),
         Value::Array(blocks) => {
+            if blocks.len() == 1 && blocks[0]["type"].as_str() == Some("image") {
+                return anthropic_image(&blocks[0]["source"], &format!("{path}.content[0]"));
+            }
             let mut texts = Vec::new();
+            let mut first_image: Option<ContentAtom> = None;
             for (i, b) in blocks.iter().enumerate() {
                 match b["type"].as_str() {
                     Some("text") => {
                         texts.push(text_of(&b["text"], &format!("{path}.content[{i}]"))?)
+                    }
+                    Some("image") if first_image.is_none() => {
+                        first_image = Some(anthropic_image(
+                            &b["source"],
+                            &format!("{path}.content[{i}]"),
+                        )?);
+                    }
+                    Some("image") => {
+                        return Err(ImportError::UnsupportedContent {
+                            path: format!("{path}.content[{i}]"),
+                            kind: "multiple images in a single tool_result".to_string(),
+                        })
                     }
                     other => {
                         return Err(ImportError::UnsupportedContent {
@@ -171,6 +208,9 @@ fn anthropic_tool_result_content(content: &Value, path: &str) -> Result<ContentA
                         })
                     }
                 }
+            }
+            if let Some(img) = first_image {
+                return Ok(img);
             }
             Ok(ContentAtom::Text(texts.join("\n")))
         }

@@ -518,8 +518,8 @@ fn tool_result_images_go_native_where_the_provider_takes_them() {
         let n = images(provider, &v).len();
         match provider {
             ProviderTarget::Anthropic | ProviderTarget::OpenAiResponses => assert_eq!(n, 1),
-            // Chat Completions tool messages and Gemini function responses take text: the
-            // model gets the descriptor, as before.
+            // Chat Completions tool messages and Gemini function responses (without
+            // `multimodal_tool_responses`) take text: the model gets the descriptor.
             ProviderTarget::OpenAI | ProviderTarget::Gemini => {
                 assert_eq!(n, 0);
                 assert!(body.contains("digest_sha256"));

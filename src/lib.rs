@@ -57,8 +57,8 @@ pub use l2::{
     fork_subagent, FactSegmentInput, KeptPrefixReport, L2Layout, SubagentForkSpec, TailDeltaInput,
 };
 pub use l3::{
-    compile_l2_to_gemini_cached_split, GeminiCachedSplitArtifact, L3Error, L3WireArtifact,
-    WireRequest,
+    compile_l2_to_gemini_cached_split, compile_l2_to_gemini_cached_split_checked,
+    GeminiCachedSplitArtifact, L3Error, L3WireArtifact, WireRequest,
 };
 pub use session::Session;
 
@@ -240,9 +240,10 @@ pub fn compile(
             Err(e) => return Err(e.into()),
             Ok(artifact) => {
                 let measured = l3::measure_artifact(&artifact, oracle);
-                let receipt = CompilationReceipt::build(
+                let mut receipt = CompilationReceipt::build(
                     &plan, &layout, &artifact, measured, attempt, reserved,
                 )?;
+                receipt.l0_digest = l0::digest_l0(input).ok();
                 return Ok(CompilationResult {
                     artifact,
                     layout,

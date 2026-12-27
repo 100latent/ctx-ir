@@ -175,9 +175,28 @@ pub(crate) struct WireImage<'a> {
 impl WireImage<'_> {
     /// The value OpenAI takes as an image URL: a `data:` URL for base64 data.
     pub(crate) fn openai_url(&self) -> String {
-        match self.source {
-            MediaSource::Base64 { data } => format!("data:{};base64,{data}", self.mime_type),
-            MediaSource::Url { url } => url.clone(),
+        if let Some(data) = self.source.as_base64() {
+            format!("data:{};base64,{data}", self.mime_type)
+        } else if let Some(url) = self.source.as_url() {
+            url.to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    pub(crate) fn is_pdf(&self) -> bool {
+        crate::media::WIRE_DOCUMENT_MIME_TYPES.contains(&self.mime_type)
+    }
+
+    pub(crate) fn is_audio(&self) -> bool {
+        crate::media::WIRE_AUDIO_MIME_TYPES.contains(&self.mime_type)
+    }
+
+    pub(crate) fn detail_str(&self) -> &'static str {
+        match self.source.detail() {
+            Some(crate::media::ImageDetail::Low) => "low",
+            Some(crate::media::ImageDetail::Auto) => "auto",
+            Some(crate::media::ImageDetail::High) | None => "high",
         }
     }
 }

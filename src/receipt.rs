@@ -130,6 +130,12 @@ pub struct CompilationReceipt {
     /// Where the cache breakpoints went, the reuse key, and whether the prefix is long
     /// enough for the provider to cache.
     pub cache_plan: crate::cache::CachePlan,
+    /// SHA-256 digest of the L0 input that produced this compilation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l0_digest: Option<String>,
+    /// Join of labels of content the model can actually read in this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_label: Option<SecurityLabel>,
 }
 
 impl CompilationReceipt {
@@ -214,6 +220,8 @@ impl CompilationReceipt {
                 layout,
                 &layout.target_model().effective_capabilities(),
             )?,
+            l0_digest: None,
+            visible_label: Some(layout.visible_label()),
         })
     }
 }
@@ -259,6 +267,15 @@ impl CacheFingerprint {
         }
         if let Some(opening) = layout.opening_turn() {
             settings["opening_turn"] = serde_json::json!(opening);
+        }
+        if !layout.context_profile().is_standard() {
+            settings["context_profile"] = serde_json::json!(layout.context_profile());
+        }
+        if spec.capabilities.is_some() {
+            settings["capabilities"] = serde_json::json!(spec.capabilities);
+        }
+        if !layout.server_tools().is_empty() {
+            settings["server_tools"] = serde_json::json!(layout.server_tools());
         }
         let zones = [
             serde_json::json!(layout.zone0_tool_catalog()),
@@ -315,7 +332,8 @@ pub enum CacheBreak {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CacheExplanation {
-    /// Prefix zones (0-5) identical in both, counted from Zone 0 up to the first change.
+    /// Prefix zones (0-6) identical in both, counted from Zone 0 up to the first change
+    /// (6 when all zones including history match the previous prefix).
     pub unchanged_prefix_zones: u8,
     /// History entries identical in both, counted from the oldest.
     pub unchanged_history_entries: usize,

@@ -40,7 +40,8 @@
 //! [`ImportError::UnsupportedContent`] rather than silently dropped.
 
 pub use crate::providers::anthropic::import_anthropic_messages;
-pub use crate::providers::openai::import_openai_chat;
+pub use crate::providers::gemini::import_gemini_contents;
+pub use crate::providers::openai::{import_openai_chat, import_openai_responses};
 
 use crate::l0::{
     validate_turn_group_with_seen, AuthorityTier, ContentAtom, L0Error, SecurityLabel, TurnGroup,

@@ -53,6 +53,8 @@ public enum ErrorKind
     IncompleteStream,
     /// <summary>The provider answered with an error.</summary>
     Provider,
+    /// <summary>An error kind introduced by a newer release of the Rust library.</summary>
+    Unknown,
 }
 
 /// <summary>What to do with items that are out of date.</summary>
@@ -102,7 +104,9 @@ public sealed class ToolLimit : ISpec
 public sealed class CtxIrException : Exception
 {
     internal CtxIrException(string kind, string message) : base($"{kind}: {message}") =>
-        Kind = Enum.Parse<ErrorKind>(kind.Replace("_", ""), ignoreCase: true);
+        Kind = Enum.TryParse<ErrorKind>(kind.Replace("_", ""), ignoreCase: true, out var parsed)
+            ? parsed
+            : ErrorKind.Unknown;
 
     public ErrorKind Kind { get; }
 }

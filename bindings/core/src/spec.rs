@@ -3,15 +3,18 @@
 use crate::{overlay, BindingError};
 use ctx_ir::{
     builder::ContextBuilder,
-    import::{import_anthropic_messages, import_openai_chat, ImportLabels},
+    import::{
+        import_anthropic_messages, import_gemini_contents, import_openai_chat,
+        import_openai_responses, ImportLabels,
+    },
     l0::{
         AttemptPolicy, AuthorityTier, ContentAtom, DisclosureScope, FactBlock, FactStatus,
         InstructionRole, L0ContextInput, PriorityTier, ProvenanceOrigin, ProviderTarget,
-        SecurityLabel, TurnGroup,
+        ReasoningSummary, SecurityLabel, ServerTool, StructuredOutput, ToolChoice, TurnGroup,
     },
     lineage::{Lineage, StaleAction},
     permissions::{MixedToolRule, ToolPermissions},
-    profile::ContextProfile,
+    profile::{ContextProfile, TargetCapabilities},
     reasoning::{Reasoning, ReasoningEffort},
     TailDeltaInput,
 };
@@ -67,6 +70,26 @@ pub(crate) struct ContextSpec {
     stop_sequences: Option<Vec<String>>,
     #[serde(default)]
     extra_params: BTreeMap<String, Value>,
+    #[serde(default)]
+    structured_output: Option<StructuredOutput>,
+    #[serde(default)]
+    tool_choice: Option<ToolChoice>,
+    #[serde(default)]
+    parallel_tool_calls: Option<bool>,
+    #[serde(default)]
+    include_encrypted_reasoning: Option<bool>,
+    #[serde(default)]
+    reasoning_summary: Option<ReasoningSummary>,
+    #[serde(default)]
+    include_thoughts: Option<bool>,
+    #[serde(default)]
+    multimodal_tool_responses: Option<bool>,
+    #[serde(default)]
+    capabilities: Option<TargetCapabilities>,
+    #[serde(default)]
+    server_tools: Vec<ServerTool>,
+    #[serde(default)]
+    max_disclosure: Option<BTreeMap<String, DisclosureScope>>,
     #[serde(default)]
     lineage: Vec<LineageOp>,
     #[serde(default)]
@@ -133,6 +156,8 @@ pub(crate) enum UnitOp {
         name: String,
         description: String,
         input_schema: Value,
+        #[serde(default)]
+        strict: bool,
     },
     Memory {
         id: String,
@@ -207,6 +232,20 @@ pub(crate) enum HistoryOp {
     },
     OpenaiMessages {
         messages: Value,
+        #[serde(default)]
+        tool_labels: BTreeMap<String, Value>,
+    },
+    OpenaiResponsesMessages {
+        items: Value,
+        #[serde(default)]
+        instructions: Option<Value>,
+        #[serde(default)]
+        tool_labels: BTreeMap<String, Value>,
+    },
+    GeminiContents {
+        contents: Value,
+        #[serde(default)]
+        system_instruction: Option<Value>,
         #[serde(default)]
         tool_labels: BTreeMap<String, Value>,
     },
@@ -415,7 +454,14 @@ impl UnitOp {
                 name,
                 description,
                 input_schema,
-            } => b.tool(name, description, input_schema),
+                strict,
+            } => {
+                if strict {
+                    b.tool_strict(name, description, input_schema)
+                } else {
+                    b.tool(name, description, input_schema)
+                }
+            }
             Self::Memory {
                 id,
                 content,
@@ -487,6 +533,24 @@ impl HistoryOp {
                 messages,
                 tool_labels,
             } => b.import(import_openai_chat(&messages, &import_labels(tool_labels)?)?),
+            Self::OpenaiResponsesMessages {
+                items,
+                instructions,
+                tool_labels,
+            } => b.import(import_openai_responses(
+                &items,
+                instructions.as_ref(),
+                &import_labels(tool_labels)?,
+            )?),
+            Self::GeminiContents {
+                contents,
+                system_instruction,
+                tool_labels,
+            } => b.import(import_gemini_contents(
+                &contents,
+                system_instruction.as_ref(),
+                &import_labels(tool_labels)?,
+            )?),
             Self::ReadFrom { source, version } => b.read_from(source, version),
             Self::DerivedFrom { parents } => b.derived_from(parents),
         })
@@ -519,6 +583,17 @@ impl ContextSpec {
             temperature => temperature,
             top_p => top_p,
             stop_sequences => stop_sequences,
+            structured_output => structured_output,
+            tool_choice => tool_choice,
+            parallel_tool_calls => parallel_tool_calls,
+            include_encrypted_reasoning => include_encrypted_reasoning,
+            reasoning_summary => reasoning_summary,
+            include_thoughts => include_thoughts,
+            multimodal_tool_responses => multimodal_tool_responses,
+            capabilities => capabilities,
+        }
+        for st in self.server_tools {
+            b = b.server_tool(st);
         }
         if let Some(reasoning) = self.reasoning {
             b = b.reasoning_mode(reasoning.into());
@@ -533,6 +608,11 @@ impl ContextSpec {
                         ToolLimit::Max(provenance) => permissions.limit(tool, provenance),
                     };
                 }
+                if let Some(disc) = self.max_disclosure {
+                    for (tool, scope) in disc {
+                        permissions = permissions.max_disclosure(tool, scope);
+                    }
+                }
                 b = b.tool_permissions(permissions);
             }
             (None, Some(_)) => {
@@ -546,6 +626,7 @@ impl ContextSpec {
             b = b.context_profile(match profile.as_str() {
                 Some("standard") => ContextProfile::standard(),
                 Some("two_segment") => ContextProfile::two_segment(),
+                Some("mcp_stable") => ContextProfile::mcp_stable(),
                 _ => serde_json::from_value(profile)
                     .map_err(|e| BindingError::request(format!("context_profile: {e}")))?,
             });

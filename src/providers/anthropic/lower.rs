@@ -3,7 +3,6 @@
 use crate::l0::{ContentAtom, ProvenanceOrigin, ProviderTarget, SecurityLabel, TurnPartRole};
 use crate::l2::{L2Layout, TailEntry};
 use crate::l3::{L3Error, L3WireArtifact};
-use crate::media::MediaSource;
 use crate::profile::ThinkingMode;
 use crate::providers::wire::*;
 use crate::reasoning::ReasoningPlan;
@@ -29,27 +28,33 @@ const SAMPLING_KEYS: SamplingKeys = SamplingKeys {
     stop: Some("stop_sequences"),
 };
 
-/// Anthropic `image` block body, after `{` (and any `cache_control`), through `}`.
+/// Anthropic `image` or `document` (PDF) block body, after `{` (and any `cache_control`), through `}`.
 fn emit_anthropic_image(
     b: &mut WireJsonBuilder,
     img: &WireImage<'_>,
     meta: SlotMeta,
 ) -> Result<(), L3Error> {
-    match img.source {
-        MediaSource::Base64 { data } => {
-            b.push_literal("\"source\":{\"data\":");
-            b.push_media_slot(data, meta, img.billed_tokens)?;
-            b.push_literal(",\"media_type\":");
-            b.push_json_literal(img.mime_type)?;
-            b.push_literal(",\"type\":\"base64\"}");
-        }
-        MediaSource::Url { url } => {
-            b.push_literal("\"source\":{\"type\":\"url\",\"url\":");
-            b.push_media_slot(url, meta, img.billed_tokens)?;
-            b.push_literal("}");
-        }
+    if img.is_audio() {
+        return Err(L3Error::ValidationFailed(format!(
+            "Anthropic does not accept audio payloads ('{}', {})",
+            meta.producer_ref, img.mime_type
+        )));
     }
-    b.push_literal(",\"type\":\"image\"}");
+    let block_type = if img.is_pdf() { "document" } else { "image" };
+    if let Some(data) = img.source.as_base64() {
+        b.push_literal("\"source\":{\"data\":");
+        b.push_media_slot(data, meta, img.billed_tokens)?;
+        b.push_literal(",\"media_type\":");
+        b.push_json_literal(img.mime_type)?;
+        b.push_literal(",\"type\":\"base64\"}");
+    } else if let Some(url) = img.source.as_url() {
+        b.push_literal("\"source\":{\"type\":\"url\",\"url\":");
+        b.push_media_slot(url, meta, img.billed_tokens)?;
+        b.push_literal("}");
+    }
+    b.push_literal(",\"type\":\"");
+    b.push_literal(block_type);
+    b.push_literal("\"}");
     Ok(())
 }
 
@@ -202,7 +207,31 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         }
     }
     let static_used = plan.static_breakpoints.len();
-    let tail_bp = zone5_entry_ends.last().map(|&(m, p, _)| (m, p));
+    let cc_literal = if layout.context_profile.cache_ttl == crate::profile::CacheTtl::Anthropic1h {
+        "\"cache_control\":{\"ttl\":\"1h\",\"type\":\"ephemeral\"},"
+    } else {
+        "\"cache_control\":{\"type\":\"ephemeral\"},"
+    };
+    let tail_bp = zone5_entry_ends.last().and_then(|&(m, p, _)| {
+        // Thinking blocks cannot carry `cache_control`; fall back to the preceding
+        // non-reasoning block inside the same message when present.
+        let (_, parts) = grouped_messages.get(m)?;
+        let is_reasoning_at = |idx: usize| {
+            matches!(
+                parts.get(idx),
+                Some(UserOrTurnPart::TurnPart(pt))
+                    if matches!(pt.role, TurnPartRole::AssistantReasoning { .. })
+            )
+        };
+        if is_reasoning_at(p) {
+            (0..p)
+                .rev()
+                .find(|&idx| !is_reasoning_at(idx))
+                .map(|idx| (m, idx))
+        } else {
+            Some((m, p))
+        }
+    });
     let lookback_bp = match zone5_entry_ends.as_slice() {
         [.., (pm, pp, _), (_, _, last_blocks)]
             if *last_blocks > cache_lookback_blocks
@@ -244,7 +273,7 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 }
                 b.push_literal("{");
                 if (emit_z4_bp || emit_tail_bp) && breakpoints_used < max_anthropic_breakpoints {
-                    b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
+                    b.push_literal(cc_literal);
                     breakpoints_used += 1;
                 }
                 emit_anthropic_image(&mut b, &img, image_meta(&meta))?;
@@ -260,7 +289,7 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 && !is_reasoning
                 && breakpoints_used < max_anthropic_breakpoints
             {
-                b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
+                b.push_literal(cc_literal);
                 breakpoints_used += 1;
             }
             match item {
@@ -450,7 +479,7 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         }
         b.push_literal("{");
         if sys_bp_indices.contains(&idx) && breakpoints_used < max_anthropic_breakpoints {
-            b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
+            b.push_literal(cc_literal);
             breakpoints_used += 1;
         }
         b.push_literal("\"text\":");
@@ -467,30 +496,17 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     b.push_literal("]");
 
     let mut params = layout.request_params.clone();
-    match layout.target_model.reasoning_plan() {
-        ReasoningPlan::ProviderDefault => {}
+    let mut output_config_map: Option<serde_json::Map<String, serde_json::Value>> = None;
+    let effort_level = match layout.target_model.reasoning_plan() {
+        ReasoningPlan::ProviderDefault => None,
         ReasoningPlan::Off => {
             require_reasoning_off(&layout.target_model, &caps)?;
             b.push_literal(",\"thinking\":{\"type\":\"disabled\"}");
+            None
         }
         ReasoningPlan::Effort(level) => {
-            // Effort shares `output_config` with settings a caller may pass through, such
-            // as a structured output format.
-            let mut config =
-                match params.extra.remove("output_config") {
-                    None => serde_json::Map::new(),
-                    Some(serde_json::Value::Object(map)) if !map.contains_key("effort") => map,
-                    Some(_) => return Err(L3Error::ValidationFailed(
-                        "request_params.extra may not set `output_config.effort`, which ctx-ir \
-                         writes from the reasoning setting"
-                            .into(),
-                    )),
-                };
-            config.insert("effort".into(), level.wire_name().into());
-            let config = canonical_json(&serde_json::Value::Object(config))?;
-            b.push_literal(&format!(
-                ",\"output_config\":{config},\"thinking\":{{\"type\":\"adaptive\"}}"
-            ));
+            b.push_literal(",\"thinking\":{\"type\":\"adaptive\"}");
+            Some(level)
         }
         ReasoningPlan::Budget(tokens) if caps.thinking == ThinkingMode::Budgeted => {
             if tokens < 1_024 {
@@ -502,22 +518,108 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
             b.push_literal(&format!(
                 ",\"thinking\":{{\"budget_tokens\":{tokens},\"type\":\"enabled\"}}"
             ));
+            None
         }
         // Claude 4.6 and later take adaptive thinking; a fixed `budget_tokens` is rejected
         // with a 400 on current models. The budget still reserves output room.
-        ReasoningPlan::Budget(_) => b.push_literal(",\"thinking\":{\"type\":\"adaptive\"}"),
+        ReasoningPlan::Budget(_) => {
+            b.push_literal(",\"thinking\":{\"type\":\"adaptive\"}");
+            None
+        }
+    };
+
+    if effort_level.is_some() || params.structured_output.is_some() {
+        let mut config = match params.extra.remove("output_config") {
+            None => serde_json::Map::new(),
+            Some(serde_json::Value::Object(map)) => map,
+            Some(_) => {
+                return Err(L3Error::ValidationFailed(
+                    "request_params.extra.output_config must be a JSON object".into(),
+                ))
+            }
+        };
+        if let Some(level) = effort_level {
+            if config.contains_key("effort") {
+                return Err(L3Error::ValidationFailed(
+                    "request_params.extra may not set `output_config.effort`, which ctx-ir \
+                     writes from the reasoning setting"
+                        .into(),
+                ));
+            }
+            config.insert("effort".into(), level.wire_name().into());
+        }
+        if let Some(so) = &params.structured_output {
+            if config.contains_key("format") {
+                return Err(L3Error::ValidationFailed(
+                    "request_params.extra may not set `output_config.format` when structured_output is set"
+                        .into(),
+                ));
+            }
+            config.insert(
+                "format".into(),
+                serde_json::json!({
+                    "type": "json_schema",
+                    "schema": so.schema,
+                }),
+            );
+        }
+        output_config_map = Some(config);
+    }
+    if let Some(config) = output_config_map {
+        let config = canonical_json(&serde_json::Value::Object(config))?;
+        b.push_literal(&format!(",\"output_config\":{config}"));
     }
 
-    if !layout.zone0_tool_catalog.is_empty() {
+    if params.tool_choice.is_some()
+        || (params.parallel_tool_calls == Some(false) && !layout.zone0_tool_catalog.is_empty())
+    {
+        if params.extra.contains_key("tool_choice") {
+            return Err(L3Error::ValidationFailed(
+                "request_params.extra may not set `tool_choice` when typed tool_choice/parallel_tool_calls is set".into(),
+            ));
+        }
+        let tc = params
+            .tool_choice
+            .as_ref()
+            .unwrap_or(&crate::l0::ToolChoice::Auto);
+        let disable_par =
+            params.parallel_tool_calls == Some(false) && !matches!(tc, crate::l0::ToolChoice::None);
+        b.push_literal(",\"tool_choice\":{");
+        if disable_par {
+            b.push_literal("\"disable_parallel_tool_use\":true,");
+        }
+        match tc {
+            crate::l0::ToolChoice::Auto => b.push_literal("\"type\":\"auto\""),
+            crate::l0::ToolChoice::Any => b.push_literal("\"type\":\"any\""),
+            crate::l0::ToolChoice::None => b.push_literal("\"type\":\"none\""),
+            crate::l0::ToolChoice::Tool(name) => {
+                b.push_literal("\"name\":");
+                b.push_json_string_slot(
+                    name,
+                    SlotMeta {
+                        origin: ProvenanceOrigin::TrustedDeterministic,
+                        producer_ref: "request_params:tool_choice".into(),
+                        security_label: SecurityLabel::bottom(),
+                    },
+                )?;
+                b.push_literal(",\"type\":\"tool\"");
+            }
+        }
+        b.push_literal("}");
+    }
+
+    if !layout.zone0_tool_catalog.is_empty() || !layout.server_tools.is_empty() {
         b.push_literal(",\"tools\":[");
-        let last_idx = layout.zone0_tool_catalog.len() - 1;
+        let last_idx = layout.zone0_tool_catalog.len().saturating_sub(1);
+        let mut emitted = 0usize;
         for (idx, t) in layout.zone0_tool_catalog.iter().enumerate() {
-            if idx > 0 {
+            if emitted > 0 {
                 b.push_literal(",");
             }
+            emitted += 1;
             b.push_literal("{");
             if place_tool_bp && idx == last_idx && breakpoints_used < max_anthropic_breakpoints {
-                b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
+                b.push_literal(cc_literal);
                 breakpoints_used += 1;
             }
             b.push_literal("\"description\":");
@@ -547,7 +649,64 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                     security_label: t.label.clone(),
                 },
             )?;
+            if t.tool.strict {
+                b.push_literal(",\"strict\":true");
+            }
             b.push_literal("}");
+        }
+        for (si, st) in layout.server_tools.iter().enumerate() {
+            let entry = match st {
+                crate::l0::ServerTool::WebSearch {
+                    allowed_domains,
+                    blocked_domains,
+                    max_uses,
+                } => {
+                    let mut m = serde_json::Map::new();
+                    if !allowed_domains.is_empty() {
+                        m.insert("allowed_domains".into(), serde_json::json!(allowed_domains));
+                    }
+                    if !blocked_domains.is_empty() {
+                        m.insert("blocked_domains".into(), serde_json::json!(blocked_domains));
+                    }
+                    if let Some(mu) = max_uses {
+                        m.insert("max_uses".into(), serde_json::json!(mu));
+                    }
+                    m.insert("name".into(), serde_json::json!("web_search"));
+                    m.insert("type".into(), serde_json::json!("web_search_20250305"));
+                    serde_json::Value::Object(m)
+                }
+                crate::l0::ServerTool::CodeExecution => serde_json::json!({
+                    "name": "code_execution",
+                    "type": "code_execution_20250522"
+                }),
+                crate::l0::ServerTool::RemoteMcp {
+                    server_label,
+                    server_url,
+                    allowed_tools,
+                } => serde_json::json!({
+                    "allowed_tools": allowed_tools,
+                    "name": server_label,
+                    "type": "mcp_toolset",
+                    "url": server_url
+                }),
+                other => {
+                    return Err(L3Error::ValidationFailed(format!(
+                        "Anthropic does not support server tool {other:?}"
+                    )));
+                }
+            };
+            if emitted > 0 {
+                b.push_literal(",");
+            }
+            emitted += 1;
+            b.push_raw_json_slot(
+                &entry,
+                SlotMeta {
+                    origin: ProvenanceOrigin::TrustedDeterministic,
+                    producer_ref: format!("server_tool:{si}"),
+                    security_label: SecurityLabel::bottom(),
+                },
+            )?;
         }
         b.push_literal("]");
     }

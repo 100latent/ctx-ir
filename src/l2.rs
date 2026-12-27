@@ -243,6 +243,8 @@ pub struct L2Layout {
         skip_serializing_if = "crate::lineage::LineageState::is_empty"
     )]
     pub(crate) lineage: LineageState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) server_tools: Vec<crate::l0::ServerTool>,
     pub(crate) usable_input_budget: u32,
     pub(crate) prefix_tokens_used: u32,
     pub(crate) tail_tokens_used: u32,
@@ -270,8 +272,9 @@ impl L2Layout {
     /// Like [`L1Plan::verify`] this checks consistency, not authenticity.
     pub fn verify(&self) -> Result<(), CompileError> {
         self.verify_prefix_and_labels()?;
+        let mut seen_call_ids = HashSet::new();
         for entry in &self.zone5_history_and_deltas.entries {
-            verify_tail_entry(entry, &self.policy)?;
+            verify_tail_entry(entry, &self.policy, &mut seen_call_ids)?;
         }
         lineage::verify_settled(self)
     }
@@ -300,6 +303,59 @@ impl L2Layout {
             || !self.zone3_frozen_facts.iter().all(|f| trusted(&f.label))
         {
             return bad("Zones 0-3 hold content that is not TrustedDeterministic");
+        }
+        let max_usable = crate::l1::compute_usable_budget(&self.target_model)?;
+        if self.usable_input_budget > max_usable {
+            return bad("usable_input_budget exceeds model maximum");
+        }
+        if self.policy.blind_evaluation {
+            for f in &self.zone3_frozen_facts {
+                if let ContentAtom::Fact(fb) = &f.atom {
+                    if fb.standing_score_bp.is_some() {
+                        return bad("Zone 3 fact keeps standing_score_bp under blind_evaluation");
+                    }
+                }
+            }
+        }
+        for d in &self.zone4_mission_memory {
+            let decision = evaluate_ifc(
+                &self.policy,
+                &d.label,
+                AtomClass::from_atom(&d.atom, false),
+                RetentionClass::Optional,
+            );
+            let redacted = match decision {
+                IfcDecision::AdmitFull { elide_standing } => {
+                    if elide_standing {
+                        if let ContentAtom::Fact(fb) = &d.atom {
+                            if fb.standing_score_bp.is_some() {
+                                return bad(
+                                    "Zone 4 fact keeps standing_score_bp under blind_evaluation",
+                                );
+                            }
+                        }
+                    }
+                    false
+                }
+                IfcDecision::AdmitRedactedProjection { .. } => {
+                    if !is_redacted_atom(&d.atom) {
+                        return bad("Zone 4 data segment is not stored redacted");
+                    }
+                    true
+                }
+                IfcDecision::Omit(_) | IfcDecision::RefuseRequired(_) => {
+                    return bad("Zone 4 data segment should have been omitted");
+                }
+            };
+            let (expected_payload, _) = render_atom_payload(&d.atom)?;
+            let expected_xml = escape_marked_data(
+                &wire_unit_id(&d.unit_id, redacted),
+                d.label.provenance,
+                &expected_payload,
+            );
+            if d.escaped_xml != expected_xml {
+                return bad("Zone 4 data segment escaped_xml does not match its atom");
+            }
         }
         let digest = compute_frozen_prefix_digest(
             &self.zone0_tool_catalog,
@@ -384,6 +440,7 @@ impl L2Layout {
         }
         check_attempt_taint(&self.policy, &self.attempt_taint)
             .map_err(CompileError::AttemptRefusedByPolicy)?;
+        crate::l1::validate_server_tools(&self.policy, &self.server_tools)?;
         Ok(())
     }
 
@@ -419,6 +476,10 @@ impl L2Layout {
 
     pub fn request_params(&self) -> &RequestParams {
         &self.request_params
+    }
+
+    pub fn server_tools(&self) -> &[crate::l0::ServerTool] {
+        &self.server_tools
     }
 
     pub fn usable_input_budget(&self) -> u32 {
@@ -559,6 +620,321 @@ impl L2Layout {
         }
         Ok((next, settled.report))
     }
+
+    /// Reconstructs an [`L0ContextInput`] representing this layout (for recompilation under
+    /// a tighter policy via `Session::tighten_policy`).
+    pub fn to_l0_input(&self) -> Result<L0ContextInput, CompileError> {
+        self.verify()?;
+        let mut units = Vec::new();
+        for t in &self.zone0_tool_catalog {
+            let mut u = SourceUnit::new(
+                t.unit_id.clone(),
+                t.label.clone(),
+                Retention::Required(RequiredReason::ToolCatalog),
+                ContentAtom::Text(String::new()),
+            );
+            u.display_name = t.tool.name.clone();
+            u.verifiable_claim = true;
+            u.tool_definition = Some(t.tool.clone());
+            units.push(u);
+        }
+        for p in &self.zone1_tenant_policy {
+            let mut u = SourceUnit::new(
+                p.unit_id.clone(),
+                p.label.clone(),
+                Retention::Required(RequiredReason::OrgPolicy),
+                ContentAtom::Text(p.content.clone()),
+            );
+            u.display_name = p.display_name.clone();
+            u.verifiable_claim = true;
+            units.push(u);
+        }
+        for r in &self.zone2_role_playbook {
+            let mut u = SourceUnit::new(
+                r.unit_id.clone(),
+                r.label.clone(),
+                Retention::Required(RequiredReason::SystemLayer),
+                ContentAtom::Text(r.content.clone()),
+            );
+            u.display_name = r.display_name.clone();
+            u.verifiable_claim = true;
+            units.push(u);
+        }
+        for f in &self.zone3_frozen_facts {
+            let reason = if f.status == FactStatus::Disputed {
+                RequiredReason::DisputedFact
+            } else {
+                RequiredReason::ScopeAnchoredFact
+            };
+            let mut u = SourceUnit::new(
+                f.unit_id.clone(),
+                f.label.clone(),
+                Retention::Required(reason),
+                f.atom.clone(),
+            );
+            u.display_name = f.display_name.clone();
+            u.verifiable_claim = true;
+            units.push(u);
+        }
+        for d in &self.zone4_mission_memory {
+            let mut u = SourceUnit::new(
+                d.unit_id.clone(),
+                d.label.clone(),
+                Retention::Optional {
+                    tier: crate::l0::PriorityTier::P1High,
+                    score_bp: 7_000,
+                    zone_hint: crate::l0::OptionalZone::MissionMemory,
+                },
+                d.atom.clone(),
+            );
+            u.display_name = d.display_name.clone();
+            units.push(u);
+        }
+        let mut history = Vec::new();
+        for entry in &self.zone5_history_and_deltas.entries {
+            match entry {
+                TailEntry::Turn(t) => history.push(t.original_turn.clone()),
+                TailEntry::Delta(d) => {
+                    let mut u = SourceUnit::new(
+                        d.delta_id.clone(),
+                        d.label.clone(),
+                        Retention::Optional {
+                            tier: crate::l0::PriorityTier::P1High,
+                            score_bp: 7_000,
+                            zone_hint: crate::l0::OptionalZone::MissionMemory,
+                        },
+                        d.atom.clone(),
+                    );
+                    u.display_name = d.display_name.clone();
+                    units.push(u);
+                }
+            }
+        }
+        let mut out = L0ContextInput::new(self.target_model.clone());
+        out.tenant_id = self.tenant_id.clone();
+        out.execution_id = self.execution_id.clone();
+        out.policy = self.policy.clone();
+        out.request_params = self.request_params.clone();
+        out.context_profile = self.context_profile.clone();
+        out.opening_turn = self.opening_turn.clone();
+        out.lineage = self.lineage.declared.clone();
+        out.server_tools = self.server_tools.clone();
+        out.units = units;
+        out.history = history;
+        validate_l0_input(&out)?;
+        Ok(out)
+    }
+
+    /// Erases content matching `key_ids` or `subjects` (with transitive closure across
+    /// `content_key_ids`) from Zones 4-5 while preserving tool call/result pairing.
+    ///
+    /// Matching Zone 4 units and Zone 5 deltas are dropped. Matching Zone 5 turn parts are
+    /// replaced with redacted-valid tombstones (matching `AssistantReasoning` parts are
+    /// dropped). Recomputes prefix digests, token counts, and `attempt_taint`, then runs
+    /// [`L2Layout::verify`].
+    pub fn erase(
+        &self,
+        key_ids: &BTreeSet<String>,
+        subjects: &BTreeSet<String>,
+        oracle: &dyn MeasureOracle,
+    ) -> Result<(Self, LiveErasureReport), CompileError> {
+        self.verify()?;
+        let label_matches = |l: &SecurityLabel, keys: &BTreeSet<String>| -> bool {
+            l.content_key_ids.iter().any(|k| keys.contains(k))
+                || matches!(&l.encryption_scope, crate::l0::EncryptionScope::Subjects(ss) if ss.iter().any(|s| subjects.contains(s)))
+        };
+
+        // Fixed-point transitive expansion over content_key_ids.
+        let mut erased_keys = key_ids.clone();
+        loop {
+            let before = erased_keys.len();
+            for d in &self.zone4_mission_memory {
+                if label_matches(&d.label, &erased_keys) {
+                    erased_keys.extend(d.label.content_key_ids.iter().cloned());
+                }
+            }
+            for entry in &self.zone5_history_and_deltas.entries {
+                match entry {
+                    TailEntry::Delta(d) => {
+                        if label_matches(&d.label, &erased_keys) {
+                            erased_keys.extend(d.label.content_key_ids.iter().cloned());
+                        }
+                    }
+                    TailEntry::Turn(t) => {
+                        for p in &t.original_turn.parts {
+                            if label_matches(&p.label, &erased_keys) {
+                                erased_keys.extend(p.label.content_key_ids.iter().cloned());
+                            }
+                        }
+                    }
+                }
+            }
+            if erased_keys.len() == before {
+                break;
+            }
+        }
+
+        let scrub_label = |l: &SecurityLabel| -> SecurityLabel {
+            let mut next = l.clone();
+            next.content_key_ids.retain(|k| !erased_keys.contains(k));
+            if let crate::l0::EncryptionScope::Subjects(ss) = &mut next.encryption_scope {
+                ss.retain(|s| !subjects.contains(s));
+                if ss.is_empty() {
+                    next.encryption_scope = crate::l0::EncryptionScope::Tenant;
+                }
+            }
+            next.normalized()
+        };
+
+        let mut next = self.clone();
+        let mut report = LiveErasureReport::new(erased_keys.clone());
+
+        let mut kept_z4 = Vec::with_capacity(self.zone4_mission_memory.len());
+        for d in &self.zone4_mission_memory {
+            if label_matches(&d.label, &erased_keys) {
+                report.removed_zone4_units.push(d.unit_id.clone());
+            } else {
+                kept_z4.push(d.clone());
+            }
+        }
+        next.zone4_mission_memory = kept_z4;
+
+        let mut seen_call_ids = HashSet::new();
+        let mut kept_entries = Vec::with_capacity(self.zone5_history_and_deltas.entries.len());
+        for entry in &self.zone5_history_and_deltas.entries {
+            match entry {
+                TailEntry::Delta(d) => {
+                    if label_matches(&d.label, &erased_keys) {
+                        report.removed_deltas.push(d.delta_id.clone());
+                    } else {
+                        kept_entries.push(TailEntry::Delta(d.clone()));
+                    }
+                }
+                TailEntry::Turn(t) => {
+                    let mut source = t.original_turn.clone();
+                    let mut changed = false;
+                    let mut new_parts = Vec::with_capacity(source.parts.len());
+                    for mut p in source.parts.drain(..) {
+                        let matched = label_matches(&p.label, &erased_keys);
+                        if !matched {
+                            new_parts.push(p);
+                            continue;
+                        }
+                        changed = true;
+                        report.tombstoned_parts.push(p.id.clone());
+                        if matches!(p.role, TurnPartRole::AssistantReasoning { .. }) {
+                            continue;
+                        }
+                        let clean_label = scrub_label(&p.label);
+                        let decision = evaluate_ifc(
+                            &next.policy,
+                            &clean_label,
+                            AtomClass::TypedJson,
+                            RetentionClass::Optional,
+                        );
+                        let tombstone_atom = ContentAtom::TypedJson(serde_json::json!({
+                            "digest_sha256": sha256_hex(p.id.as_bytes()),
+                            "redacted": true,
+                            "redaction_reason": crate::ifc::RedactionReason::IrreversibleWebTaint.marker(),
+                        }));
+                        p.label = clean_label;
+                        p.atom = if matches!(decision, IfcDecision::AdmitRedactedProjection { .. }) {
+                            project_atom(&tombstone_atom, &p.id, &p.id, decision)
+                        } else {
+                            tombstone_atom
+                        };
+                        if let TurnPartRole::AssistantToolUse { arguments, .. } = &mut p.role {
+                            *arguments = crate::ifc::redact_json_value(arguments);
+                            p.atom = ContentAtom::Text(String::new());
+                        }
+                        new_parts.push(p);
+                    }
+                    if changed {
+                        if new_parts.is_empty() {
+                            continue;
+                        }
+                        source.parts = new_parts;
+                        source.aggregated_label = scrub_label(&source.recompute_aggregated_label());
+                        kept_entries.push(TailEntry::Turn(lower_turn_group(
+                            &source,
+                            &mut seen_call_ids,
+                        )?));
+                    } else {
+                        for p in &t.parts {
+                            if let TurnPartRole::AssistantToolUse { call_id, .. } = &p.role {
+                                seen_call_ids.insert(call_id.clone());
+                            }
+                        }
+                        kept_entries.push(TailEntry::Turn(t.clone()));
+                    }
+                }
+            }
+        }
+        next.zone5_history_and_deltas.entries = kept_entries;
+
+        // Recompute taint strictly from surviving content.
+        let mut taint = SecurityLabel::bottom();
+        for l in next
+            .zone0_tool_catalog
+            .iter()
+            .map(|t| &t.label)
+            .chain(next.zone1_tenant_policy.iter().map(|p| &p.label))
+            .chain(next.zone2_role_playbook.iter().map(|p| &p.label))
+            .chain(next.zone3_frozen_facts.iter().map(|f| &f.label))
+            .chain(next.zone4_mission_memory.iter().map(|d| &d.label))
+            .chain(next.zone5_history_and_deltas.entries.iter().map(|e| match e {
+                TailEntry::Turn(t) => &t.aggregated_label,
+                TailEntry::Delta(d) => &d.label,
+            }))
+        {
+            taint = taint.join(l);
+        }
+        next.attempt_taint = taint.normalized();
+
+        next.prefix_tokens_used = measure_prefix_tokens(
+            &next.target_model,
+            &next.zone0_tool_catalog,
+            &next.zone1_tenant_policy,
+            &next.zone2_role_playbook,
+            &next.zone3_frozen_facts,
+            &next.zone4_mission_memory,
+            oracle,
+        )?;
+        next.frozen_prefix_digest = compute_frozen_prefix_digest(
+            &next.zone0_tool_catalog,
+            &next.zone1_tenant_header,
+            &next.zone1_tenant_policy,
+            &next.zone2_role_playbook,
+            &next.zone3_frozen_facts,
+            &next.zone4_mission_memory,
+        )?;
+        next.tail_tokens_used =
+            measure_tail_tokens(&next.zone5_history_and_deltas.entries, oracle)?;
+        next.verify()?;
+        Ok((next, report))
+    }
+}
+
+/// Summary of a live erasure performed via [`L2Layout::erase`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LiveErasureReport {
+    pub erased_keys: BTreeSet<String>,
+    pub removed_zone4_units: Vec<String>,
+    pub removed_deltas: Vec<String>,
+    pub tombstoned_parts: Vec<String>,
+}
+
+impl LiveErasureReport {
+    /// Creates an empty report for the given initial/resolved erased key set.
+    pub fn new(erased_keys: BTreeSet<String>) -> Self {
+        Self {
+            erased_keys,
+            removed_zone4_units: Vec::new(),
+            removed_deltas: Vec::new(),
+            tombstoned_parts: Vec::new(),
+        }
+    }
 }
 
 /// Report emitted by `append_delta` proving Zones 0-4 remained byte-identical.
@@ -595,7 +971,11 @@ fn compute_frozen_prefix_digest(
 
 /// Checks a stored Zone 5 entry: IFC still admits it, content IFC redacts is in redacted
 /// form, and the text that goes on the wire is what its source renders to.
-fn verify_tail_entry(entry: &TailEntry, policy: &AttemptPolicy) -> Result<(), CompileError> {
+fn verify_tail_entry(
+    entry: &TailEntry,
+    policy: &AttemptPolicy,
+    seen_call_ids: &mut HashSet<String>,
+) -> Result<(), CompileError> {
     let bad = |id: &str, why: &str| {
         Err(CompileError::InconsistentState(format!(
             "history entry '{id}' {why}"
@@ -607,7 +987,7 @@ fn verify_tail_entry(entry: &TailEntry, policy: &AttemptPolicy) -> Result<(), Co
             for part in &source.parts {
                 verify_projected_part(policy, part)?;
             }
-            let mut expected = lower_turn_group(source, &mut HashSet::new())?;
+            let mut expected = lower_turn_group(source, seen_call_ids)?;
             // A compaction summary is always wrapped as data, whatever its label.
             for (want, got) in expected.parts.iter_mut().zip(&turn.parts) {
                 if want.role == TurnPartRole::UserText
@@ -628,6 +1008,7 @@ fn verify_tail_entry(entry: &TailEntry, policy: &AttemptPolicy) -> Result<(), Co
             }
         }
         TailEntry::Delta(delta) => {
+            crate::l0::validate_media(&delta.delta_id, &delta.atom)?;
             let decision = evaluate_ifc(
                 policy,
                 &delta.label,
@@ -932,6 +1313,10 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         )?));
     }
 
+    if plan.context_profile.sort_tools {
+        zone0_tool_catalog.sort_by(|a, b| a.tool.name.cmp(&b.tool.name));
+    }
+
     let frozen_prefix_digest = compute_frozen_prefix_digest(
         &zone0_tool_catalog,
         &zone1_tenant_header,
@@ -951,6 +1336,7 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         context_profile: plan.context_profile.clone(),
         opening_turn: plan.opening_turn.clone(),
         lineage,
+        server_tools: plan.server_tools.clone(),
         usable_input_budget: plan.budget.usable_input_budget,
         prefix_tokens_used: u32::try_from(prefix_units_cost).unwrap_or(u32::MAX),
         tail_tokens_used: u32::try_from(tail_tokens_sum).unwrap_or(u32::MAX),
@@ -1002,6 +1388,11 @@ pub fn append_delta(
                     reason,
                 })?
                 .group;
+        if projected_turn.parts.is_empty() {
+            return Err(CompileError::DeltaError(
+                "turn contains no replayable parts after projection".into(),
+            ));
+        }
         let mut fresh_seen = collect_existing_call_ids(&next.zone5_history_and_deltas.entries);
         let lowered = lower_turn_group(&projected_turn, &mut fresh_seen)?;
         next.attempt_taint = next.attempt_taint.join(&lowered.aggregated_label);
@@ -1626,6 +2017,7 @@ pub fn fork_subagent(
     child.request_params = parent.request_params.clone();
     child.context_profile = parent.context_profile.clone();
     child.opening_turn = parent.opening_turn.clone();
+    child.lineage = parent.lineage.declared.clone();
     child.units = units;
     validate_l0_input(&child)?;
     Ok(child)
@@ -1659,6 +2051,7 @@ mod tests {
             context_profile: Default::default(),
             opening_turn: None,
             lineage: Default::default(),
+            server_tools: Vec::new(),
             schema_version: 1,
             tenant_id: "tenant-alpha".into(),
             execution_id: exec_id.into(),
@@ -1719,6 +2112,7 @@ mod tests {
             context_profile: Default::default(),
             opening_turn: None,
             lineage: Default::default(),
+            server_tools: Vec::new(),
             schema_version: 1,
             tenant_id: "tenant-alpha".into(),
             execution_id: "exec-1".into(),

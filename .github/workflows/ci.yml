@@ -39,10 +39,13 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Run unit, integration, and doc tests
+      - name: Run unit, integration, doc, and feature-matrix tests
         run: |
+          cargo test --no-default-features --lib
           cargo test --all-targets
+          cargo test --all-features --all-targets
           cargo test --doc
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
       - name: Run compile_demo example
         run: cargo run --example compile_demo
@@ -104,12 +107,13 @@ jobs:
         with:
           node-version: 22
 
-      - name: Check formatting and Clippy
+      - name: Check formatting, Clippy, and tests
         working-directory: bindings
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked -p ctx-ir-wasm --target wasm32-unknown-unknown -- -D warnings
+          cargo test --locked -p ctx-ir-bindings-core
 
       - name: Build and test the Python wheel
         working-directory: bindings/python
@@ -213,3 +217,16 @@ jobs:
         run: |
           mix format --check-formatted
           mix test --warnings-as-errors
+
+  fuzz-check:
+    name: Fuzz targets (check)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install nightly Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Check fuzz target binaries compile
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins

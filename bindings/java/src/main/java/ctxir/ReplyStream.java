@@ -52,9 +52,29 @@ public final class ReplyStream {
         if (end == kept) {
             return List.of();
         }
-        String lines = new String(pending, 0, end, StandardCharsets.UTF_8);
+        byte[] raw = Arrays.copyOfRange(pending, 0, end);
+        String lines = new String(raw, StandardCharsets.UTF_8);
+        byte[] encoded = lines.getBytes(StandardCharsets.UTF_8);
         JsonNode result = Core.call("stream_deltas", Map.of("provider", provider, "data", lines));
-        pending = Arrays.copyOfRange(pending, result.get("consumed").intValue(), pending.length);
+        int consumed = result.get("consumed").intValue();
+        int rawConsumed;
+        if (encoded.length == raw.length) {
+            rawConsumed = consumed;
+        } else if (consumed >= encoded.length) {
+            rawConsumed = raw.length;
+        } else {
+            int newlines = 0;
+            for (int i = 0; i < consumed; i++) {
+                if (encoded[i] == '\n') newlines++;
+            }
+            int idx = 0;
+            for (int n = 0; n < newlines && idx < raw.length; n++) {
+                while (idx < raw.length && raw[idx] != '\n') idx++;
+                if (idx < raw.length) idx++;
+            }
+            rawConsumed = idx;
+        }
+        pending = Arrays.copyOfRange(pending, rawConsumed, pending.length);
         List<Delta> deltas = new ArrayList<>();
         for (JsonNode delta : result.get("deltas")) {
             boolean text = delta.get("kind").textValue().equals("text");

@@ -408,12 +408,16 @@ pub fn safe_sha256_hex(raw: &str) -> String {
 
 /// Media types allowed to appear verbatim in a redacted projection; anything else becomes
 /// `application/octet-stream`.
-const REDACTION_SAFE_MIME_TYPES: [&str; 14] = [
+const REDACTION_SAFE_MIME_TYPES: [&str; 18] = [
     "application/json",
     "application/octet-stream",
     "application/pdf",
+    "audio/flac",
+    "audio/mp4",
     "audio/mpeg",
+    "audio/ogg",
     "audio/wav",
+    "audio/webm",
     "image/gif",
     "image/jpeg",
     "image/png",
@@ -452,13 +456,34 @@ fn summarize_json_shape(val: &serde_json::Value) -> serde_json::Value {
 /// opaque handle, a hex digest, an allowlisted MIME type or a shape summary. Used to
 /// check that stored redacted content really is redacted.
 pub fn is_redacted_json(val: &serde_json::Value) -> bool {
+    const ALLOWED_KEYS: &[&str] = &[
+        "array_len",
+        "byte_len",
+        "d",
+        "digest_sha256",
+        "display_name",
+        "field_count",
+        "h",
+        "id",
+        "metadata_sha256",
+        "mime_type",
+        "payload_sha256",
+        "redacted",
+        "redaction_reason",
+        "shape",
+        "unit_id",
+    ];
     fn safe_string(s: &str) -> bool {
         let hex = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit());
+        let len_summary = s
+            .strip_prefix("string(len=")
+            .and_then(|r| r.strip_suffix(')'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
         s == RedactionReason::IrreversibleWebTaint.marker()
             || s == RedactionReason::ToolPermission.marker()
             || s == "non-canonical"
             || matches!(s, "null" | "bool" | "number")
-            || (s.starts_with("string(len=") && s.ends_with(')'))
+            || len_summary
             || (s.len() == 34 && s.starts_with("h-") && hex(&s[2..]))
             || (s.len() == 64 && hex(s))
             || REDACTION_SAFE_MIME_TYPES.contains(&s)
@@ -468,7 +493,9 @@ pub fn is_redacted_json(val: &serde_json::Value) -> bool {
         match v {
             serde_json::Value::String(s) => safe_string(s),
             serde_json::Value::Array(a) => a.iter().all(walk),
-            serde_json::Value::Object(m) => m.values().all(walk),
+            serde_json::Value::Object(m) => m
+                .iter()
+                .all(|(k, v)| ALLOWED_KEYS.contains(&k.as_str()) && walk(v)),
             _ => true,
         }
     }

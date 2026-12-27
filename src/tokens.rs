@@ -640,28 +640,79 @@ impl BpeCounter {
         Self { vocab }
     }
 
-    /// Counts tokens by greedily merging the lowest-rank adjacent pair present in `vocab`.
+    /// Counts tokens by greedily merging the lowest-rank adjacent pair present in `vocab`
+    /// using an $O(N \log N)$ doubly-linked list and min-heap with lazy staleness checks.
     pub fn count_tokens(&self, text: &str) -> u64 {
-        let mut tokens: Vec<String> = text.chars().map(|c| c.to_string()).collect();
-        while tokens.len() >= 2 {
-            let mut best: Option<(usize, u32)> = None;
-            for i in 0..tokens.len() - 1 {
-                let mut merged = String::with_capacity(tokens[i].len() + tokens[i + 1].len());
-                merged.push_str(&tokens[i]);
-                merged.push_str(&tokens[i + 1]);
-                if let Some(&rank) = self.vocab.get(&merged) {
-                    if best.map_or(true, |(_, br)| rank < br) {
-                        best = Some((i, rank));
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        let mut pieces: Vec<String> = text.chars().map(|c| c.to_string()).collect();
+        let n = pieces.len();
+        if n <= 1 || self.vocab.is_empty() {
+            return n as u64;
+        }
+        let mut prev: Vec<Option<usize>> = (0..n).map(|i| i.checked_sub(1)).collect();
+        let mut next: Vec<Option<usize>> = (0..n)
+            .map(|i| if i + 1 < n { Some(i + 1) } else { None })
+            .collect();
+        let mut alive = vec![true; n];
+        let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::new();
+        let mut scratch = String::new();
+
+        let pair_rank = |a: &str, b: &str, buf: &mut String| -> Option<u32> {
+            buf.clear();
+            buf.reserve(a.len() + b.len());
+            buf.push_str(a);
+            buf.push_str(b);
+            self.vocab.get(buf).copied()
+        };
+
+        for i in 0..n - 1 {
+            if let Some(rank) = pair_rank(&pieces[i], &pieces[i + 1], &mut scratch) {
+                heap.push(Reverse((rank, i)));
+            }
+        }
+
+        let mut count = n as u64;
+        while let Some(Reverse((rank, i))) = heap.pop() {
+            if !alive[i] {
+                continue;
+            }
+            let Some(j) = next[i] else {
+                continue;
+            };
+            if !alive[j] {
+                continue;
+            }
+            if pair_rank(&pieces[i], &pieces[j], &mut scratch) != Some(rank) {
+                continue;
+            }
+            let right = std::mem::take(&mut pieces[j]);
+            pieces[i].push_str(&right);
+            alive[j] = false;
+            let nj = next[j];
+            next[i] = nj;
+            if let Some(nj_idx) = nj {
+                prev[nj_idx] = Some(i);
+            }
+            count -= 1;
+
+            if let Some(p_idx) = prev[i] {
+                if alive[p_idx] {
+                    if let Some(r) = pair_rank(&pieces[p_idx], &pieces[i], &mut scratch) {
+                        heap.push(Reverse((r, p_idx)));
                     }
                 }
             }
-            let Some((idx, _)) = best else {
-                break;
-            };
-            let next = tokens.remove(idx + 1);
-            tokens[idx].push_str(&next);
+            if let Some(n_idx) = next[i] {
+                if alive[n_idx] {
+                    if let Some(r) = pair_rank(&pieces[i], &pieces[n_idx], &mut scratch) {
+                        heap.push(Reverse((r, i)));
+                    }
+                }
+            }
         }
-        tokens.len() as u64
+        count
     }
 }
 

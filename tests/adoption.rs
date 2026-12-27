@@ -210,6 +210,11 @@ fn openai_import_maps_tool_calls_and_reports_errors() {
     let audio = json!([{"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}]);
     assert!(matches!(
         import_openai_chat(&audio, &ImportLabels::default()),
+        Err(ImportError::Malformed { .. })
+    ));
+    let video = json!([{"role": "user", "content": [{"type": "video", "video": {}}]}]);
+    assert!(matches!(
+        import_openai_chat(&video, &ImportLabels::default()),
         Err(ImportError::UnsupportedContent { .. })
     ));
 }

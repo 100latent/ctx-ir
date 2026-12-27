@@ -95,12 +95,41 @@ pub struct CacheSegment {
     pub stable: bool,
 }
 
+/// Prompt-cache TTL / retention policy for providers that support extended durations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum CacheTtl {
+    #[default]
+    Default,
+    /// Anthropic extended 1-hour ephemeral cache (`"ttl": "1h"`).
+    Anthropic1h,
+    /// OpenAI extended 24-hour prompt cache retention (`"prompt_cache_retention": "24h"`).
+    OpenAi24h,
+}
+
+impl CacheTtl {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// How the six layout zones group into cache segments.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ContextProfile {
     pub name: String,
     pub segments: Vec<CacheSegment>,
+    /// When true, Zone 0 tools are canonically sorted by `tool.name` so registration
+    /// order (e.g. across MCP servers) never breaks the prompt cache.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sort_tools: bool,
+    /// Extended prompt-cache TTL/retention where the provider supports it.
+    #[serde(default, skip_serializing_if = "CacheTtl::is_default")]
+    pub cache_ttl: CacheTtl,
 }
 
 impl Default for ContextProfile {
@@ -136,7 +165,26 @@ impl ContextProfile {
         Self {
             name: name.into(),
             segments,
+            sort_tools: false,
+            cache_ttl: CacheTtl::Default,
         }
+    }
+
+    /// Sets canonical alphabetical sorting for Zone 0 tool definitions.
+    pub fn with_sort_tools(mut self, on: bool) -> Self {
+        self.sort_tools = on;
+        self
+    }
+
+    /// Sets the extended prompt-cache TTL/retention directive.
+    pub fn with_cache_ttl(mut self, ttl: CacheTtl) -> Self {
+        self.cache_ttl = ttl;
+        self
+    }
+
+    /// Standard segment layout with canonical Zone 0 tool sorting for MCP stability.
+    pub fn mcp_stable() -> Self {
+        Self::standard().with_sort_tools(true)
     }
 
     /// The default: breakpoints at the end of the system prompt (facts when present,
@@ -153,6 +201,8 @@ impl ContextProfile {
                 seg("data", 4, 4, Some(3), false),
                 seg("history", 5, 5, None, false),
             ],
+            sort_tools: false,
+            cache_ttl: CacheTtl::Default,
         }
     }
 
@@ -165,6 +215,8 @@ impl ContextProfile {
                 seg("prefix", 0, 4, Some(1), true),
                 seg("history", 5, 5, None, false),
             ],
+            sort_tools: false,
+            cache_ttl: CacheTtl::Default,
         }
     }
 
