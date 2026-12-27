@@ -99,6 +99,12 @@ defmodule CtxIr do
   defp setting(:reasoning, :xhigh), do: "XHigh"
   defp setting(:lineage, lineage), do: Lineage.to_ops(lineage)
 
+  defp setting(:max_disclosure, limits) do
+    Map.new(limits, fn {tool, scope} ->
+      {tool, if(is_atom(scope), do: camelize(scope), else: scope)}
+    end)
+  end
+
   defp setting(:tool_permissions, limits) do
     Map.new(limits, fn
       {tool, limit} when limit in [:safe, :risky] -> {tool, limit}
@@ -107,8 +113,13 @@ defmodule CtxIr do
   end
 
   defp setting(name, value)
-       when name in [:reasoning, :disclosure, :instruction_role, :mixed_tool_rule] and
-              is_atom(value),
+       when name in [
+              :reasoning,
+              :reasoning_summary,
+              :disclosure,
+              :instruction_role,
+              :mixed_tool_rule
+            ] and is_atom(value),
        do: camelize(value)
 
   defp setting(_name, value), do: value
@@ -131,10 +142,13 @@ defmodule CtxIr do
     unit(context, %{op: :fact, id: id, statement: statement, status: camelize(status)})
   end
 
-  @doc "A tool definition, with a JSON Schema for its input."
-  @spec tool(Context.t(), String.t(), String.t(), map) :: Context.t()
-  def tool(context, name, description, input_schema) do
-    unit(context, %{op: :tool, name: name, description: description, input_schema: input_schema})
+  @doc "A tool definition, with a JSON Schema for its input. Takes `:strict`."
+  @spec tool(Context.t(), String.t(), String.t(), map, strict: boolean) :: Context.t()
+  def tool(context, name, description, input_schema, opts \\ []) do
+    opts = Keyword.validate!(opts, strict: false)
+    op = %{op: :tool, name: name, description: description, input_schema: input_schema}
+    op = if opts[:strict], do: Map.put(op, :strict, true), else: op
+    unit(context, op)
   end
 
   @doc "Memory your application wrote."
@@ -244,6 +258,40 @@ defmodule CtxIr do
         when target: Context.t() | Turn.t()
   def openai_messages(target, messages, opts \\ []) do
     history(target, %{op: :openai_messages, messages: messages}, opts, [:tool_labels])
+  end
+
+  @doc """
+  Imports an OpenAI Responses API item list. Takes `:instructions` and `:tool_labels`.
+  """
+  @spec openai_responses_messages(target, [map],
+          instructions: String.t(),
+          tool_labels: %{String.t() => label}
+        ) :: target
+        when target: Context.t() | Turn.t()
+  def openai_responses_messages(target, items, opts \\ []) do
+    history(
+      target,
+      %{op: :openai_responses_messages, items: items},
+      opts,
+      [:instructions, :tool_labels]
+    )
+  end
+
+  @doc """
+  Imports a Gemini `contents` list. Takes `:system_instruction` and `:tool_labels`.
+  """
+  @spec gemini_contents(target, [map],
+          system_instruction: term,
+          tool_labels: %{String.t() => label}
+        ) :: target
+        when target: Context.t() | Turn.t()
+  def gemini_contents(target, contents, opts \\ []) do
+    history(
+      target,
+      %{op: :gemini_contents, contents: contents},
+      opts,
+      [:system_instruction, :tool_labels]
+    )
   end
 
   @doc "The item just added was read from `source` at `version`. See `CtxIr.Lineage`."
@@ -491,6 +539,66 @@ defmodule CtxIr do
   @spec with_token_scale(layout, pos_integer) :: {:ok, layout} | {:error, Error.t()}
   def with_token_scale(layout, scale) do
     call(:set_token_scale, %{layout: layout, token_scale: scale})
+  end
+
+  @doc "Reports whether and how far to compact before appending `incoming_tokens`."
+  @spec compaction_advice(layout, map, non_neg_integer) :: {:ok, map} | {:error, Error.t()}
+  def compaction_advice(layout, settings \\ %{}, incoming_tokens) do
+    call(:compaction_advice, %{
+      layout: layout,
+      settings: settings,
+      incoming_tokens: incoming_tokens
+    })
+  end
+
+  @doc "Spawns a privilege-attenuated child L0 input JSON map from `layout`."
+  @spec fork_subagent(layout, String.t(), keyword) :: {:ok, map} | {:error, Error.t()}
+  def fork_subagent(layout, child_execution_id, opts \\ []) do
+    opts =
+      Keyword.validate!(opts,
+        allow_narrowed_tools: false,
+        allowed_tool_names: [],
+        force_irreversible_actions: false,
+        force_blind_evaluation: false,
+        extra_caveats: []
+      )
+
+    call(:fork_subagent, %{
+      layout: layout,
+      child_execution_id: child_execution_id,
+      allow_narrowed_tools: opts[:allow_narrowed_tools],
+      allowed_tool_names: opts[:allowed_tool_names],
+      force_irreversible_actions: opts[:force_irreversible_actions],
+      force_blind_evaluation: opts[:force_blind_evaluation],
+      extra_caveats: opts[:extra_caveats]
+    })
+  end
+
+  @doc "Lowers a Gemini layout as an explicit `cachedContents` split."
+  @spec gemini_cached_split(layout, String.t(), ttl_seconds: pos_integer) ::
+          {:ok, map} | {:error, Error.t()}
+  def gemini_cached_split(layout, cached_content_name, opts \\ []) do
+    opts = Keyword.validate!(opts, ttl_seconds: nil)
+    args = %{layout: layout, cached_content_name: cached_content_name}
+    args = if opts[:ttl_seconds], do: Map.put(args, :ttl_seconds, opts[:ttl_seconds]), else: args
+    call(:gemini_cached_split, args)
+  end
+
+  @doc "Estimates the tokens for `turn` using `layout`'s oracle."
+  @spec measure_turn(layout, Turn.t()) :: {:ok, non_neg_integer} | {:error, Error.t()}
+  def measure_turn(layout, %Turn{history: history}) do
+    with {:ok, %{"tokens" => tokens}} <-
+           call(:measure_turn, %{layout: layout, ops: Enum.reverse(history)}) do
+      {:ok, tokens}
+    end
+  end
+
+  @doc "Transitively erases matching key IDs and subjects from `layout`."
+  @spec erase(layout, key_ids: [String.t()], subjects: [String.t()]) ::
+          {:ok, map} | {:error, Error.t()}
+  def erase(layout, opts \\ []) do
+    opts = Keyword.validate!(opts, key_ids: [], subjects: [])
+    call(:erase, %{layout: layout, key_ids: opts[:key_ids], subjects: opts[:subjects]})
   end
 
   @doc """

@@ -259,6 +259,30 @@ export class Turn {
   openaiMessages(messages: readonly object[], options: { toolLabels?: ToolLabels } = {}): this {
     return this.add("openai_messages", { messages, tool_labels: options.toolLabels });
   }
+
+  /** Imports an OpenAI Responses API item list. `toolLabels` labels results by tool name. */
+  openaiResponsesMessages(
+    items: readonly object[],
+    options: { instructions?: string; toolLabels?: ToolLabels } = {},
+  ): this {
+    return this.add("openai_responses_messages", {
+      items,
+      instructions: options.instructions,
+      tool_labels: options.toolLabels,
+    });
+  }
+
+  /** Imports a Gemini `contents` list. `toolLabels` labels results by tool name. */
+  geminiContents(
+    contents: readonly object[],
+    options: { systemInstruction?: string | object; toolLabels?: ToolLabels } = {},
+  ): this {
+    return this.add("gemini_contents", {
+      contents,
+      system_instruction: options.systemInstruction,
+      tool_labels: options.toolLabels,
+    });
+  }
 }
 
 export type Reasoning =
@@ -305,11 +329,21 @@ export interface Settings {
   instructionRole?: "Developer" | "System";
   /** Sent as the user message when there is no conversation. */
   openingTurn?: string;
-  contextProfile?: "standard" | "two_segment" | Record<string, unknown>;
+  contextProfile?: "standard" | "two_segment" | "mcp_stable" | Record<string, unknown>;
   temperature?: number;
   topP?: number;
   stopSequences?: readonly string[];
   extraParams?: Record<string, unknown>;
+  structuredOutput?: Record<string, unknown>;
+  toolChoice?: string | Record<string, unknown>;
+  parallelToolCalls?: boolean;
+  includeEncryptedReasoning?: boolean;
+  reasoningSummary?: "Auto" | "Concise" | "Detailed";
+  includeThoughts?: boolean;
+  multimodalToolResponses?: boolean;
+  capabilities?: Record<string, unknown>;
+  serverTools?: readonly (string | Record<string, unknown>)[];
+  maxDisclosure?: Readonly<Record<string, Disclosure>>;
   /** Which source versions are current, and what to do with stale items. */
   lineage?: Lineage;
 }
@@ -356,8 +390,15 @@ export class ContextBuilder extends Turn {
   }
 
   /** A tool definition, with a JSON Schema for its input. */
-  tool(name: string, description: string, inputSchema: object): this {
-    return this.unit("tool", { name, description, input_schema: inputSchema });
+  tool(
+    name: string,
+    description: string,
+    inputSchema: object,
+    options: { strict?: boolean } = {},
+  ): this {
+    const fields: Record<string, unknown> = { name, description, input_schema: inputSchema };
+    if (options.strict) fields["strict"] = true;
+    return this.unit("tool", fields);
   }
 
   /** Memory your application wrote. Dropped by priority when the budget is tight. */
@@ -687,9 +728,105 @@ export class Layout {
     return this.#next("lower", {});
   }
 
+  /** Reports whether and how far to compact before appending `incomingTokens`. */
+  compactionAdvice(
+    settings: Record<string, unknown>,
+    incomingTokens: number,
+  ): Record<string, unknown> {
+    return call("compaction_advice", {
+      layout: this.#json,
+      settings,
+      incoming_tokens: incomingTokens,
+    });
+  }
+
+  /** Spawns a privilege-attenuated child L0 input JSON object from this layout. */
+  forkSubagent(
+    childExecutionId: string,
+    options: ForkSubagentOptions = {},
+  ): Record<string, unknown> {
+    return call("fork_subagent", {
+      layout: this.#json,
+      child_execution_id: childExecutionId,
+      allow_narrowed_tools: options.allowNarrowedTools ?? false,
+      allowed_tool_names: options.allowedToolNames ?? [],
+      force_irreversible_actions: options.forceIrreversibleActions ?? false,
+      force_blind_evaluation: options.forceBlindEvaluation ?? false,
+      extra_caveats: options.extraCaveats ?? [],
+    });
+  }
+
+  /** Lowers a Gemini layout as an explicit `cachedContents` split. */
+  geminiCachedSplit(
+    cachedContentName: string,
+    options: { ttlSeconds?: number } = {},
+  ): GeminiCachedSplit {
+    const result = call<{
+      create_cached_content: string;
+      generate_content_suffix: string;
+      cached_prefix_digest: string;
+      layout: string;
+      receipt: Receipt;
+    }>("gemini_cached_split", {
+      layout: this.#json,
+      cached_content_name: cachedContentName,
+      ttl_seconds: options.ttlSeconds,
+    });
+    return {
+      createCachedContent: result.create_cached_content,
+      generateContentSuffix: result.generate_content_suffix,
+      cachedPrefixDigest: result.cached_prefix_digest,
+      layout: Layout.fromJson(result.layout),
+      receipt: result.receipt,
+    };
+  }
+
+  /** Estimates the tokens for `turn` using this layout's oracle. */
+  measureTurn(turn: Turn): number {
+    const result = call<{ tokens: number }>("measure_turn", {
+      layout: this.#json,
+      ops: turnOps(turn) ?? [],
+    });
+    return result.tokens;
+  }
+
+  /** Transitively erases matching key IDs and subjects from this layout. */
+  erase(options: { keyIds?: readonly string[]; subjects?: readonly string[] } = {}): EraseResult {
+    const result = call<{ layout: string; report: Record<string, unknown> }>("erase", {
+      layout: this.#json,
+      key_ids: options.keyIds ?? [],
+      subjects: options.subjects ?? [],
+    });
+    return {
+      layout: Layout.fromJson(result.layout),
+      report: result.report,
+    };
+  }
+
   #next(name: string, args: object): Compiled {
     return toCompiled(call(name, { layout: this.#json, ...args }));
   }
+}
+
+export interface ForkSubagentOptions {
+  allowNarrowedTools?: boolean;
+  allowedToolNames?: readonly string[];
+  forceIrreversibleActions?: boolean;
+  forceBlindEvaluation?: boolean;
+  extraCaveats?: readonly string[];
+}
+
+export interface GeminiCachedSplit {
+  createCachedContent: string;
+  generateContentSuffix: string;
+  cachedPrefixDigest: string;
+  layout: Layout;
+  receipt: Receipt;
+}
+
+export interface EraseResult {
+  layout: Layout;
+  report: Record<string, unknown>;
 }
 
 /** A provider request, and what is needed to continue from it. */

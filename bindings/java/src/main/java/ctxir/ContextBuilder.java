@@ -101,9 +101,49 @@ public final class ContextBuilder extends History<ContextBuilder> {
         return set("opening_turn", text);
     }
 
-    /** {@code "standard"}, {@code "two_segment"} or a full Rust {@code ContextProfile}. */
+    /** {@code "standard"}, {@code "two_segment"}, {@code "mcp_stable"} or a full Rust {@code ContextProfile}. */
     public ContextBuilder contextProfile(Object profile) {
         return set("context_profile", profile);
+    }
+
+    public ContextBuilder structuredOutput(Object structuredOutput) {
+        return set("structured_output", structuredOutput);
+    }
+
+    public ContextBuilder toolChoice(Object toolChoice) {
+        return set("tool_choice", toolChoice);
+    }
+
+    public ContextBuilder parallelToolCalls(boolean enabled) {
+        return set("parallel_tool_calls", enabled);
+    }
+
+    public ContextBuilder includeEncryptedReasoning(boolean enabled) {
+        return set("include_encrypted_reasoning", enabled);
+    }
+
+    public ContextBuilder reasoningSummary(String summary) {
+        return set("reasoning_summary", summary);
+    }
+
+    public ContextBuilder includeThoughts(boolean enabled) {
+        return set("include_thoughts", enabled);
+    }
+
+    public ContextBuilder multimodalToolResponses(boolean enabled) {
+        return set("multimodal_tool_responses", enabled);
+    }
+
+    public ContextBuilder capabilities(Object capabilities) {
+        return set("capabilities", capabilities);
+    }
+
+    public ContextBuilder serverTools(List<?> serverTools) {
+        return set("server_tools", serverTools);
+    }
+
+    public ContextBuilder maxDisclosure(Map<String, Disclosure> maxDisclosure) {
+        return set("max_disclosure", maxDisclosure);
     }
 
     public ContextBuilder temperature(double value) {
@@ -161,6 +201,11 @@ public final class ContextBuilder extends History<ContextBuilder> {
     /** A tool definition, with a JSON Schema for its input. */
     public ContextBuilder tool(String name, String description, Object inputSchema) {
         return unit("tool", "name", name, "description", description, "input_schema", inputSchema);
+    }
+
+    /** A tool definition with strict schema enforcement enabled. */
+    public ContextBuilder toolStrict(String name, String description, Object inputSchema) {
+        return unit("tool", "name", name, "description", description, "input_schema", inputSchema, "strict", true);
     }
 
     /** Memory your application wrote: text, an {@link Image}, or a value to write as JSON. */

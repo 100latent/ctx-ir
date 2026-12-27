@@ -37,7 +37,7 @@ public sealed record Settings
     /// <summary>Sent as the user message when there is no conversation.</summary>
     public string? OpeningTurn { get; init; }
 
-    /// <summary><c>"standard"</c>, <c>"two_segment"</c> or a full Rust <c>ContextProfile</c>.</summary>
+    /// <summary><c>"standard"</c>, <c>"two_segment"</c>, <c>"mcp_stable"</c> or a full Rust <c>ContextProfile</c>.</summary>
     public object? ContextProfile { get; init; }
 
     public double? Temperature { get; init; }
@@ -46,6 +46,17 @@ public sealed record Settings
 
     /// <summary>Extra top-level request fields.</summary>
     public IReadOnlyDictionary<string, object?>? ExtraParams { get; init; }
+
+    public object? StructuredOutput { get; init; }
+    public object? ToolChoice { get; init; }
+    public bool? ParallelToolCalls { get; init; }
+    public bool IncludeEncryptedReasoning { get; init; }
+    public string? ReasoningSummary { get; init; }
+    public bool IncludeThoughts { get; init; }
+    public bool MultimodalToolResponses { get; init; }
+    public object? Capabilities { get; init; }
+    public IReadOnlyList<object>? ServerTools { get; init; }
+    public IReadOnlyDictionary<string, Disclosure>? MaxDisclosure { get; init; }
 
     /// <summary>Which source versions are current, and what to do with stale items.</summary>
     public Lineage? Lineage { get; init; }
@@ -82,8 +93,11 @@ public sealed class ContextBuilder(Provider provider, string model, Settings? se
         Unit("fact", ("id", id), ("statement", statement), ("status", status.ToString()));
 
     /// <summary>A tool definition, with a JSON Schema for its input.</summary>
-    public ContextBuilder Tool(string name, string description, object inputSchema) =>
-        Unit("tool", ("name", name), ("description", description), ("input_schema", inputSchema));
+    public ContextBuilder Tool(string name, string description, object inputSchema, bool strict = false) =>
+        strict
+            ? Unit("tool", ("name", name), ("description", description), ("input_schema", inputSchema),
+                ("strict", true))
+            : Unit("tool", ("name", name), ("description", description), ("input_schema", inputSchema));
 
     /// <summary>
     /// Memory your application wrote: text, an <see cref="Image"/>, or a value to write as JSON.
@@ -128,6 +142,17 @@ public sealed class ContextBuilder(Provider provider, string model, Settings? se
             ["top_p"] = settings.TopP,
             ["stop_sequences"] = settings.StopSequences,
             ["extra_params"] = settings.ExtraParams,
+            ["structured_output"] = settings.StructuredOutput,
+            ["tool_choice"] = settings.ToolChoice,
+            ["parallel_tool_calls"] = settings.ParallelToolCalls,
+            ["include_encrypted_reasoning"] = settings.IncludeEncryptedReasoning ? true : null,
+            ["reasoning_summary"] = settings.ReasoningSummary,
+            ["include_thoughts"] = settings.IncludeThoughts ? true : null,
+            ["multimodal_tool_responses"] = settings.MultimodalToolResponses ? true : null,
+            ["capabilities"] = settings.Capabilities,
+            ["server_tools"] = settings.ServerTools,
+            ["max_disclosure"] = settings.MaxDisclosure?.ToDictionary(
+                kv => kv.Key, kv => kv.Value.ToString()),
             ["lineage"] = settings.Lineage?.Items,
             ["units"] = units,
             ["history"] = Items,

@@ -273,6 +273,22 @@ func (t *Turn) OpenAIMessages(messages any, toolLabels map[string]Label) {
 	t.add("openai_messages", op{"messages": messages, "tool_labels": orEmpty(toolLabels)})
 }
 
+// OpenAIResponsesMessages imports an OpenAI Responses API item list, with optional
+// top-level instructions. toolLabels labels tool results by tool name and may be nil.
+func (t *Turn) OpenAIResponsesMessages(items, instructions any, toolLabels map[string]Label) {
+	t.add("openai_responses_messages", op{
+		"items": items, "instructions": instructions, "tool_labels": orEmpty(toolLabels),
+	})
+}
+
+// GeminiContents imports a Gemini contents list, with optional systemInstruction.
+// toolLabels labels tool results by tool name and may be nil.
+func (t *Turn) GeminiContents(contents, systemInstruction any, toolLabels map[string]Label) {
+	t.add("gemini_contents", op{
+		"contents": contents, "system_instruction": systemInstruction, "tool_labels": orEmpty(toolLabels),
+	})
+}
+
 func orEmpty(labels map[string]Label) map[string]Label {
 	if labels == nil {
 		return map[string]Label{}
@@ -350,13 +366,23 @@ type Settings struct {
 	InstructionRole InstructionRole `json:"instruction_role,omitempty"`
 	// OpeningTurn is sent as the user message when there is no conversation.
 	OpeningTurn string `json:"opening_turn,omitempty"`
-	// ContextProfile is "standard", "two_segment" or a full Rust ContextProfile.
+	// ContextProfile is "standard", "two_segment", "mcp_stable" or a full Rust ContextProfile.
 	ContextProfile any `json:"context_profile,omitempty"`
 	// Temperature and TopP are pointers because 0 is a meaningful value.
-	Temperature   *float64       `json:"temperature,omitempty"`
-	TopP          *float64       `json:"top_p,omitempty"`
-	StopSequences []string       `json:"stop_sequences,omitempty"`
-	ExtraParams   map[string]any `json:"extra_params,omitempty"`
+	Temperature               *float64              `json:"temperature,omitempty"`
+	TopP                      *float64              `json:"top_p,omitempty"`
+	StopSequences             []string              `json:"stop_sequences,omitempty"`
+	ExtraParams               map[string]any        `json:"extra_params,omitempty"`
+	StructuredOutput          any                   `json:"structured_output,omitempty"`
+	ToolChoice                any                   `json:"tool_choice,omitempty"`
+	ParallelToolCalls         *bool                 `json:"parallel_tool_calls,omitempty"`
+	IncludeEncryptedReasoning bool                  `json:"include_encrypted_reasoning,omitempty"`
+	ReasoningSummary          string                `json:"reasoning_summary,omitempty"`
+	IncludeThoughts           bool                  `json:"include_thoughts,omitempty"`
+	MultimodalToolResponses   bool                  `json:"multimodal_tool_responses,omitempty"`
+	Capabilities              any                   `json:"capabilities,omitempty"`
+	ServerTools               []any                 `json:"server_tools,omitempty"`
+	MaxDisclosure             map[string]Disclosure `json:"max_disclosure,omitempty"`
 	// Lineage says which source versions are current and what to do with stale items.
 	Lineage *Lineage `json:"lineage,omitempty"`
 	// TokenScale corrects the token estimate, in thousandths. See [CalibrationPermille].
@@ -424,6 +450,11 @@ func (c *Context) Fact(id, statement string, status FactStatus) {
 // Tool adds a tool definition, with a JSON Schema for its input.
 func (c *Context) Tool(name, description string, inputSchema any) {
 	c.unit("tool", op{"name": name, "description": description, "input_schema": inputSchema})
+}
+
+// ToolStrict adds a tool definition with strict schema enforcement enabled.
+func (c *Context) ToolStrict(name, description string, inputSchema any) {
+	c.unit("tool", op{"name": name, "description": description, "input_schema": inputSchema, "strict": true})
 }
 
 // Memory adds memory your application wrote: a string, an [Image], or a value to marshal.
@@ -606,6 +637,125 @@ func (l Layout) WithTokenScale(scale uint32) (Layout, error) {
 	var text string
 	err := call("set_token_scale", map[string]any{"layout": l.text, "token_scale": scale}, &text)
 	return Layout{text}, err
+}
+
+// ForkSubagentSpec configures [Layout.ForkSubagent].
+type ForkSubagentSpec struct {
+	ChildExecutionID         string
+	AllowNarrowedTools       bool
+	AllowedToolNames         []string
+	ForceIrreversibleActions bool
+	ForceBlindEvaluation     bool
+	ExtraCaveats             []string
+}
+
+// GeminiCachedSplit is the result of [Layout.GeminiCachedSplit].
+type GeminiCachedSplit struct {
+	CreateCachedContent   []byte
+	GenerateContentSuffix []byte
+	CachedPrefixDigest    string
+	Layout                Layout
+	Receipt               json.RawMessage
+}
+
+// EraseResult is the result of [Layout.Erase].
+type EraseResult struct {
+	Layout Layout
+	Report json.RawMessage
+}
+
+// CompactionAdvice reports whether and how far to compact before appending incomingTokens.
+func (l Layout) CompactionAdvice(settings any, incomingTokens uint32) (json.RawMessage, error) {
+	if settings == nil {
+		settings = map[string]any{}
+	}
+	var out json.RawMessage
+	err := call("compaction_advice", map[string]any{
+		"layout": l.text, "settings": settings, "incoming_tokens": incomingTokens,
+	}, &out)
+	return out, err
+}
+
+// ForkSubagent spawns a privilege-attenuated child L0 input JSON object from this layout.
+func (l Layout) ForkSubagent(spec ForkSubagentSpec) (json.RawMessage, error) {
+	allowed := spec.AllowedToolNames
+	if allowed == nil {
+		allowed = []string{}
+	}
+	caveats := spec.ExtraCaveats
+	if caveats == nil {
+		caveats = []string{}
+	}
+	var out json.RawMessage
+	err := call("fork_subagent", map[string]any{
+		"layout":                     l.text,
+		"child_execution_id":         spec.ChildExecutionID,
+		"allow_narrowed_tools":       spec.AllowNarrowedTools,
+		"allowed_tool_names":         allowed,
+		"force_irreversible_actions": spec.ForceIrreversibleActions,
+		"force_blind_evaluation":     spec.ForceBlindEvaluation,
+		"extra_caveats":              caveats,
+	}, &out)
+	return out, err
+}
+
+// GeminiCachedSplit lowers a Gemini layout as an explicit cachedContents split.
+func (l Layout) GeminiCachedSplit(cachedContentName string, ttlSeconds *uint32) (*GeminiCachedSplit, error) {
+	args := map[string]any{
+		"layout":              l.text,
+		"cached_content_name": cachedContentName,
+	}
+	if ttlSeconds != nil {
+		args["ttl_seconds"] = *ttlSeconds
+	}
+	var r struct {
+		CreateCachedContent   string          `json:"create_cached_content"`
+		GenerateContentSuffix string          `json:"generate_content_suffix"`
+		CachedPrefixDigest    string          `json:"cached_prefix_digest"`
+		Layout                string          `json:"layout"`
+		Receipt               json.RawMessage `json:"receipt"`
+	}
+	if err := call("gemini_cached_split", args, &r); err != nil {
+		return nil, err
+	}
+	return &GeminiCachedSplit{
+		CreateCachedContent:   []byte(r.CreateCachedContent),
+		GenerateContentSuffix: []byte(r.GenerateContentSuffix),
+		CachedPrefixDigest:    r.CachedPrefixDigest,
+		Layout:                Layout{r.Layout},
+		Receipt:               r.Receipt,
+	}, nil
+}
+
+// MeasureTurn estimates the tokens for turn using this layout's oracle.
+func (l Layout) MeasureTurn(turn *Turn) (uint32, error) {
+	var r struct {
+		Tokens uint32 `json:"tokens"`
+	}
+	err := call("measure_turn", map[string]any{
+		"layout": l.text, "ops": historyOf(turn),
+	}, &r)
+	return r.Tokens, err
+}
+
+// Erase transitively erases matching key IDs and subjects from this layout.
+func (l Layout) Erase(keyIDs, subjects []string) (*EraseResult, error) {
+	if keyIDs == nil {
+		keyIDs = []string{}
+	}
+	if subjects == nil {
+		subjects = []string{}
+	}
+	var r struct {
+		Layout string          `json:"layout"`
+		Report json.RawMessage `json:"report"`
+	}
+	if err := call("erase", map[string]any{
+		"layout": l.text, "key_ids": keyIDs, "subjects": subjects,
+	}, &r); err != nil {
+		return nil, err
+	}
+	return &EraseResult{Layout: Layout{r.Layout}, Report: r.Report}, nil
 }
 
 // CacheExplanation says what a prompt cache can still reuse.

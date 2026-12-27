@@ -386,4 +386,60 @@ defmodule CtxIrTest do
              |> CtxIr.read_from("p", "1")
              |> CtxIr.compile()
   end
+
+  test "new wrappers and importers" do
+    compiled =
+      CtxIr.new(:anthropic, "claude-sonnet-5-5",
+        context_profile: "mcp_stable",
+        structured_output: %{
+          "name" => "ans",
+          "schema" => %{"type" => "object", "properties" => %{"ok" => %{"type" => "boolean"}}},
+          "strict" => true
+        }
+      )
+      |> CtxIr.system("sys", "Be concise.")
+      |> CtxIr.tool("zeta", "z", %{"type" => "object"}, strict: true)
+      |> CtxIr.tool("alpha", "a", %{"type" => "object"})
+      |> CtxIr.anthropic_messages([%{"role" => "user", "content" => "hi"}], system: "sys prompt")
+      |> compile!()
+
+    body = JSON.decode!(compiled.body)
+    assert Enum.map(body["tools"], & &1["name"]) == ["alpha", "zeta"]
+    assert Enum.at(body["tools"], 1)["strict"] == true
+    assert body["output_config"]["format"]["type"] == "json_schema"
+
+    assert {:ok, %{"urgency" => "NotNeeded"}} =
+             CtxIr.compaction_advice(compiled.layout, %{}, 100)
+
+    assert {:ok, tokens} = CtxIr.measure_turn(compiled.layout, CtxIr.turn() |> CtxIr.user("hi"))
+    assert tokens > 0
+
+    assert {:ok, %{"execution_id" => "child-1"}} =
+             CtxIr.fork_subagent(compiled.layout, "child-1", extra_caveats: ["NoExternalContent"])
+
+    assert {:ok, %{"report" => %{"erased_keys" => ["nonexistent"]}}} =
+             CtxIr.erase(compiled.layout, key_ids: ["nonexistent"])
+
+    gem =
+      CtxIr.new(:gemini, "gemini-4-neon")
+      |> CtxIr.system("sys", "Be concise.")
+      |> CtxIr.gemini_contents([%{"role" => "user", "parts" => [%{"text" => "hello"}]}])
+      |> compile!()
+
+    assert {:ok, split} =
+             CtxIr.gemini_cached_split(gem.layout, "cachedContents/test", ttl_seconds: 600)
+
+    assert split["generate_content_suffix"] =~ "cachedContents/test"
+
+    resp =
+      CtxIr.new(:openai_responses, "gpt-6.2-sol")
+      |> CtxIr.system("sys", "Be concise.")
+      |> CtxIr.openai_responses_messages(
+        [%{"role" => "user", "content" => [%{"type" => "input_text", "text" => "hi"}]}],
+        instructions: "be brief"
+      )
+      |> compile!()
+
+    assert resp.body =~ "hi"
+  end
 end

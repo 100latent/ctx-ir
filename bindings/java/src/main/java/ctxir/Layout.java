@@ -167,6 +167,80 @@ public record Layout(String json) {
         return new Layout(call("set_token_scale", Map.of("token_scale", permille)).textValue());
     }
 
+    /** Options for {@link #forkSubagent}. */
+    public record ForkSpec(
+            String childExecutionId,
+            boolean allowNarrowedTools,
+            List<String> allowedToolNames,
+            boolean forceIrreversibleActions,
+            boolean forceBlindEvaluation,
+            List<String> extraCaveats) {
+        public ForkSpec(String childExecutionId) {
+            this(childExecutionId, false, List.of(), false, false, List.of());
+        }
+    }
+
+    /** Result of {@link #geminiCachedSplit}. */
+    public record GeminiCachedSplit(
+            String createCachedContent,
+            String generateContentSuffix,
+            String cachedPrefixDigest,
+            Layout layout,
+            JsonNode receipt) {}
+
+    /** Result of {@link #erase}. */
+    public record EraseResult(Layout layout, JsonNode report) {}
+
+    /** Reports whether and how far to compact before appending {@code incomingTokens}. */
+    public JsonNode compactionAdvice(Object settings, int incomingTokens) {
+        return call(
+                "compaction_advice",
+                Map.of("settings", settings == null ? Map.of() : settings, "incoming_tokens", incomingTokens));
+    }
+
+    /** Spawns a privilege-attenuated child L0 input JSON object from this layout. */
+    public JsonNode forkSubagent(ForkSpec spec) {
+        Map<String, Object> args = new LinkedHashMap<>();
+        args.put("child_execution_id", spec.childExecutionId());
+        args.put("allow_narrowed_tools", spec.allowNarrowedTools());
+        args.put("allowed_tool_names", spec.allowedToolNames() == null ? List.of() : spec.allowedToolNames());
+        args.put("force_irreversible_actions", spec.forceIrreversibleActions());
+        args.put("force_blind_evaluation", spec.forceBlindEvaluation());
+        args.put("extra_caveats", spec.extraCaveats() == null ? List.of() : spec.extraCaveats());
+        return call("fork_subagent", args);
+    }
+
+    /** Lowers a Gemini layout as an explicit {@code cachedContents} split. */
+    public GeminiCachedSplit geminiCachedSplit(String cachedContentName, Integer ttlSeconds) {
+        Map<String, Object> args = new LinkedHashMap<>();
+        args.put("cached_content_name", cachedContentName);
+        if (ttlSeconds != null) {
+            args.put("ttl_seconds", ttlSeconds);
+        }
+        JsonNode result = call("gemini_cached_split", args);
+        return new GeminiCachedSplit(
+                result.get("create_cached_content").textValue(),
+                result.get("generate_content_suffix").textValue(),
+                result.get("cached_prefix_digest").textValue(),
+                new Layout(result.get("layout").textValue()),
+                result.get("receipt"));
+    }
+
+    /** Estimates the tokens for {@code turn} using this layout's oracle. */
+    public int measureTurn(Turn turn) {
+        return call("measure_turn", Map.of("ops", ops(turn))).get("tokens").intValue();
+    }
+
+    /** Transitively erases matching key IDs and subjects from this layout. */
+    public EraseResult erase(List<String> keyIds, List<String> subjects) {
+        JsonNode result = call(
+                "erase",
+                Map.of(
+                        "key_ids", keyIds == null ? List.of() : keyIds,
+                        "subjects", subjects == null ? List.of() : subjects));
+        return new EraseResult(new Layout(result.get("layout").textValue()), result.get("report"));
+    }
+
     JsonNode call(String name, Map<String, Object> args) {
         Map<String, Object> all = new LinkedHashMap<>(args);
         all.put("layout", json);

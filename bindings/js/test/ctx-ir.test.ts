@@ -354,3 +354,53 @@ test("content from a changed source is dropped or flagged", () => {
   const stale = agent({ lineage: new Lineage().current("p", "2") }).playbook("p", "x");
   assert.throws(() => stale.readFrom("p", "1").compile(), { kind: "stale" });
 });
+
+test("new wrappers and importers", () => {
+  const compiled = new ContextBuilder("Anthropic", "claude-sonnet-5-5", {
+    contextProfile: "mcp_stable",
+    structuredOutput: {
+      name: "ans",
+      schema: { type: "object", properties: { ok: { type: "boolean" } } },
+      strict: true,
+    },
+  })
+    .system("sys", "Be concise.")
+    .tool("zeta", "z", { type: "object" }, { strict: true })
+    .tool("alpha", "a", { type: "object" })
+    .anthropicMessages([{ role: "user", content: "hi" }], { system: "sys prompt" })
+    .compile();
+
+  const body = JSON.parse(compiled.body) as {
+    tools: { name: string; strict?: boolean }[];
+    output_config: { format: { type: string } };
+  };
+  assert.deepEqual(
+    body.tools.map((t) => t.name),
+    ["alpha", "zeta"],
+  );
+  assert.equal(body.tools[1]?.strict, true);
+  assert.equal(body.output_config.format.type, "json_schema");
+
+  assert.equal(compiled.layout.compactionAdvice({}, 100)["urgency"], "NotNeeded");
+  assert.ok(compiled.layout.measureTurn(new Turn().user("hello world")) > 0);
+  const child = compiled.layout.forkSubagent("child-1", { extraCaveats: ["NoExternalContent"] });
+  assert.equal(child["execution_id"], "child-1");
+  const erased = compiled.layout.erase({ keyIds: ["nonexistent"] });
+  assert.deepEqual(erased.report["erased_keys"], ["nonexistent"]);
+
+  const gem = new ContextBuilder("Gemini", "gemini-4-neon")
+    .system("sys", "Be concise.")
+    .geminiContents([{ role: "user", parts: [{ text: "hello" }] }])
+    .compile();
+  const split = gem.layout.geminiCachedSplit("cachedContents/test", { ttlSeconds: 600 });
+  assert.ok(split.generateContentSuffix.includes("cachedContents/test"));
+  assert.ok(split.createCachedContent.includes("600s"));
+
+  const resp = new ContextBuilder("OpenAiResponses", "gpt-6.2-sol")
+    .system("sys", "Be concise.")
+    .openaiResponsesMessages([{ role: "user", content: [{ type: "input_text", text: "hi" }] }], {
+      instructions: "be brief",
+    })
+    .compile();
+  assert.ok(resp.body.includes("hi"));
+});

@@ -92,6 +92,18 @@ public abstract class History<T> where T : History<T>
     /// <summary>Imports an OpenAI Chat Completions list. Labels are by tool name.</summary>
     public T OpenAiMessages(object messages, IReadOnlyDictionary<string, Label>? toolLabels = null) =>
         Add("openai_messages", ("messages", messages), ("tool_labels", toolLabels));
+
+    /// <summary>Imports an OpenAI Responses API item list. Labels are by tool name.</summary>
+    public T OpenAiResponsesMessages(
+        object items, object? instructions = null, IReadOnlyDictionary<string, Label>? toolLabels = null) =>
+        Add("openai_responses_messages", ("items", items), ("instructions", instructions),
+            ("tool_labels", toolLabels));
+
+    /// <summary>Imports a Gemini contents list. Labels are by tool name.</summary>
+    public T GeminiContents(
+        object contents, object? systemInstruction = null, IReadOnlyDictionary<string, Label>? toolLabels = null) =>
+        Add("gemini_contents", ("contents", contents), ("system_instruction", systemInstruction),
+            ("tool_labels", toolLabels));
 }
 
 /// <summary>New history to add with <see cref="Layout.Append"/>.</summary>
