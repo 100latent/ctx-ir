@@ -272,6 +272,27 @@ pub fn compile_l2_to_l3(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     providers::lower(layout)
 }
 
+/// Gemini explicit context-caching split pair: `cachedContents` creation payload plus
+/// `generateContent` suffix referencing `cachedContent`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct GeminiCachedSplitArtifact {
+    pub create_cached_content: L3WireArtifact,
+    pub generate_content_suffix: L3WireArtifact,
+    pub cached_prefix_digest: String,
+}
+
+/// Lowers a Gemini `L2Layout` into an explicit `cachedContents` creation artifact
+/// (Zones 0–3) and a suffix `generateContent` artifact referencing `cached_content_name`
+/// (Zones 4–5). Both artifacts carry invertible `EnvelopeTemplate`s.
+pub fn compile_l2_to_gemini_cached_split(
+    layout: &L2Layout,
+    cached_content_name: &str,
+    ttl_seconds: Option<u32>,
+) -> Result<GeminiCachedSplitArtifact, L3Error> {
+    providers::gemini::lower_cached_split(layout, cached_content_name, ttl_seconds)
+}
+
 /// Lowers `L2Layout` like [`compile_l2_to_l3`], then runs [`validate_wire_artifact`],
 /// measures the final request body with `oracle.measure_wire`, and fails closed if it
 /// exceeds `layout.usable_input_budget`.

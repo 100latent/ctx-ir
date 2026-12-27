@@ -1,0 +1,33 @@
+[workspace]
+
+[package]
+name = "ctx-ir-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+ctx-ir = { path = "..", features = ["unstable-internals"] }
+
+[[bin]]
+name = "lift_envelope"
+path = "fuzz_targets/lift_envelope.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "lift_provider_response"
+path = "fuzz_targets/lift_provider_response.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "jcs_canonicalize"
+path = "fuzz_targets/jcs_canonicalize.rs"
+test = false
+doc = false

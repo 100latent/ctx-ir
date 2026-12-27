@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Audit, crypto-shredding, Gemini caching split, subagent forking, BPE counter, and fuzzing
+- **`audit`** (behind `unstable-internals`): `AuditManifest`, `build_audit_manifest`, `attest_gateway_forwarding`, `verify_independent_audit` (verifies canonical envelope rebuild, `attempt_taint` join, `key_slot_index`, and provider system/developer/`systemInstruction`/`instructions` trust boundaries with duplicate-key JSON scanning), transitive `plan_erasure`, `shred_bundle`, `verify_shredded_audit`, and `verify_shredded_audit_against_plan`.
+- **`l3` / crate root**: `GeminiCachedSplitArtifact` and `compile_l2_to_gemini_cached_split` for Gemini explicit `cachedContents` creation plus suffix `generateContent` lowering.
+- **`l2` / crate root**: `SubagentForkSpec` and `fork_subagent` for privilege-attenuating child `L0ContextInput` creation with `hired_delegation` enforcement, tool/permission narrowing, and handover taint/authority checks.
+- **`tokens`**: zero-dependency vocabulary-injected `BpeCounter` implementing `TokenCounter`.
+- **`fuzz/`** (new standalone crate, excluded from package): `libFuzzer` harnesses for `lift_envelope`, provider response & SSE stream parsing (`ModelResponse::parse` + `StreamParser`), and `canonicalize_json_value`.
+- **`tests/rfc8785_and_properties.rs`**: zero-dependency RFC 8785 JCS vectors and deterministic SplitMix64 randomized property tests (semilattice join, water-fill monotonicity, IFC non-interference, envelope lens round-trip, malformed-input fuzzing).
+
 ### Replies and source versions in the bindings
 - **Replies**: every binding parses the model's reply, whole (`parse_reply`) or streamed (`stream_reply`), and adds it back with the tool outputs (`append_reply`). Text, tool calls, reasoning, stop reason and usage read the same for all four providers. Labels and reasoning replay follow the Rust rules, also when the history was compacted in between. A reply can be stored while its tools run.
 - **Source versions**: `read_from` and `derived_from` on the item just added, `sources` on tool outputs, a `Lineage` type and `refresh_sources`. Every compiled result has `part_ids`, which name history parts in lineage, and `stale`, which says what the call dropped or flagged.

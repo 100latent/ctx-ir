@@ -91,6 +91,126 @@ fn emit_signature(b: &mut WireJsonBuilder, part: Option<&LoweredTurnPart>) -> Re
 }
 
 pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
+    lower_with_cache(layout, None)
+}
+
+fn emit_system_instruction(b: &mut WireJsonBuilder, layout: &L2Layout) -> Result<(), L3Error> {
+    let system_blocks = collect_trusted_system_blocks(layout)?;
+    b.push_literal(",\"systemInstruction\":{\"parts\":[");
+    for (idx, blk) in system_blocks.iter().enumerate() {
+        if idx > 0 {
+            b.push_literal(",");
+        }
+        b.push_literal("{\"text\":");
+        b.push_json_string_slot(
+            &blk.text,
+            SlotMeta {
+                origin: blk.origin,
+                producer_ref: blk.producer_ref.clone(),
+                security_label: blk.label.clone(),
+            },
+        )?;
+        b.push_literal("}");
+    }
+    b.push_literal("]}");
+    Ok(())
+}
+
+fn emit_tools(b: &mut WireJsonBuilder, layout: &L2Layout) -> Result<(), L3Error> {
+    if !layout.zone0_tool_catalog.is_empty() {
+        b.push_literal(",\"tools\":[{\"functionDeclarations\":[");
+        for (idx, t) in layout.zone0_tool_catalog.iter().enumerate() {
+            if idx > 0 {
+                b.push_literal(",");
+            }
+            b.push_literal("{\"description\":");
+            b.push_json_string_slot(
+                &t.tool.description,
+                SlotMeta {
+                    origin: t.label.provenance,
+                    producer_ref: format!("{}:description", t.unit_id),
+                    security_label: t.label.clone(),
+                },
+            )?;
+            b.push_literal(",\"name\":");
+            b.push_json_string_slot(
+                &t.tool.name,
+                SlotMeta {
+                    origin: t.label.provenance,
+                    producer_ref: format!("{}:name", t.unit_id),
+                    security_label: t.label.clone(),
+                },
+            )?;
+            b.push_literal(",\"parameters\":");
+            let sanitized_schema = strip_cache_control_from_schema(&t.tool.input_schema);
+            b.push_raw_json_slot(
+                &sanitized_schema,
+                SlotMeta {
+                    origin: t.label.provenance,
+                    producer_ref: format!("{}:schema", t.unit_id),
+                    security_label: t.label.clone(),
+                },
+            )?;
+            b.push_literal("}");
+        }
+        b.push_literal("]}]");
+    }
+    Ok(())
+}
+
+pub(crate) fn lower_cached_split(
+    layout: &L2Layout,
+    cached_content_name: &str,
+    ttl_seconds: Option<u32>,
+) -> Result<crate::l3::GeminiCachedSplitArtifact, L3Error> {
+    layout
+        .verify()
+        .map_err(|e| L3Error::ValidationFailed(e.to_string()))?;
+    if layout.target_model.provider != ProviderTarget::Gemini {
+        return Err(L3Error::ValidationFailed(
+            "compile_l2_to_gemini_cached_split requires ProviderTarget::Gemini".into(),
+        ));
+    }
+    if cached_content_name.trim().is_empty() {
+        return Err(L3Error::ValidationFailed(
+            "cached_content_name must not be empty".into(),
+        ));
+    }
+    if conversation_is_empty(layout) && layout.opening_turn.is_none() {
+        return Err(L3Error::EmptyConversation);
+    }
+
+    let mut b = WireJsonBuilder::new(ProviderTarget::Gemini, layout.target_model.model_id.clone());
+    b.push_literal("{\"model\":");
+    b.push_json_string_slot(
+        &layout.target_model.model_id,
+        SlotMeta {
+            origin: ProvenanceOrigin::TrustedDeterministic,
+            producer_ref: "target_model:model_id".into(),
+            security_label: SecurityLabel::bottom(),
+        },
+    )?;
+    emit_system_instruction(&mut b, layout)?;
+    emit_tools(&mut b, layout)?;
+    if let Some(secs) = ttl_seconds {
+        b.push_literal(&format!(",\"ttl\":\"{secs}s\""));
+    }
+    b.push_literal("}");
+
+    let create_cached_content = b.finish(SecurityLabel::bottom(), 1);
+    let cached_prefix_digest = create_cached_content.whole_request_digest.clone();
+    let generate_content_suffix = lower_with_cache(layout, Some(cached_content_name))?;
+    Ok(crate::l3::GeminiCachedSplitArtifact {
+        create_cached_content,
+        generate_content_suffix,
+        cached_prefix_digest,
+    })
+}
+
+fn lower_with_cache(
+    layout: &L2Layout,
+    cached_content_name: Option<&str>,
+) -> Result<L3WireArtifact, L3Error> {
     if layout.target_model.output_headroom == 0 {
         return Err(L3Error::InvalidGenerationBudget(
             "Gemini output_headroom must be > 0".into(),
@@ -166,7 +286,20 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         }
     }
 
-    b.push_literal("{\"contents\":[");
+    b.push_literal("{");
+    if let Some(cc_name) = cached_content_name {
+        b.push_literal("\"cachedContent\":");
+        b.push_json_string_slot(
+            cc_name,
+            SlotMeta {
+                origin: ProvenanceOrigin::TrustedDeterministic,
+                producer_ref: "gemini:cached_content".into(),
+                security_label: SecurityLabel::bottom(),
+            },
+        )?;
+        b.push_literal(",");
+    }
+    b.push_literal("\"contents\":[");
     for (c_idx, (role, parts)) in grouped_contents.iter().enumerate() {
         if c_idx > 0 {
             b.push_literal(",");
@@ -367,62 +500,9 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     emit_sampling_params(&mut b, &layout.request_params, &SAMPLING_KEYS)?;
     b.push_literal("}");
 
-    let system_blocks = collect_trusted_system_blocks(layout)?;
-    b.push_literal(",\"systemInstruction\":{\"parts\":[");
-    for (idx, blk) in system_blocks.iter().enumerate() {
-        if idx > 0 {
-            b.push_literal(",");
-        }
-        b.push_literal("{\"text\":");
-        b.push_json_string_slot(
-            &blk.text,
-            SlotMeta {
-                origin: blk.origin,
-                producer_ref: blk.producer_ref.clone(),
-                security_label: blk.label.clone(),
-            },
-        )?;
-        b.push_literal("}");
-    }
-    b.push_literal("]}");
-
-    if !layout.zone0_tool_catalog.is_empty() {
-        b.push_literal(",\"tools\":[{\"functionDeclarations\":[");
-        for (idx, t) in layout.zone0_tool_catalog.iter().enumerate() {
-            if idx > 0 {
-                b.push_literal(",");
-            }
-            b.push_literal("{\"description\":");
-            b.push_json_string_slot(
-                &t.tool.description,
-                SlotMeta {
-                    origin: t.label.provenance,
-                    producer_ref: format!("{}:description", t.unit_id),
-                    security_label: t.label.clone(),
-                },
-            )?;
-            b.push_literal(",\"name\":");
-            b.push_json_string_slot(
-                &t.tool.name,
-                SlotMeta {
-                    origin: t.label.provenance,
-                    producer_ref: format!("{}:name", t.unit_id),
-                    security_label: t.label.clone(),
-                },
-            )?;
-            b.push_literal(",\"parameters\":");
-            let sanitized_schema = strip_cache_control_from_schema(&t.tool.input_schema);
-            b.push_raw_json_slot(
-                &sanitized_schema,
-                SlotMeta {
-                    origin: t.label.provenance,
-                    producer_ref: format!("{}:schema", t.unit_id),
-                    security_label: t.label.clone(),
-                },
-            )?;
-            b.push_literal("}");
-        }
-        b.push_literal("]}]");
+    if cached_content_name.is_none() {
+        emit_system_instruction(&mut b, layout)?;
+        emit_tools(&mut b, layout)?;
     }
 
     emit_extra_params(
@@ -432,5 +512,8 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         RESERVED_REQUEST_KEYS,
     )?;
     b.push_literal("}");
-    Ok(b.finish(layout.attempt_taint.clone(), 0))
+    Ok(b.finish(
+        layout.attempt_taint.clone(),
+        usize::from(cached_content_name.is_some()),
+    ))
 }
