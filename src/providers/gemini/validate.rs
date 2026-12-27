@@ -73,8 +73,15 @@ pub(crate) fn validate(obj: &serde_json::Map<String, serde_json::Value>) -> Resu
                         "image/webp",
                         "image/heic",
                         "image/heif",
+                        "application/pdf",
+                        "audio/mpeg",
+                        "audio/wav",
+                        "audio/ogg",
+                        "audio/mp4",
+                        "audio/webm",
+                        "audio/flac",
                     ],
-                    "Gemini image part",
+                    "Gemini media part",
                 )?;
                 let payload = if part.get("inlineData").is_some() {
                     image["data"].as_str()

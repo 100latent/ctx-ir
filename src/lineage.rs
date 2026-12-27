@@ -540,6 +540,7 @@ pub(crate) fn prepare_input<'a>(
     fresh.units = kept;
     let mut editor = HistoryEditor {
         stale: &stale,
+        policy: &input.policy,
         binds_reasoning: crate::replay::needs_unchanged_history(&input.target_model),
         // Units come before all history.
         changed: !out.omissions.is_empty(),
@@ -597,6 +598,7 @@ fn omit_stale_unit(unit: &SourceUnit) -> Result<OmissionRecord, CompileError> {
 /// Removes stale content from history, oldest turn first.
 struct HistoryEditor<'a> {
     stale: &'a BTreeSet<String>,
+    policy: &'a crate::l0::AttemptPolicy,
     /// The target refuses thinking blocks once anything before them has changed (see
     /// [`crate::replay::needs_unchanged_history`]).
     binds_reasoning: bool,
@@ -636,7 +638,9 @@ impl HistoryEditor<'_> {
         turn.parts.retain_mut(|part| {
             let is_reasoning = matches!(part.role, TurnPartRole::AssistantReasoning { .. });
             let orphan = orphaned.next().unwrap_or(false);
-            if !self.stale.contains(&part.id) {
+            let is_stale =
+                self.stale.contains(&part.id) || self.stale.contains(&opaque_handle(&part.id));
+            if !is_stale {
                 let refused = orphan || (is_reasoning && self.binds_reasoning && self.changed);
                 out.modified |= refused;
                 return !refused;
@@ -644,6 +648,16 @@ impl HistoryEditor<'_> {
             out.found.push(part.id.clone());
             out.modified = true;
             self.changed = true;
+            let decision = crate::ifc::evaluate_ifc(
+                self.policy,
+                &part.label,
+                crate::ifc::AtomClass::from_atom(&ContentAtom::Text(STALE_STUB.into()), false),
+                crate::ifc::RetentionClass::Optional,
+            );
+            let needs_redaction = matches!(
+                decision,
+                crate::ifc::IfcDecision::AdmitRedactedProjection { .. }
+            );
             match &mut part.role {
                 TurnPartRole::AssistantReasoning { .. } if !only_reasoning => return false,
                 // A turn needs at least one part, so here the reasoning gives way to a stub.
@@ -651,13 +665,32 @@ impl HistoryEditor<'_> {
                     *role = TurnPartRole::AssistantText;
                 }
                 TurnPartRole::AssistantToolUse { arguments, .. } => {
-                    *arguments = json!({ "removed": STALE_STUB });
-                    part.atom = ContentAtom::Text(String::new());
+                    let stub_args = json!({ "removed": STALE_STUB });
+                    *arguments = if needs_redaction {
+                        crate::ifc::redact_json_value(&stub_args)
+                    } else {
+                        stub_args
+                    };
+                    part.atom = if needs_redaction {
+                        crate::ifc::project_atom(
+                            &ContentAtom::Text(String::new()),
+                            &part.id,
+                            &part.id,
+                            decision,
+                        )
+                    } else {
+                        ContentAtom::Text(String::new())
+                    };
                     return true;
                 }
                 _ => {}
             }
-            part.atom = ContentAtom::Text(STALE_STUB.into());
+            let stub = ContentAtom::Text(STALE_STUB.into());
+            part.atom = if needs_redaction {
+                crate::ifc::project_atom(&stub, &part.id, &part.id, decision)
+            } else {
+                stub
+            };
             true
         });
         out
@@ -932,6 +965,7 @@ fn drop_items(layout: &mut L2Layout, ids: &BTreeSet<String>) -> Result<bool, Com
 
     let mut editor = HistoryEditor {
         stale: ids,
+        policy: &layout.policy,
         binds_reasoning: crate::replay::needs_unchanged_history(&layout.target_model),
         changed: before != after,
     };

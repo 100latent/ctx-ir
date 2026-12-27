@@ -36,14 +36,22 @@ public final class CtxIrException extends RuntimeException {
         /** The stream ended early. Do not keep the reply. */
         INCOMPLETE_STREAM,
         /** The provider answered with an error. */
-        PROVIDER
+        PROVIDER,
+        /** An error kind introduced by a newer release of the Rust library. */
+        UNKNOWN
     }
 
     private final Kind kind;
 
     CtxIrException(String kind, String message) {
         super(kind + ": " + message);
-        this.kind = Kind.valueOf(kind.toUpperCase(Locale.ROOT));
+        Kind parsed;
+        try {
+            parsed = Kind.valueOf(kind.toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException ignored) {
+            parsed = Kind.UNKNOWN;
+        }
+        this.kind = parsed;
     }
 
     public Kind kind() {

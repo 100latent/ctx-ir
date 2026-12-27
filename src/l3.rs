@@ -283,14 +283,34 @@ pub struct GeminiCachedSplitArtifact {
 }
 
 /// Lowers a Gemini `L2Layout` into an explicit `cachedContents` creation artifact
-/// (Zones 0–3) and a suffix `generateContent` artifact referencing `cached_content_name`
-/// (Zones 4–5). Both artifacts carry invertible `EnvelopeTemplate`s.
+/// (Zones 0–3, plus Zone 4 when the [`crate::profile::ContextProfile`] marks Zone 4
+/// stable) and a suffix `generateContent` artifact referencing `cached_content_name`.
 pub fn compile_l2_to_gemini_cached_split(
     layout: &L2Layout,
     cached_content_name: &str,
     ttl_seconds: Option<u32>,
 ) -> Result<GeminiCachedSplitArtifact, L3Error> {
     providers::gemini::lower_cached_split(layout, cached_content_name, ttl_seconds)
+}
+
+/// Like [`compile_l2_to_gemini_cached_split`], then validates the suffix and checks that
+/// its measured tokens fit within `layout.usable_input_budget`.
+pub fn compile_l2_to_gemini_cached_split_checked(
+    layout: &L2Layout,
+    cached_content_name: &str,
+    ttl_seconds: Option<u32>,
+    oracle: &dyn MeasureOracle,
+) -> Result<GeminiCachedSplitArtifact, L3Error> {
+    let split = compile_l2_to_gemini_cached_split(layout, cached_content_name, ttl_seconds)?;
+    validate_wire_artifact(&split.generate_content_suffix)?;
+    let measured_tokens = measure_artifact(&split.generate_content_suffix, oracle);
+    if measured_tokens > layout.usable_input_budget {
+        return Err(L3Error::FinalBudgetExceeded {
+            measured_tokens,
+            usable_budget: layout.usable_input_budget,
+        });
+    }
+    Ok(split)
 }
 
 /// Lowers `L2Layout` like [`compile_l2_to_l3`], then runs [`validate_wire_artifact`],
@@ -727,6 +747,7 @@ mod tests {
             context_profile: Default::default(),
             opening_turn: None,
             lineage: Default::default(),
+            server_tools: Vec::new(),
             schema_version: 1,
             tenant_id: "org-acme".into(),
             execution_id: "run-42".into(),

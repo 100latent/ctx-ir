@@ -17,6 +17,8 @@ pub(crate) fn parse(body: &Value) -> Result<Reply, ResponseError> {
         parts: Vec::new(),
         stop_reason: StopReason::Refusal,
         usage: usage(&body["usageMetadata"]),
+        citations: Vec::new(),
+        server_tool_exchanges: Vec::new(),
     };
     let candidate = match body["candidates"].as_array().map(Vec::as_slice) {
         Some([one]) => one,
@@ -26,8 +28,38 @@ pub(crate) fn parse(body: &Value) -> Result<Reply, ResponseError> {
         _ => return Err(malformed("candidates", "expected one candidate")),
     };
     // Absent when the candidate was blocked or ran out of tokens while thinking.
+    if let Some(gm) = candidate.get("groundingMetadata").filter(|v| v.is_object()) {
+        reply
+            .server_tool_exchanges
+            .push(crate::response::ServerToolExchange::new(
+                "grounding",
+                gm.clone(),
+            ));
+        if let Some(chunks) = gm.get("groundingChunks").and_then(Value::as_array) {
+            for ch in chunks {
+                if let Some(web) = ch.get("web") {
+                    reply.citations.push(crate::response::Citation::new(
+                        web["title"].as_str().map(str::to_string),
+                        web["uri"].as_str().map(str::to_string),
+                        None,
+                    ));
+                }
+            }
+        }
+    }
     let parts = candidate["content"]["parts"].as_array();
     for (i, part) in parts.into_iter().flatten().enumerate() {
+        if part.get("executableCode").is_some() || part.get("codeExecutionResult").is_some() {
+            let kind = if part.get("executableCode").is_some() {
+                "executableCode"
+            } else {
+                "codeExecutionResult"
+            };
+            reply
+                .server_tool_exchanges
+                .push(crate::response::ServerToolExchange::new(kind, part.clone()));
+            continue;
+        }
         reply.parts.push(parse_part(part, i)?);
     }
     reply.stop_reason = match candidate["finishReason"].as_str() {
@@ -154,6 +186,22 @@ impl StreamAccumulator {
             } else {
                 StreamDelta::Text(text.to_string())
             });
+        }
+        if let Some(fc) = part.get("functionCall") {
+            let id = fc["id"].as_str().unwrap_or("").to_string();
+            let name = fc["name"].as_str().unwrap_or("").to_string();
+            out.push(StreamDelta::ToolCallStart {
+                id: id.clone(),
+                name,
+            });
+            if let Some(args) = fc.get("args") {
+                if let Ok(s) = serde_json::to_string(args) {
+                    out.push(StreamDelta::ToolCallArguments {
+                        id,
+                        arguments_delta: s,
+                    });
+                }
+            }
         }
         // Pieces of one text join up. A signed part stays as it came: Google says not to
         // merge a part that has a signature with one that has none.

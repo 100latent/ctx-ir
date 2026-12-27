@@ -28,19 +28,104 @@ use crate::l0::{sha256_hex, ContentAtom};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Where an image's pixels come from.
+/// Image detail tier for providers that support variable resolution (e.g. OpenAI).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ImageDetail {
+    #[default]
+    Auto,
+    Low,
+    High,
+}
+
+/// Where a media payload's bytes come from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum MediaSource {
-    /// The image bytes, standard base64 with padding (RFC 4648 section 4), no data-URL prefix.
+    /// The media bytes, standard base64 with padding (RFC 4648 section 4), no data-URL prefix.
     Base64 { data: String },
     /// An `https://` URL the provider fetches. Gemini fetches it as `fileData`.
     Url { url: String },
+    /// Base64 payload with optional image detail or PDF page count.
+    #[non_exhaustive]
+    Base64WithOptions {
+        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<ImageDetail>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page_count: Option<u32>,
+    },
+    /// URL payload with optional image detail or PDF page count.
+    #[non_exhaustive]
+    UrlWithOptions {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<ImageDetail>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page_count: Option<u32>,
+    },
+}
+
+impl MediaSource {
+    /// Returns the base64 data string when this source carries inline bytes.
+    pub fn as_base64(&self) -> Option<&str> {
+        match self {
+            Self::Base64 { data } | Self::Base64WithOptions { data, .. } => Some(data),
+            Self::Url { .. } | Self::UrlWithOptions { .. } => None,
+        }
+    }
+
+    /// Returns the URL string when this source references a remote HTTPS resource.
+    pub fn as_url(&self) -> Option<&str> {
+        match self {
+            Self::Url { url } | Self::UrlWithOptions { url, .. } => Some(url),
+            Self::Base64 { .. } | Self::Base64WithOptions { .. } => None,
+        }
+    }
+
+    /// Returns the requested [`ImageDetail`], if set.
+    pub fn detail(&self) -> Option<ImageDetail> {
+        match self {
+            Self::Base64WithOptions { detail, .. } | Self::UrlWithOptions { detail, .. } => *detail,
+            Self::Base64 { .. } | Self::Url { .. } => None,
+        }
+    }
+
+    /// Returns the declared PDF page count, if set.
+    pub fn page_count(&self) -> Option<u32> {
+        match self {
+            Self::Base64WithOptions { page_count, .. }
+            | Self::UrlWithOptions { page_count, .. } => *page_count,
+            Self::Base64 { .. } | Self::Url { .. } => None,
+        }
+    }
 }
 
 /// Image MIME types that can carry a [`MediaSource`]: the formats every provider but
 /// Gemini accepts (Gemini has no GIF; its lowering refuses one).
 pub const WIRE_IMAGE_MIME_TYPES: [&str; 4] = ["image/gif", "image/jpeg", "image/png", "image/webp"];
+
+/// Document MIME types that can carry a [`MediaSource`].
+pub const WIRE_DOCUMENT_MIME_TYPES: [&str; 1] = ["application/pdf"];
+
+/// Audio MIME types that can carry a [`MediaSource`].
+pub const WIRE_AUDIO_MIME_TYPES: [&str; 6] = [
+    "audio/mpeg",
+    "audio/wav",
+    "audio/ogg",
+    "audio/mp4",
+    "audio/webm",
+    "audio/flac",
+];
+
+/// Largest base64 payload accepted for one PDF (~32 MB raw).
+pub const MAX_PDF_BASE64_LEN: usize = 44 * 1024 * 1024;
+
+/// Largest base64 payload accepted for one audio clip (~20 MB raw).
+pub const MAX_AUDIO_BASE64_LEN: usize = 28 * 1024 * 1024;
+
+/// Token floor for an OpenAI-style low-detail image.
+pub const LOW_DETAIL_IMAGE_TOKENS: u32 = 85;
 
 /// MIME type recorded for a URL image whose type is not known. Anthropic and OpenAI do
 /// not need it; the Gemini lowering refuses such an image.
@@ -151,6 +236,173 @@ impl ContentAtom {
         validate_media_atom(&atom)?;
         Ok(atom)
     }
+
+    /// A PDF document from raw bytes. Checks the `%PDF-` signature and computes a
+    /// conservative token floor from `page_count` (or byte size when omitted).
+    pub fn pdf_bytes(bytes: &[u8], page_count: Option<u32>) -> Result<Self, MediaError> {
+        sniff_pdf(bytes)?;
+        let data = base64_encode(bytes);
+        let floor = pdf_token_floor(bytes.len() as u64, page_count);
+        let atom = ContentAtom::MediaRef {
+            mime_type: "application/pdf".to_string(),
+            digest_sha256: sha256_hex(bytes),
+            byte_len: bytes.len() as u64,
+            image_dims: None,
+            media_tokens_estimate: floor,
+            source: Some(MediaSource::Base64WithOptions {
+                data,
+                detail: None,
+                page_count,
+            }),
+        };
+        validate_media_atom(&atom)?;
+        Ok(atom)
+    }
+
+    /// A PDF document the provider fetches from an `https://` URL.
+    pub fn pdf_url(url: &str, page_count: Option<u32>) -> Result<Self, MediaError> {
+        let floor = page_count
+            .map(|p| p.saturating_mul(1_500))
+            .unwrap_or(15_000);
+        let atom = ContentAtom::MediaRef {
+            mime_type: "application/pdf".to_string(),
+            digest_sha256: sha256_hex(url.as_bytes()),
+            byte_len: 0,
+            image_dims: None,
+            media_tokens_estimate: floor,
+            source: Some(MediaSource::UrlWithOptions {
+                url: url.to_string(),
+                detail: None,
+                page_count,
+            }),
+        };
+        validate_media_atom(&atom)?;
+        Ok(atom)
+    }
+
+    /// An audio clip from raw bytes. Checks format magic bytes and computes a conservative
+    /// token floor.
+    pub fn audio_bytes(mime_type: &str, bytes: &[u8]) -> Result<Self, MediaError> {
+        let mime = normalize_audio_mime(mime_type)?;
+        sniff_audio(&mime, bytes)?;
+        let data = base64_encode(bytes);
+        let floor = audio_token_floor(bytes.len() as u64);
+        let atom = ContentAtom::MediaRef {
+            mime_type: mime,
+            digest_sha256: sha256_hex(bytes),
+            byte_len: bytes.len() as u64,
+            image_dims: None,
+            media_tokens_estimate: floor,
+            source: Some(MediaSource::Base64 { data }),
+        };
+        validate_media_atom(&atom)?;
+        Ok(atom)
+    }
+
+    /// Sets [`ImageDetail`] on a `MediaRef` atom carrying a [`MediaSource`].
+    pub fn with_image_detail(self, detail: ImageDetail) -> Self {
+        match self {
+            ContentAtom::MediaRef {
+                mime_type,
+                digest_sha256,
+                byte_len,
+                image_dims,
+                media_tokens_estimate,
+                source: Some(src),
+            } => {
+                let page_count = src.page_count();
+                let next_source = match src {
+                    MediaSource::Base64 { data } | MediaSource::Base64WithOptions { data, .. } => {
+                        MediaSource::Base64WithOptions {
+                            data,
+                            detail: Some(detail),
+                            page_count,
+                        }
+                    }
+                    MediaSource::Url { url } | MediaSource::UrlWithOptions { url, .. } => {
+                        MediaSource::UrlWithOptions {
+                            url,
+                            detail: Some(detail),
+                            page_count,
+                        }
+                    }
+                };
+                let next_est = if detail == ImageDetail::Low {
+                    LOW_DETAIL_IMAGE_TOKENS
+                } else {
+                    media_tokens_estimate
+                };
+                ContentAtom::MediaRef {
+                    mime_type,
+                    digest_sha256,
+                    byte_len,
+                    image_dims,
+                    media_tokens_estimate: next_est,
+                    source: Some(next_source),
+                }
+            }
+            other => other,
+        }
+    }
+}
+
+fn normalize_audio_mime(raw: &str) -> Result<String, MediaError> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let lower = match lower.as_str() {
+        "audio/mp3" => "audio/mpeg".to_string(),
+        "audio/x-wav" | "audio/wave" => "audio/wav".to_string(),
+        _ => lower,
+    };
+    if WIRE_AUDIO_MIME_TYPES.contains(&lower.as_str()) {
+        Ok(lower)
+    } else {
+        Err(MediaError::UnsupportedMimeType(raw.to_string()))
+    }
+}
+
+fn pdf_token_floor(byte_len: u64, page_count: Option<u32>) -> u32 {
+    if let Some(pages) = page_count {
+        pages.saturating_mul(1_500).max(1_500)
+    } else {
+        u32::try_from((byte_len / 200).max(1_500)).unwrap_or(u32::MAX)
+    }
+}
+
+fn audio_token_floor(byte_len: u64) -> u32 {
+    u32::try_from((byte_len / 500).max(500)).unwrap_or(u32::MAX)
+}
+
+fn sniff_pdf(bytes: &[u8]) -> Result<(), MediaError> {
+    if !bytes.starts_with(b"%PDF-") {
+        return Err(MediaError::FormatMismatch {
+            mime_type: "application/pdf".to_string(),
+            detail: "missing %PDF- signature".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn sniff_audio(mime_type: &str, bytes: &[u8]) -> Result<(), MediaError> {
+    let mismatch = |detail: &str| MediaError::FormatMismatch {
+        mime_type: mime_type.to_string(),
+        detail: detail.to_string(),
+    };
+    let ok = match mime_type {
+        "audio/wav" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
+        "audio/ogg" => bytes.len() >= 4 && &bytes[0..4] == b"OggS",
+        "audio/flac" => bytes.len() >= 4 && &bytes[0..4] == b"fLaC",
+        "audio/mpeg" => {
+            (bytes.len() >= 3 && &bytes[0..3] == b"ID3")
+                || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+        }
+        "audio/mp4" => bytes.len() >= 8 && &bytes[4..8] == b"ftyp",
+        "audio/webm" => bytes.len() >= 4 && &bytes[0..4] == b"\x1A\x45\xDF\xA3",
+        _ => false,
+    };
+    if !ok {
+        return Err(mismatch("missing audio container signature"));
+    }
+    Ok(())
 }
 
 fn normalize_wire_mime(raw: &str) -> Result<String, MediaError> {
@@ -195,29 +447,43 @@ pub fn validate_media_atom(atom: &ContentAtom) -> Result<(), MediaError> {
             )));
         }
     }
-    match source {
-        MediaSource::Base64 { data } => {
-            if !WIRE_IMAGE_MIME_TYPES.contains(&mime_type.as_str()) {
-                return Err(MediaError::UnsupportedMimeType(mime_type.clone()));
-            }
-            if data.len() > MAX_IMAGE_BASE64_LEN {
-                return Err(MediaError::TooLarge(format!(
-                    "{} base64 bytes; the limit is {MAX_IMAGE_BASE64_LEN}",
-                    data.len()
-                )));
-            }
-            let bytes = base64_decode(data)?;
-            if bytes.len() as u64 != *byte_len {
-                return Err(MediaError::DescriptorMismatch(format!(
-                    "byte_len is {byte_len} but the data decodes to {} bytes",
-                    bytes.len()
-                )));
-            }
-            if sha256_hex(&bytes) != *digest_sha256 {
-                return Err(MediaError::DescriptorMismatch(
-                    "digest_sha256 is not the SHA-256 of the decoded data".into(),
-                ));
-            }
+    let is_pdf = WIRE_DOCUMENT_MIME_TYPES.contains(&mime_type.as_str());
+    let is_audio = WIRE_AUDIO_MIME_TYPES.contains(&mime_type.as_str());
+    let is_image = WIRE_IMAGE_MIME_TYPES.contains(&mime_type.as_str());
+    if let Some(data) = source.as_base64() {
+        if !is_image && !is_pdf && !is_audio {
+            return Err(MediaError::UnsupportedMimeType(mime_type.clone()));
+        }
+        let max_len = if is_pdf {
+            MAX_PDF_BASE64_LEN
+        } else if is_audio {
+            MAX_AUDIO_BASE64_LEN
+        } else {
+            MAX_IMAGE_BASE64_LEN
+        };
+        if data.len() > max_len {
+            return Err(MediaError::TooLarge(format!(
+                "{} base64 bytes; the limit is {max_len}",
+                data.len()
+            )));
+        }
+        let bytes = base64_decode(data)?;
+        if bytes.len() as u64 != *byte_len {
+            return Err(MediaError::DescriptorMismatch(format!(
+                "byte_len is {byte_len} but the data decodes to {} bytes",
+                bytes.len()
+            )));
+        }
+        if sha256_hex(&bytes) != *digest_sha256 {
+            return Err(MediaError::DescriptorMismatch(
+                "digest_sha256 is not the SHA-256 of the decoded data".into(),
+            ));
+        }
+        if is_pdf {
+            sniff_pdf(&bytes)?;
+        } else if is_audio {
+            sniff_audio(mime_type, &bytes)?;
+        } else {
             let dims = sniff_image_dims(mime_type, &bytes)?;
             if *image_dims != Some(dims) {
                 return Err(MediaError::DescriptorMismatch(format!(
@@ -232,19 +498,15 @@ pub fn validate_media_atom(atom: &ContentAtom) -> Result<(), MediaError> {
                 )));
             }
         }
-        MediaSource::Url { url } => {
-            if mime_type != UNKNOWN_MIME_TYPE
-                && !WIRE_IMAGE_MIME_TYPES.contains(&mime_type.as_str())
-            {
-                return Err(MediaError::UnsupportedMimeType(mime_type.clone()));
-            }
-            validate_image_url(url)?;
-            if *digest_sha256 != sha256_hex(url.as_bytes()) || *byte_len != 0 {
-                return Err(MediaError::DescriptorMismatch(
-                    "a URL image's digest_sha256 must be the SHA-256 of the URL and byte_len 0"
-                        .into(),
-                ));
-            }
+    } else if let Some(url) = source.as_url() {
+        if mime_type != UNKNOWN_MIME_TYPE && !is_image && !is_pdf {
+            return Err(MediaError::UnsupportedMimeType(mime_type.clone()));
+        }
+        validate_image_url(url)?;
+        if *digest_sha256 != sha256_hex(url.as_bytes()) || *byte_len != 0 {
+            return Err(MediaError::DescriptorMismatch(
+                "a URL media's digest_sha256 must be the SHA-256 of the URL and byte_len 0".into(),
+            ));
         }
     }
     Ok(())
@@ -283,12 +545,31 @@ fn validate_image_url(url: &str) -> Result<(), MediaError> {
 pub fn billed_media_tokens(atom: &ContentAtom) -> u32 {
     match atom {
         ContentAtom::MediaRef {
+            mime_type,
+            byte_len,
             media_tokens_estimate,
             image_dims,
             source,
             ..
         } => match source {
-            Some(_) => (*media_tokens_estimate).max(image_token_floor(*image_dims)),
+            Some(src) => {
+                let floor = if WIRE_DOCUMENT_MIME_TYPES.contains(&mime_type.as_str()) {
+                    if *byte_len == 0 {
+                        src.page_count()
+                            .map(|p| p.saturating_mul(1_500).max(1_500))
+                            .unwrap_or(15_000)
+                    } else {
+                        pdf_token_floor(*byte_len, src.page_count())
+                    }
+                } else if WIRE_AUDIO_MIME_TYPES.contains(&mime_type.as_str()) {
+                    audio_token_floor(*byte_len)
+                } else if src.detail() == Some(ImageDetail::Low) {
+                    LOW_DETAIL_IMAGE_TOKENS
+                } else {
+                    image_token_floor(*image_dims)
+                };
+                (*media_tokens_estimate).max(floor)
+            }
             None => *media_tokens_estimate,
         },
         _ => 0,

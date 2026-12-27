@@ -243,12 +243,68 @@ pub(crate) enum ReplyPart {
     Reasoning(Reasoning),
 }
 
+/// A web or document citation returned by a provider's grounding/search tool.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Citation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cited_text: Option<String>,
+}
+
+impl Citation {
+    /// Creates a new [`Citation`] with optional title, URL, and cited snippet.
+    pub fn new(title: Option<String>, url: Option<String>, cited_text: Option<String>) -> Self {
+        Self {
+            title,
+            url,
+            cited_text,
+        }
+    }
+}
+
+/// A provider-executed server-tool invocation or result captured from a reply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ServerToolExchange {
+    pub kind: String,
+    pub raw: Value,
+}
+
+impl ServerToolExchange {
+    pub fn new(kind: impl Into<String>, raw: Value) -> Self {
+        Self {
+            kind: kind.into(),
+            raw,
+        }
+    }
+
+    /// True for server tool exchanges that can read external web or remote MCP content.
+    pub fn taints_external_web(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "server_tool_use"
+                | "web_search_tool_result"
+                | "web_search_call"
+                | "mcp_call"
+                | "mcp_list_tools"
+                | "grounding"
+                | "url_context"
+        )
+    }
+}
+
 pub(crate) struct Reply {
     pub id: Option<String>,
     pub model: Option<String>,
     pub parts: Vec<ReplyPart>,
     pub stop_reason: StopReason,
     pub usage: Option<TokenUsage>,
+    pub citations: Vec<Citation>,
+    pub server_tool_exchanges: Vec<ServerToolExchange>,
 }
 
 impl Reply {
@@ -371,6 +427,16 @@ impl ResponseContext {
 
     fn assemble(&self, reply: Reply) -> Result<ModelResponse, ResponseError> {
         let run_tools = reply.stop_reason == StopReason::ToolUse;
+        let web_tainted = !reply.citations.is_empty()
+            || reply
+                .server_tool_exchanges
+                .iter()
+                .any(ServerToolExchange::taints_external_web);
+        let label = if web_tainted {
+            self.label.join(&SecurityLabel::external_web())
+        } else {
+            self.label.clone()
+        };
         let mut out = ModelResponse {
             id: reply.id,
             model: reply.model,
@@ -379,7 +445,9 @@ impl ResponseContext {
             discarded_tool_calls: 0,
             parts: Vec::new(),
             turn_index: self.turn_index,
-            label: self.label.clone(),
+            label,
+            citations: reply.citations,
+            server_tool_exchanges: reply.server_tool_exchanges,
         };
         for part in reply.parts {
             match part {
@@ -487,6 +555,12 @@ pub struct ModelResponse {
     pub parts: Vec<TurnPartNode>,
     turn_index: u32,
     label: SecurityLabel,
+    /// Citations attached to assistant text (grounding, web search, URL context).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<Citation>,
+    /// Provider-executed server-tool exchanges captured from the reply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_tool_exchanges: Vec<ServerToolExchange>,
 }
 
 impl ModelResponse {
@@ -601,7 +675,7 @@ impl ModelResponse {
 
 // ----- Streams ---------------------------------------------------------------------------
 
-/// Text to show while a reply is still arriving.
+/// Text or tool-call progress to show while a reply is still arriving.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StreamDelta {
@@ -609,6 +683,10 @@ pub enum StreamDelta {
     Text(String),
     /// More of the readable reasoning or its summary.
     Reasoning(String),
+    /// A tool call started arriving.
+    ToolCallStart { id: String, name: String },
+    /// More JSON arguments for an in-flight tool call.
+    ToolCallArguments { id: String, arguments_delta: String },
 }
 
 /// What [`stream_deltas`] found in a piece of a stream.

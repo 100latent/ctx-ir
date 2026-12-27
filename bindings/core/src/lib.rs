@@ -17,6 +17,7 @@ mod reply;
 mod spec;
 
 use ctx_ir::{
+    compaction::{compaction_advice, CompactionSettings},
     import::ImportError,
     l0::{
         AuthorityTier, DisclosureScope, L0Error, ProviderTarget, SecurityLabel, TargetModelSpec,
@@ -30,7 +31,8 @@ use ctx_ir::{
     session::Session,
     stored,
     tokens::calibration_permille,
-    CompileError, CompilePipelineError, FactSegmentInput, FramingAwareOracle, L3Error, WireRequest,
+    CompileError, CompilePipelineError, FactSegmentInput, FramingAwareOracle, L3Error,
+    SubagentForkSpec, WireRequest,
 };
 use reply::{OutputSpec, ReplyJson};
 use serde::{Deserialize, Serialize};
@@ -45,6 +47,8 @@ pub struct BindingError {
     /// `lowering`, `tool_refused`, `stale`, `reply`, `incomplete_stream` or `provider`.
     pub kind: &'static str,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl BindingError {
@@ -52,6 +56,15 @@ impl BindingError {
         Self {
             kind,
             message: message.to_string(),
+            detail: None,
+        }
+    }
+
+    fn with_detail(kind: &'static str, message: impl fmt::Display, detail: String) -> Self {
+        Self {
+            kind,
+            message: message.to_string(),
+            detail: Some(detail),
         }
     }
 
@@ -135,7 +148,7 @@ impl From<ResponseError> for BindingError {
 enum Request {
     /// Compile a whole context.
     Compile {
-        context: ContextSpec,
+        context: Box<ContextSpec>,
         #[serde(default)]
         token_scale: Option<u32>,
     },
@@ -222,12 +235,53 @@ enum Request {
         token_scale: u32,
     },
     ExplainCache {
-        previous: CacheFingerprint,
-        next: CacheFingerprint,
+        previous: Box<CacheFingerprint>,
+        next: Box<CacheFingerprint>,
     },
     CalibrationPermille {
         estimated: u64,
         actual: u64,
+    },
+    /// Compute compaction advice before appending `incoming_tokens`.
+    CompactionAdvice {
+        layout: String,
+        settings: CompactionSettings,
+        incoming_tokens: u32,
+    },
+    /// Spawn a privilege-attenuated child L0 input from `layout`.
+    ForkSubagent {
+        layout: String,
+        child_execution_id: String,
+        #[serde(default)]
+        allow_narrowed_tools: bool,
+        #[serde(default)]
+        allowed_tool_names: Vec<String>,
+        #[serde(default)]
+        force_irreversible_actions: bool,
+        #[serde(default)]
+        force_blind_evaluation: bool,
+        #[serde(default)]
+        extra_caveats: Vec<ctx_ir::l0::Caveat>,
+    },
+    /// Lower a Gemini layout as an explicit cachedContent split.
+    GeminiCachedSplit {
+        layout: String,
+        cached_content_name: String,
+        #[serde(default)]
+        ttl_seconds: Option<u32>,
+    },
+    /// Estimate the tokens for candidate history ops against `layout`'s oracle.
+    MeasureTurn {
+        layout: String,
+        ops: Vec<HistoryOp>,
+    },
+    /// Transitive erasure of matching key IDs / subjects from `layout`.
+    Erase {
+        layout: String,
+        #[serde(default)]
+        key_ids: std::collections::BTreeSet<String>,
+        #[serde(default)]
+        subjects: std::collections::BTreeSet<String>,
     },
 }
 
@@ -239,6 +293,8 @@ struct StoredLayoutJson {
     saved: Box<RawValue>,
     token_scale: Option<u32>,
     disclosure: Option<DisclosureScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_request: Option<CacheFingerprint>,
 }
 
 /// A session with the caller's settings that later calls need and `L2Layout` does not hold.
@@ -248,6 +304,7 @@ struct Stored {
     token_scale: Option<u32>,
     /// Disclosure tier of content added without an explicit label.
     disclosure: Option<DisclosureScope>,
+    last_request: Option<CacheFingerprint>,
 }
 
 impl Stored {
@@ -261,6 +318,7 @@ impl Stored {
             session: Session::from_layout(layout, oracle)?,
             token_scale: json.token_scale,
             disclosure: json.disclosure,
+            last_request: json.last_request,
         })
     }
 
@@ -271,11 +329,13 @@ impl Stored {
             saved: RawValue::from_string(saved).map_err(|e| state(&e))?,
             token_scale: self.token_scale,
             disclosure: self.disclosure,
+            last_request: self.last_request.clone(),
         })
     }
 
     fn render(mut self, step: Step) -> Result<String, BindingError> {
         let (artifact, receipt) = self.session.render()?;
+        self.last_request = Some(receipt.cache.clone());
         self.compiled(
             artifact.into_request(),
             receipt.measured_wire_tokens,
@@ -420,6 +480,7 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
                 session,
                 token_scale,
                 disclosure,
+                last_request: Some(receipt.cache.clone()),
             };
             stored.compiled(
                 artifact.into_request(),
@@ -526,7 +587,11 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             {
                 Ok(()) => to_json(&()),
                 Err(ToolCallRefusal::InvalidLayout(e)) => Err(BindingError::new("state", e)),
-                Err(refusal) => Err(BindingError::new("tool_refused", refusal)),
+                Err(refusal) => Err(BindingError::with_detail(
+                    "tool_refused",
+                    &refusal,
+                    format!("{refusal:?}"),
+                )),
             }
         }
         Request::ReplyLabel { layout, sources } => {
@@ -555,6 +620,82 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
         }
         Request::CalibrationPermille { estimated, actual } => {
             to_json(&calibration_permille(estimated, actual))
+        }
+        Request::CompactionAdvice {
+            layout,
+            settings,
+            incoming_tokens,
+        } => {
+            let stored = Stored::parse(&layout)?;
+            let advice = compaction_advice(
+                stored.session.layout(),
+                &settings,
+                incoming_tokens,
+                stored.session.oracle(),
+            )?;
+            to_json(&advice)
+        }
+        Request::ForkSubagent {
+            layout,
+            child_execution_id,
+            allow_narrowed_tools,
+            allowed_tool_names,
+            force_irreversible_actions,
+            force_blind_evaluation,
+            extra_caveats,
+        } => {
+            let stored = Stored::parse(&layout)?;
+            let mut spec = SubagentForkSpec::new(child_execution_id);
+            spec.allow_narrowed_tools = allow_narrowed_tools;
+            spec.allowed_tool_names = allowed_tool_names;
+            spec.force_irreversible_actions = force_irreversible_actions;
+            spec.force_blind_evaluation = force_blind_evaluation;
+            spec.extra_caveats = extra_caveats;
+            let child = stored.session.fork(&spec)?;
+            to_json(&child)
+        }
+        Request::GeminiCachedSplit {
+            layout,
+            cached_content_name,
+            ttl_seconds,
+        } => {
+            let mut stored = Stored::parse(&layout)?;
+            let (split, receipt) = stored
+                .session
+                .render_gemini_cached_split(&cached_content_name, ttl_seconds)?;
+            stored.last_request = Some(receipt.cache.clone());
+            to_json(&json!({
+                "create_cached_content": String::from_utf8(split.create_cached_content.wire_body)
+                    .map_err(|e| BindingError::new("lowering", e))?,
+                "generate_content_suffix": String::from_utf8(split.generate_content_suffix.wire_body)
+                    .map_err(|e| BindingError::new("lowering", e))?,
+                "cached_prefix_digest": split.cached_prefix_digest,
+                "layout": stored.to_text()?,
+                "receipt": receipt,
+            }))
+        }
+        Request::MeasureTurn { layout, ops } => {
+            use ctx_ir::MeasureOracle;
+            let stored = Stored::parse(&layout)?;
+            let first_index = stored.session.next_turn().build().turn_index;
+            let (turns, _) = spec::turns(ops, first_index, stored.disclosure)?;
+            let tokens: u32 = turns
+                .iter()
+                .map(|t| stored.session.oracle().measure_turn(t))
+                .fold(0u32, u32::saturating_add);
+            to_json(&json!({ "tokens": tokens }))
+        }
+        Request::Erase {
+            layout,
+            key_ids,
+            subjects,
+        } => {
+            let mut stored = Stored::parse(&layout)?;
+            let report = stored.session.erase(&key_ids, &subjects)?;
+            to_json(&json!({
+                "layout": stored.to_text()?,
+                "report": report,
+            }))
         }
     }
 }

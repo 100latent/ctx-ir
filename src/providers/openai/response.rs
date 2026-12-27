@@ -96,6 +96,8 @@ pub(crate) fn parse_chat(body: &Value) -> Result<Reply, ResponseError> {
             output_tokens: n(&u["completion_tokens"]),
             reasoning_tokens: n(&u["completion_tokens_details"]["reasoning_tokens"]),
         }),
+        citations: Vec::new(),
+        server_tool_exchanges: Vec::new(),
     }
     // A forced tool choice ends in `stop`, as do calls from some compatible servers.
     .normalize_tool_use())
@@ -158,12 +160,11 @@ impl ChatAccumulator {
             take(&mut self.content, &delta["content"], false);
             take(&mut self.refusal, &delta["refusal"], false);
             for call in delta["tool_calls"].as_array().into_iter().flatten() {
-                let slot = self
-                    .calls
-                    .entry(call["index"].as_u64().unwrap_or(0))
-                    .or_insert_with(
-                        || json!({"type": "function", "function": {"name": "", "arguments": ""}}),
-                    );
+                let idx = call["index"].as_u64().unwrap_or(0);
+                let is_new = !self.calls.contains_key(&idx);
+                let slot = self.calls.entry(idx).or_insert_with(
+                    || json!({"type": "function", "function": {"name": "", "arguments": ""}}),
+                );
                 for key in ["id", "type"] {
                     if let Some(v) = call[key].as_str().filter(|v| !v.is_empty()) {
                         slot[key] = v.into();
@@ -171,12 +172,24 @@ impl ChatAccumulator {
                 }
                 if let Some(name) = call["function"]["name"].as_str().filter(|n| !n.is_empty()) {
                     slot["function"]["name"] = name.into();
+                    if is_new || call["id"].is_string() {
+                        out.push(StreamDelta::ToolCallStart {
+                            id: slot["id"].as_str().unwrap_or("").to_string(),
+                            name: name.to_string(),
+                        });
+                    }
                 }
                 if let (Value::String(all), Some(more)) = (
                     &mut slot["function"]["arguments"],
                     call["function"]["arguments"].as_str(),
                 ) {
                     all.push_str(more);
+                    if !more.is_empty() {
+                        out.push(StreamDelta::ToolCallArguments {
+                            id: slot["id"].as_str().unwrap_or("").to_string(),
+                            arguments_delta: more.to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -215,12 +228,25 @@ pub(crate) fn parse_responses(body: &Value) -> Result<Reply, ResponseError> {
         .as_array()
         .ok_or_else(|| malformed("output", "expected an array"))?;
     let mut parts = Vec::new();
+    let mut citations = Vec::new();
+    let mut server_tool_exchanges = Vec::new();
     let mut refused = false;
     for (i, item) in output.iter().enumerate() {
         let path = format!("output[{i}]");
         match item["type"].as_str().unwrap_or("") {
             "message" => {
                 for (ci, c) in item["content"].as_array().into_iter().flatten().enumerate() {
+                    if let Some(anns) = c.get("annotations").and_then(Value::as_array) {
+                        for a in anns {
+                            if a["type"].as_str() == Some("url_citation") {
+                                citations.push(crate::response::Citation::new(
+                                    a["title"].as_str().map(str::to_string),
+                                    a["url"].as_str().map(str::to_string),
+                                    None,
+                                ));
+                            }
+                        }
+                    }
                     let text = match c["type"].as_str().unwrap_or("") {
                         "output_text" => &c["text"],
                         "refusal" => {
@@ -276,6 +302,14 @@ pub(crate) fn parse_responses(body: &Value) -> Result<Reply, ResponseError> {
                     bound: (respelled && !raw.is_empty()).then(|| Reasoning::bound(raw)),
                 });
             }
+            kind @ ("web_search_call"
+            | "file_search_call"
+            | "code_interpreter_call"
+            | "mcp_call"
+            | "mcp_list_tools") => {
+                server_tool_exchanges
+                    .push(crate::response::ServerToolExchange::new(kind, item.clone()));
+            }
             other => return Err(unsupported(path, other)),
         }
     }
@@ -304,6 +338,8 @@ pub(crate) fn parse_responses(body: &Value) -> Result<Reply, ResponseError> {
             output_tokens: n(&u["output_tokens"]),
             reasoning_tokens: n(&u["output_tokens_details"]["reasoning_tokens"]),
         }),
+        citations,
+        server_tool_exchanges,
     }
     .normalize_tool_use())
 }
@@ -334,6 +370,42 @@ impl ResponsesAccumulator {
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 out.push(StreamDelta::Reasoning(delta()))
+            }
+            "response.output_item.added" => {
+                let item = &e["item"];
+                if item["type"].as_str() == Some("function_call") {
+                    let index = e["output_index"]
+                        .as_u64()
+                        .unwrap_or(self.items.len() as u64);
+                    self.items.insert(index, item.clone());
+                    let id = item["call_id"]
+                        .as_str()
+                        .or_else(|| item["id"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let name = item["name"].as_str().unwrap_or("").to_string();
+                    out.push(StreamDelta::ToolCallStart { id, name });
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                let d = delta();
+                if !d.is_empty() {
+                    let id = e["item_id"]
+                        .as_str()
+                        .or_else(|| e["call_id"].as_str())
+                        .or_else(|| {
+                            e["output_index"]
+                                .as_u64()
+                                .and_then(|i| self.items.get(&i))
+                                .and_then(|item| item["call_id"].as_str())
+                        })
+                        .unwrap_or("")
+                        .to_string();
+                    out.push(StreamDelta::ToolCallArguments {
+                        id,
+                        arguments_delta: d,
+                    });
+                }
             }
             "response.output_item.done" => {
                 let index = e["output_index"]

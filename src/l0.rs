@@ -692,6 +692,9 @@ pub struct L0ContextInput {
     /// from what, and what to do with items that are out of date (see [`crate::lineage`]).
     #[serde(default, skip_serializing_if = "crate::lineage::Lineage::is_empty")]
     pub lineage: crate::lineage::Lineage,
+    /// Provider-executed server tools (web search, code execution, remote MCP, etc.).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_tools: Vec<ServerTool>,
 }
 
 // Constructors for the input types. The types are `#[non_exhaustive]`, so callers build
@@ -810,6 +813,7 @@ impl L0ContextInput {
             context_profile: Default::default(),
             opening_turn: None,
             lineage: Default::default(),
+            server_tools: Vec::new(),
         }
     }
 }
@@ -884,6 +888,141 @@ impl From<serde_json::Value> for ContentAtom {
     }
 }
 
+/// Provider-executed server tool (web search, code execution, file search, remote MCP,
+/// or URL context).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ServerTool {
+    /// Provider-hosted web search tool.
+    #[non_exhaustive]
+    WebSearch {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_domains: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocked_domains: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_uses: Option<u32>,
+    },
+    /// Provider-hosted sandboxed code execution / interpreter.
+    CodeExecution,
+    /// Provider-hosted vector store / file search.
+    #[non_exhaustive]
+    FileSearch {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        vector_store_ids: Vec<String>,
+    },
+    /// Remote MCP server invoked directly by the provider.
+    #[non_exhaustive]
+    RemoteMcp {
+        server_label: String,
+        server_url: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_tools: Vec<String>,
+    },
+    /// Provider-hosted URL fetching/grounding.
+    UrlContext,
+}
+
+impl ServerTool {
+    pub fn web_search() -> Self {
+        Self::WebSearch {
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+            max_uses: None,
+        }
+    }
+
+    pub fn code_execution() -> Self {
+        Self::CodeExecution
+    }
+
+    pub fn file_search(vector_store_ids: Vec<String>) -> Self {
+        Self::FileSearch { vector_store_ids }
+    }
+
+    pub fn remote_mcp(
+        server_label: impl Into<String>,
+        server_url: impl Into<String>,
+        allowed_tools: Vec<String>,
+    ) -> Self {
+        Self::RemoteMcp {
+            server_label: server_label.into(),
+            server_url: server_url.into(),
+            allowed_tools,
+        }
+    }
+
+    pub fn url_context() -> Self {
+        Self::UrlContext
+    }
+
+    /// True for server tools that can fetch external/web/MCP content outside the caller's
+    /// direct authorization gate.
+    pub fn touches_external_web(&self) -> bool {
+        matches!(
+            self,
+            Self::WebSearch { .. } | Self::UrlContext | Self::RemoteMcp { .. }
+        )
+    }
+}
+
+/// Structured JSON Schema output constraint lowered across all 4 providers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct StructuredOutput {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub schema: serde_json::Value,
+    #[serde(default)]
+    pub strict: bool,
+}
+
+impl StructuredOutput {
+    /// Creates a new strict [`StructuredOutput`] schema constraint.
+    pub fn new(name: impl Into<String>, schema: serde_json::Value) -> Self {
+        Self {
+            name: name.into(),
+            description: None,
+            schema,
+            strict: true,
+        }
+    }
+}
+
+/// Portable tool-selection control lowered across all 4 providers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ToolChoice {
+    Auto,
+    Any,
+    None,
+    Tool(String),
+}
+
+/// Portable reasoning-summary verbosity for OpenAI Responses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ReasoningSummary {
+    Auto,
+    Concise,
+    Detailed,
+}
+
+impl ReasoningSummary {
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Concise => "concise",
+            Self::Detailed => "detailed",
+        }
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Request settings ctx-ir does not plan around but passes through to the provider.
 ///
 /// `temperature`, `top_p` and `stop_sequences` are mapped to each provider's field names
@@ -900,6 +1039,21 @@ pub struct RequestParams {
     pub top_p: Option<serde_json::Number>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stop_sequences: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<StructuredOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_encrypted_reasoning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_summary: Option<ReasoningSummary>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_thoughts: bool,
+    /// Opt-in Gemini 3 native `functionResponse.parts` for tool-result media.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub multimodal_tool_responses: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -910,6 +1064,13 @@ impl RequestParams {
         self.temperature.is_none()
             && self.top_p.is_none()
             && self.stop_sequences.is_empty()
+            && self.structured_output.is_none()
+            && self.tool_choice.is_none()
+            && self.parallel_tool_calls.is_none()
+            && !self.include_encrypted_reasoning
+            && self.reasoning_summary.is_none()
+            && !self.include_thoughts
+            && !self.multimodal_tool_responses
             && self.extra.is_empty()
     }
 }
@@ -1082,6 +1243,25 @@ pub fn validate_l0_input(input: &L0ContextInput) -> Result<(), L0Error> {
         }
     }
 
+    if let Some(so) = &input.request_params.structured_output {
+        if so.name.trim().is_empty() || !so.schema.is_object() {
+            return Err(L0Error::SerializationFailed(
+                "structured_output requires a non-empty name and object schema".into(),
+            ));
+        }
+    }
+    if let Some(ToolChoice::Tool(ref name)) = input.request_params.tool_choice {
+        let declared = input
+            .units
+            .iter()
+            .filter_map(|u| u.tool_definition.as_ref())
+            .any(|t| t.name == *name);
+        if !declared {
+            return Err(L0Error::SerializationFailed(format!(
+                "tool_choice names undeclared tool '{name}'"
+            )));
+        }
+    }
     let mut global_call_ids = HashSet::new();
     for group in &input.history {
         validate_turn_group_with_seen(group, &mut global_call_ids)?;

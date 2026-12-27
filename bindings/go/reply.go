@@ -186,14 +186,32 @@ func (s *ReplyStream) Push(data []byte) ([]StreamDelta, error) {
 	if !bytes.ContainsRune(data, '\n') || end <= s.read {
 		return nil, nil
 	}
+	raw := s.received[s.read:end]
+	lines := strings.ToValidUTF8(string(raw), "\uFFFD")
 	var r struct {
 		Deltas   []StreamDelta `json:"deltas"`
 		Consumed int           `json:"consumed"`
 	}
 	err := call("stream_deltas", map[string]any{
-		"provider": s.provider, "data": string(s.received[s.read:end]),
+		"provider": s.provider, "data": lines,
 	}, &r)
-	s.read += r.Consumed
+	if len(lines) == len(raw) {
+		s.read += r.Consumed
+	} else if r.Consumed >= len(lines) {
+		s.read = end
+	} else {
+		newlines := strings.Count(lines[:r.Consumed], "\n")
+		idx := 0
+		for i := 0; i < newlines; i++ {
+			pos := bytes.IndexByte(raw[idx:], '\n')
+			if pos < 0 {
+				idx = len(raw)
+				break
+			}
+			idx += pos + 1
+		}
+		s.read += idx
+	}
 	return r.Deltas, err
 }
 

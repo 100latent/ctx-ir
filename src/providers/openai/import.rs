@@ -45,6 +45,35 @@ pub fn import_openai_chat(
                                     let atom = image_from_url(&ppath, url)?;
                                     g.push(TurnPartRole::UserText, labels.user.clone(), atom);
                                 }
+                                "file" => {
+                                    let data = part["file"]["file_data"].as_str().unwrap_or("");
+                                    let b64 = data
+                                        .strip_prefix("data:application/pdf;base64,")
+                                        .unwrap_or(data);
+                                    let bytes = crate::media::base64_decode(b64)
+                                        .map_err(|e| malformed(&ppath, e.to_string()))?;
+                                    let atom = ContentAtom::pdf_bytes(&bytes, None)
+                                        .map_err(|e| malformed(&ppath, e.to_string()))?;
+                                    g.push(TurnPartRole::UserText, labels.user.clone(), atom);
+                                }
+                                "input_audio" => {
+                                    let data = part["input_audio"]["data"].as_str().unwrap_or("");
+                                    let mime = match part["input_audio"]["format"].as_str() {
+                                        Some("wav") => "audio/wav",
+                                        Some("mp3") => "audio/mpeg",
+                                        _ => {
+                                            return Err(malformed(
+                                                &ppath,
+                                                "input_audio format must be wav or mp3",
+                                            ))
+                                        }
+                                    };
+                                    let bytes = crate::media::base64_decode(data)
+                                        .map_err(|e| malformed(&ppath, e.to_string()))?;
+                                    let atom = ContentAtom::audio_bytes(mime, &bytes)
+                                        .map_err(|e| malformed(&ppath, e.to_string()))?;
+                                    g.push(TurnPartRole::UserText, labels.user.clone(), atom);
+                                }
                                 other => {
                                     return Err(ImportError::UnsupportedContent {
                                         path: ppath,
@@ -63,6 +92,23 @@ pub fn import_openai_chat(
                 }
             }
             "assistant" => {
+                if let Some(reasoning) = msg
+                    .get("reasoning_content")
+                    .or_else(|| msg.get("reasoning"))
+                    .and_then(Value::as_str)
+                {
+                    if !reasoning.is_empty() {
+                        g.push(
+                            TurnPartRole::AssistantReasoning {
+                                origin: crate::l0::ProviderTarget::OpenAI,
+                                redacted: false,
+                                signature: None,
+                            },
+                            labels.assistant.clone(),
+                            reasoning.to_string().into(),
+                        );
+                    }
+                }
                 if !msg["content"].is_null() {
                     let text = openai_text(&msg["content"], &format!("{path}.content"))?;
                     if !text.is_empty() {
@@ -70,6 +116,15 @@ pub fn import_openai_chat(
                             TurnPartRole::AssistantText,
                             labels.assistant.clone(),
                             text.into(),
+                        );
+                    }
+                }
+                if let Some(refusal) = msg.get("refusal").and_then(Value::as_str) {
+                    if !refusal.is_empty() {
+                        g.push(
+                            TurnPartRole::AssistantText,
+                            labels.assistant.clone(),
+                            refusal.to_string().into(),
                         );
                     }
                 }
@@ -134,4 +189,211 @@ fn openai_text(content: &Value, path: &str) -> Result<String, ImportError> {
             "expected a string or an array of text parts",
         )),
     }
+}
+
+/// Imports an OpenAI Responses API `input` (or `output`) item array into [`ImportedConversation`].
+/// `developer`/`system` items and optional `instructions` land in [`ImportedConversation::system`].
+pub fn import_openai_responses(
+    items: &Value,
+    instructions: Option<&Value>,
+    labels: &ImportLabels,
+) -> Result<ImportedConversation, ImportError> {
+    let list = items
+        .as_array()
+        .ok_or_else(|| malformed("items", "expected an array"))?;
+    let mut system = Vec::new();
+    if let Some(instr) = instructions {
+        if !instr.is_null() {
+            system.push(text_of(instr, "instructions")?);
+        }
+    }
+    let mut g = Grouper::new(labels);
+    for (idx, item) in list.iter().enumerate() {
+        let path = format!("items[{idx}]");
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        match item_type {
+            "reasoning" => {
+                g.push(
+                    TurnPartRole::AssistantReasoning {
+                        origin: crate::l0::ProviderTarget::OpenAiResponses,
+                        redacted: true,
+                        signature: None,
+                    },
+                    labels.assistant.clone(),
+                    ContentAtom::TypedJson(item.clone()),
+                );
+            }
+            "function_call" => {
+                let call_id = text_of(&item["call_id"], &format!("{path}.call_id"))?;
+                let name = text_of(&item["name"], &format!("{path}.name"))?;
+                let raw = item["arguments"].as_str().unwrap_or("{}");
+                let args: Value =
+                    serde_json::from_str(if raw.trim().is_empty() { "{}" } else { raw })
+                        .map_err(|e| malformed(&format!("{path}.arguments"), e.to_string()))?;
+                g.tool_call(call_id, name, args);
+            }
+            "function_call_output" => {
+                let call_id = text_of(&item["call_id"], &format!("{path}.call_id"))?;
+                let atom = match &item["output"] {
+                    Value::String(s) => ContentAtom::Text(s.clone()),
+                    Value::Array(parts) => {
+                        let mut texts = Vec::new();
+                        let mut first_image = None;
+                        for (pi, p) in parts.iter().enumerate() {
+                            let ppath = format!("{path}.output[{pi}]");
+                            match p["type"].as_str().unwrap_or("") {
+                                "input_text" | "output_text" | "text" => {
+                                    texts.push(text_of(&p["text"], &ppath)?)
+                                }
+                                "input_image" if first_image.is_none() => {
+                                    let url = p["image_url"].as_str().unwrap_or("");
+                                    first_image = Some(image_from_url(&ppath, url)?);
+                                }
+                                other => {
+                                    return Err(ImportError::UnsupportedContent {
+                                        path: ppath,
+                                        kind: other.to_string(),
+                                    })
+                                }
+                            }
+                        }
+                        first_image.unwrap_or_else(|| ContentAtom::Text(texts.join("\n")))
+                    }
+                    _ => {
+                        return Err(malformed(
+                            &format!("{path}.output"),
+                            "expected string or array",
+                        ))
+                    }
+                };
+                g.tool_result(&path, call_id, atom, false)?;
+            }
+            "message" | "" => {
+                let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+                match role {
+                    "system" | "developer" => {
+                        system.push(openai_text(&item["content"], &format!("{path}.content"))?);
+                    }
+                    "user" => {
+                        g.start_turn();
+                        match &item["content"] {
+                            Value::String(s) => g.push(
+                                TurnPartRole::UserText,
+                                labels.user.clone(),
+                                s.clone().into(),
+                            ),
+                            Value::Array(parts) => {
+                                for (pi, p) in parts.iter().enumerate() {
+                                    let ppath = format!("{path}.content[{pi}]");
+                                    match p["type"].as_str().unwrap_or("") {
+                                        "input_text" | "text" => {
+                                            let t = text_of(&p["text"], &ppath)?;
+                                            g.push(
+                                                TurnPartRole::UserText,
+                                                labels.user.clone(),
+                                                t.into(),
+                                            );
+                                        }
+                                        "input_image" => {
+                                            let url = p["image_url"].as_str().unwrap_or("");
+                                            let atom = image_from_url(&ppath, url)?;
+                                            g.push(
+                                                TurnPartRole::UserText,
+                                                labels.user.clone(),
+                                                atom,
+                                            );
+                                        }
+                                        "input_file" => {
+                                            let atom = if let Some(url) = p["file_url"].as_str() {
+                                                ContentAtom::pdf_url(url, None)
+                                                    .map_err(|e| malformed(&ppath, e.to_string()))?
+                                            } else {
+                                                let data = p["file_data"].as_str().unwrap_or("");
+                                                let b64 = data
+                                                    .strip_prefix("data:application/pdf;base64,")
+                                                    .unwrap_or(data);
+                                                let bytes = crate::media::base64_decode(b64)
+                                                    .map_err(|e| {
+                                                        malformed(&ppath, e.to_string())
+                                                    })?;
+                                                ContentAtom::pdf_bytes(&bytes, None)
+                                                    .map_err(|e| malformed(&ppath, e.to_string()))?
+                                            };
+                                            g.push(
+                                                TurnPartRole::UserText,
+                                                labels.user.clone(),
+                                                atom,
+                                            );
+                                        }
+                                        other => {
+                                            return Err(ImportError::UnsupportedContent {
+                                                path: ppath,
+                                                kind: other.to_string(),
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                return Err(malformed(
+                                    &format!("{path}.content"),
+                                    "expected a string or an array",
+                                ))
+                            }
+                        }
+                    }
+                    "assistant" => match &item["content"] {
+                        Value::String(s) if !s.is_empty() => g.push(
+                            TurnPartRole::AssistantText,
+                            labels.assistant.clone(),
+                            s.clone().into(),
+                        ),
+                        Value::Array(parts) => {
+                            for (pi, p) in parts.iter().enumerate() {
+                                let ppath = format!("{path}.content[{pi}]");
+                                match p["type"].as_str().unwrap_or("") {
+                                    "output_text" | "text" => {
+                                        let t = text_of(&p["text"], &ppath)?;
+                                        g.push(
+                                            TurnPartRole::AssistantText,
+                                            labels.assistant.clone(),
+                                            t.into(),
+                                        );
+                                    }
+                                    "refusal" => {
+                                        let t = text_of(&p["refusal"], &ppath)?;
+                                        g.push(
+                                            TurnPartRole::AssistantText,
+                                            labels.assistant.clone(),
+                                            t.into(),
+                                        );
+                                    }
+                                    other => {
+                                        return Err(ImportError::UnsupportedContent {
+                                            path: ppath,
+                                            kind: other.to_string(),
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    other => {
+                        return Err(malformed(
+                            &format!("{path}.role"),
+                            format!("unknown role `{other}`"),
+                        ))
+                    }
+                }
+            }
+            other => {
+                return Err(ImportError::UnsupportedContent {
+                    path,
+                    kind: other.to_string(),
+                })
+            }
+        }
+    }
+    g.finish(system)
 }

@@ -521,9 +521,26 @@ class ReplyStream:
         end = self._received.rfind(b"\n") + 1
         if b"\n" not in data or end <= self._read:
             return []
-        lines = self._received[self._read : end].decode("utf-8", "replace")
+        raw = bytes(self._received[self._read : end])
+        lines = raw.decode("utf-8", "replace")
         result = _call("stream_deltas", provider=self._provider, data=lines)
-        self._read += result["consumed"]
+        consumed = result["consumed"]
+        encoded = lines.encode("utf-8")
+        if len(encoded) == len(raw):
+            self._read += consumed
+        elif consumed >= len(encoded):
+            self._read = end
+        else:
+            # Map newline count back onto raw bytes (ASCII 0x0A never splits UTF-8).
+            newlines = encoded[:consumed].count(b"\n")
+            idx = 0
+            for _ in range(newlines):
+                pos = raw.find(b"\n", idx)
+                if pos == -1:
+                    idx = len(raw)
+                    break
+                idx = pos + 1
+            self._read += idx
         return [StreamDelta(**delta) for delta in result["deltas"]]
 
     def push_event(self, event: Mapping[str, Any]) -> list[StreamDelta]:

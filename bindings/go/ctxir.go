@@ -70,6 +70,14 @@ const (
 	Provisional FactStatus = "Provisional"
 )
 
+// InstructionRole selects the role used for trusted instructions on OpenAI wire formats.
+type InstructionRole string
+
+const (
+	InstructionRoleDeveloper InstructionRole = "Developer"
+	InstructionRoleSystem    InstructionRole = "System"
+)
+
 // ErrorKind classifies an [Error].
 type ErrorKind string
 
@@ -337,9 +345,9 @@ type Settings struct {
 	// Disclosure is the sensitivity of everything added without a label (Internal by
 	// default), here and in later turns. Imported messages keep Internal.
 	Disclosure Disclosure `json:"disclosure,omitempty"`
-	// InstructionRole is "Developer" (the default) or "System", which suits
-	// OpenAI-compatible servers that run open models.
-	InstructionRole string `json:"instruction_role,omitempty"`
+	// InstructionRole is InstructionRoleDeveloper (the default) or InstructionRoleSystem,
+	// which suits OpenAI-compatible servers that run open models.
+	InstructionRole InstructionRole `json:"instruction_role,omitempty"`
 	// OpeningTurn is sent as the user message when there is no conversation.
 	OpeningTurn string `json:"opening_turn,omitempty"`
 	// ContextProfile is "standard", "two_segment" or a full Rust ContextProfile.

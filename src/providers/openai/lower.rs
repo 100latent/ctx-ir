@@ -57,10 +57,10 @@ pub(crate) enum OpenAiWireMode {
     Responses,
 }
 
-/// OpenAI user `content` array for an image with optional leading text:
-/// Chat Completions `text` / `image_url` parts, Responses `input_text` / `input_image`.
-/// `detail` is always `"high"`, which bounds the cost (see
-/// [`crate::media::image_token_floor`]); `auto` lets some models bill the original size.
+/// OpenAI user `content` array for media (images, PDFs, audio) with optional leading text:
+/// Chat Completions `text` / `image_url` / `file` / `input_audio`, Responses `input_text`
+/// / `input_image` / `input_file`. Image `detail` defaults to `"high"`, preserving existing
+/// goldens and bounding cost (see [`crate::media::image_token_floor`]).
 fn emit_openai_image_content(
     b: &mut WireJsonBuilder,
     mode: OpenAiWireMode,
@@ -85,17 +85,71 @@ fn emit_openai_image_content(
         )?;
         b.push_literal(&format!(",\"type\":\"{text_type}\"}},"));
     }
-    let url = img.openai_url();
-    match mode {
-        OpenAiWireMode::ChatCompletions => {
-            b.push_literal("{\"image_url\":{\"detail\":\"high\",\"url\":");
-            b.push_media_slot(&url, image_meta(&meta), img.billed_tokens)?;
-            b.push_literal("},\"type\":\"image_url\"}");
+    if img.is_pdf() {
+        match mode {
+            OpenAiWireMode::ChatCompletions => {
+                if img.source.as_base64().is_none() {
+                    return Err(L3Error::ValidationFailed(
+                        "OpenAI Chat Completions PDF file parts require base64 data".into(),
+                    ));
+                }
+                let url = img.openai_url();
+                b.push_literal("{\"file\":{\"file_data\":");
+                b.push_media_slot(&url, image_meta(&meta), img.billed_tokens)?;
+                b.push_literal(",\"filename\":\"document.pdf\"},\"type\":\"file\"}");
+            }
+            OpenAiWireMode::Responses => {
+                if img.source.as_base64().is_some() {
+                    let url = img.openai_url();
+                    b.push_literal("{\"file_data\":");
+                    b.push_media_slot(&url, image_meta(&meta), img.billed_tokens)?;
+                    b.push_literal(",\"filename\":\"document.pdf\",\"type\":\"input_file\"}");
+                } else if let Some(url) = img.source.as_url() {
+                    b.push_literal("{\"file_url\":");
+                    b.push_media_slot(url, image_meta(&meta), img.billed_tokens)?;
+                    b.push_literal(",\"type\":\"input_file\"}");
+                }
+            }
         }
-        OpenAiWireMode::Responses => {
-            b.push_literal("{\"detail\":\"high\",\"image_url\":");
-            b.push_media_slot(&url, image_meta(&meta), img.billed_tokens)?;
-            b.push_literal(",\"type\":\"input_image\"}");
+    } else if img.is_audio() {
+        let format = match img.mime_type {
+            "audio/wav" => "wav",
+            "audio/mpeg" => "mp3",
+            other => {
+                return Err(L3Error::ValidationFailed(format!(
+                    "OpenAI input_audio supports audio/wav and audio/mpeg, got {other}"
+                )));
+            }
+        };
+        if mode != OpenAiWireMode::ChatCompletions {
+            return Err(L3Error::ValidationFailed(
+                "OpenAI Responses API lowering does not support input_audio parts".into(),
+            ));
+        }
+        let data = img.source.as_base64().ok_or_else(|| {
+            L3Error::ValidationFailed("OpenAI input_audio requires base64 bytes".into())
+        })?;
+        b.push_literal("{\"input_audio\":{\"data\":");
+        b.push_media_slot(data, image_meta(&meta), img.billed_tokens)?;
+        b.push_literal(&format!(
+            ",\"format\":\"{format}\"}},\"type\":\"input_audio\"}}"
+        ));
+    } else {
+        let url = img.openai_url();
+        let detail = img.detail_str();
+        match mode {
+            OpenAiWireMode::ChatCompletions => {
+                b.push_literal(&format!(
+                    "{{\"image_url\":{{\"detail\":\"{detail}\",\"url\":"
+                ));
+                b.push_media_slot(&url, image_meta(&meta), img.billed_tokens)?;
+                b.push_literal("},\"type\":\"image_url\"}");
+            }
+            OpenAiWireMode::Responses => {
+                b.push_literal(&format!("{{\"detail\":\"{detail}\",\"image_url\":"));
+                b.push_media_slot(&url, image_meta(&meta), img.billed_tokens)?;
+                b.push_literal(",\"type\":\"input_image\"}");
+            }
         }
     }
     b.push_literal("]");
@@ -600,17 +654,180 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
             },
         )?;
     }
+    if layout.context_profile.cache_ttl == crate::profile::CacheTtl::OpenAi24h {
+        if layout
+            .request_params
+            .extra
+            .contains_key("prompt_cache_retention")
+        {
+            return Err(L3Error::ValidationFailed(
+                "request_params.extra may not set `prompt_cache_retention` when CacheTtl::OpenAi24h is set".into(),
+            ));
+        }
+        b.push_literal(",\"prompt_cache_retention\":\"24h\"");
+    }
 
-    if let Some(effort) = openai_reasoning_effort(&layout.target_model, &caps)? {
-        b.push_literal(&match mode {
-            OpenAiWireMode::ChatCompletions => format!(",\"reasoning_effort\":\"{effort}\""),
-            OpenAiWireMode::Responses => {
-                format!(",\"reasoning\":{{\"effort\":\"{effort}\"}}")
+    let effort = openai_reasoning_effort(&layout.target_model, &caps)?;
+    let summary = if mode == OpenAiWireMode::Responses {
+        layout.request_params.reasoning_summary
+    } else {
+        None
+    };
+    if effort.is_some() || summary.is_some() {
+        match mode {
+            OpenAiWireMode::ChatCompletions => {
+                if let Some(e) = effort {
+                    b.push_literal(&format!(",\"reasoning_effort\":\"{e}\""));
+                }
             }
+            OpenAiWireMode::Responses => {
+                b.push_literal(",\"reasoning\":{");
+                let mut wrote = false;
+                if let Some(e) = effort {
+                    b.push_literal(&format!("\"effort\":\"{e}\""));
+                    wrote = true;
+                }
+                if let Some(s) = summary {
+                    if wrote {
+                        b.push_literal(",");
+                    }
+                    b.push_literal(&format!("\"summary\":\"{}\"", s.wire_name()));
+                }
+                b.push_literal("}");
+            }
+        }
+    }
+
+    if mode == OpenAiWireMode::Responses && layout.request_params.include_encrypted_reasoning {
+        if layout.request_params.extra.contains_key("include") {
+            return Err(L3Error::ValidationFailed(
+                "request_params.extra may not set `include` when include_encrypted_reasoning is true"
+                    .into(),
+            ));
+        }
+        b.push_literal(",\"include\":[\"reasoning.encrypted_content\"]");
+    }
+
+    if let Some(par) = layout.request_params.parallel_tool_calls {
+        if layout
+            .request_params
+            .extra
+            .contains_key("parallel_tool_calls")
+        {
+            return Err(L3Error::ValidationFailed(
+                "request_params.extra may not set `parallel_tool_calls` when typed field is set"
+                    .into(),
+            ));
+        }
+        b.push_literal(if par {
+            ",\"parallel_tool_calls\":true"
+        } else {
+            ",\"parallel_tool_calls\":false"
         });
     }
 
-    if !layout.zone0_tool_catalog.is_empty() {
+    if let Some(so) = &layout.request_params.structured_output {
+        let format_field = match mode {
+            OpenAiWireMode::ChatCompletions => "response_format",
+            OpenAiWireMode::Responses => "text",
+        };
+        if layout.request_params.extra.contains_key(format_field) {
+            return Err(L3Error::ValidationFailed(format!(
+                "request_params.extra may not set `{format_field}` when structured_output is set"
+            )));
+        }
+        let mut inner = serde_json::json!({
+            "name": so.name,
+            "schema": so.schema,
+            "strict": so.strict,
+        });
+        if let Some(desc) = &so.description {
+            inner["description"] = serde_json::Value::String(desc.clone());
+        }
+        match mode {
+            OpenAiWireMode::ChatCompletions => {
+                let obj = serde_json::json!({
+                    "type": "json_schema",
+                    "json_schema": inner,
+                });
+                b.push_literal(",\"response_format\":");
+                b.push_raw_json_slot(
+                    &obj,
+                    SlotMeta {
+                        origin: ProvenanceOrigin::TrustedDeterministic,
+                        producer_ref: "request_params:structured_output".into(),
+                        security_label: SecurityLabel::bottom(),
+                    },
+                )?;
+            }
+            OpenAiWireMode::Responses => {
+                let mut fmt_obj = inner.as_object().cloned().unwrap_or_default();
+                fmt_obj.insert(
+                    "type".into(),
+                    serde_json::Value::String("json_schema".into()),
+                );
+                let obj = serde_json::json!({ "format": fmt_obj });
+                b.push_literal(",\"text\":");
+                b.push_raw_json_slot(
+                    &obj,
+                    SlotMeta {
+                        origin: ProvenanceOrigin::TrustedDeterministic,
+                        producer_ref: "request_params:structured_output".into(),
+                        security_label: SecurityLabel::bottom(),
+                    },
+                )?;
+            }
+        }
+    }
+
+    if let Some(tc) = &layout.request_params.tool_choice {
+        if layout.request_params.extra.contains_key("tool_choice") {
+            return Err(L3Error::ValidationFailed(
+                "request_params.extra may not set `tool_choice` when typed tool_choice is set"
+                    .into(),
+            ));
+        }
+        b.push_literal(",\"tool_choice\":");
+        match tc {
+            crate::l0::ToolChoice::Auto => b.push_literal("\"auto\""),
+            crate::l0::ToolChoice::Any => b.push_literal("\"required\""),
+            crate::l0::ToolChoice::None => b.push_literal("\"none\""),
+            crate::l0::ToolChoice::Tool(name) => match mode {
+                OpenAiWireMode::ChatCompletions => {
+                    b.push_literal("{\"function\":{\"name\":");
+                    b.push_json_string_slot(
+                        name,
+                        SlotMeta {
+                            origin: ProvenanceOrigin::TrustedDeterministic,
+                            producer_ref: "request_params:tool_choice".into(),
+                            security_label: SecurityLabel::bottom(),
+                        },
+                    )?;
+                    b.push_literal("},\"type\":\"function\"}");
+                }
+                OpenAiWireMode::Responses => {
+                    b.push_literal("{\"name\":");
+                    b.push_json_string_slot(
+                        name,
+                        SlotMeta {
+                            origin: ProvenanceOrigin::TrustedDeterministic,
+                            producer_ref: "request_params:tool_choice".into(),
+                            security_label: SecurityLabel::bottom(),
+                        },
+                    )?;
+                    b.push_literal(",\"type\":\"function\"}");
+                }
+            },
+        }
+    }
+
+    if !layout.server_tools.is_empty() && mode == OpenAiWireMode::ChatCompletions {
+        return Err(L3Error::ValidationFailed(
+            "OpenAI Chat Completions does not support provider-executed server_tools; use OpenAiResponses".into(),
+        ));
+    }
+
+    if !layout.zone0_tool_catalog.is_empty() || !layout.server_tools.is_empty() {
         let (tool_prefix, tool_suffix) = match mode {
             OpenAiWireMode::ChatCompletions => (
                 "{\"function\":{\"description\":",
@@ -619,10 +836,12 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
             OpenAiWireMode::Responses => ("{\"description\":", ",\"type\":\"function\"}"),
         };
         b.push_literal(",\"tools\":[");
-        for (idx, t) in layout.zone0_tool_catalog.iter().enumerate() {
-            if idx > 0 {
+        let mut emitted = 0usize;
+        for t in layout.zone0_tool_catalog.iter() {
+            if emitted > 0 {
                 b.push_literal(",");
             }
+            emitted += 1;
             let sanitized_schema = normalize_openai_tool_schema(&t.tool.input_schema);
             b.push_literal(tool_prefix);
             b.push_json_string_slot(
@@ -654,6 +873,50 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
             b.push_literal(",\"strict\":");
             b.push_literal(if t.tool.strict { "true" } else { "false" });
             b.push_literal(tool_suffix);
+        }
+        for (si, st) in layout.server_tools.iter().enumerate() {
+            let entry = match st {
+                crate::l0::ServerTool::WebSearch { .. } => {
+                    serde_json::json!({"type": "web_search"})
+                }
+                crate::l0::ServerTool::CodeExecution => {
+                    serde_json::json!({"container": {"type": "auto"}, "type": "code_interpreter"})
+                }
+                crate::l0::ServerTool::FileSearch { vector_store_ids } => {
+                    serde_json::json!({"type": "file_search", "vector_store_ids": vector_store_ids})
+                }
+                crate::l0::ServerTool::RemoteMcp {
+                    server_label,
+                    server_url,
+                    allowed_tools,
+                } => {
+                    let mut m = serde_json::Map::new();
+                    if !allowed_tools.is_empty() {
+                        m.insert("allowed_tools".into(), serde_json::json!(allowed_tools));
+                    }
+                    m.insert("server_label".into(), serde_json::json!(server_label));
+                    m.insert("server_url".into(), serde_json::json!(server_url));
+                    m.insert("type".into(), serde_json::json!("mcp"));
+                    serde_json::Value::Object(m)
+                }
+                other => {
+                    return Err(L3Error::ValidationFailed(format!(
+                        "OpenAI Responses does not support server tool {other:?}"
+                    )));
+                }
+            };
+            if emitted > 0 {
+                b.push_literal(",");
+            }
+            emitted += 1;
+            b.push_raw_json_slot(
+                &entry,
+                SlotMeta {
+                    origin: ProvenanceOrigin::TrustedDeterministic,
+                    producer_ref: format!("server_tool:{si}"),
+                    security_label: SecurityLabel::bottom(),
+                },
+            )?;
         }
         b.push_literal("]");
     }

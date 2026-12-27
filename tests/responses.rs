@@ -187,7 +187,23 @@ fn anthropic_body_and_stream_agree_and_replay() {
         deltas,
         vec![
             StreamDelta::Text("Checking \"Os".into()),
-            StreamDelta::Text("lo\" – nå.".into())
+            StreamDelta::Text("lo\" – nå.".into()),
+            StreamDelta::ToolCallStart {
+                id: "toolu_1".into(),
+                name: "weather".into(),
+            },
+            StreamDelta::ToolCallArguments {
+                id: "toolu_1".into(),
+                arguments_delta: "{\"city\": \"Os".into(),
+            },
+            StreamDelta::ToolCallArguments {
+                id: "toolu_1".into(),
+                arguments_delta: "lo\"}".into(),
+            },
+            StreamDelta::ToolCallStart {
+                id: "toolu_2".into(),
+                name: "clock".into(),
+            },
         ]
     );
     let usage = whole.usage.unwrap();
@@ -819,9 +835,9 @@ fn refusals_and_blocked_prompts_are_not_errors() {
 #[test]
 fn unmodelled_content_is_refused_not_dropped() {
     let odd = [
-        json!({"content": [{"type": "web_search_tool_result", "content": []}], "stop_reason": "end_turn"}),
+        json!({"content": [{"type": "generated_audio", "data": ""}], "stop_reason": "end_turn"}),
         json!({"choices": [{"finish_reason": "stop", "message": {"audio": {"id": "a"}}}]}),
-        json!({"status": "completed", "output": [{"type": "web_search_call"}]}),
+        json!({"status": "completed", "output": [{"type": "image_generation_call"}]}),
         json!({"candidates": [{"finishReason": "STOP",
             "content": {"parts": [{"inlineData": {"data": "", "mimeType": "image/png"}}]}}]}),
     ];
@@ -1313,7 +1329,20 @@ fn deltas_can_be_read_without_keeping_a_parser() {
                 pending.drain(..decoded.consumed);
                 got.extend(decoded.deltas);
             }
-            assert_eq!(got, expected, "{provider:?} in pieces of {size}");
+            // Anthropic omits `id` from standalone `input_json_delta` events, so a
+            // stateless chunk decoder cannot know the call ID from that event alone.
+            let normalize = |d: &StreamDelta| match d {
+                StreamDelta::ToolCallArguments {
+                    arguments_delta, ..
+                } => StreamDelta::ToolCallArguments {
+                    id: String::new(),
+                    arguments_delta: arguments_delta.clone(),
+                },
+                other => other.clone(),
+            };
+            let got_norm: Vec<_> = got.iter().map(normalize).collect();
+            let exp_norm: Vec<_> = expected.iter().map(normalize).collect();
+            assert_eq!(got_norm, exp_norm, "{provider:?} in pieces of {size}");
             assert!(pending.is_empty());
         }
     }

@@ -211,11 +211,20 @@ fn admit_history(
     let mut pin_offset = pin_start;
     for (idx, projected) in projected_turns.into_iter().enumerate() {
         match projected {
+            Ok(turn) if turn.group.parts.is_empty() => {
+                // Reasoning-only turn whose parts were all dropped (cross-provider or redacted).
+                if idx < pin_start {
+                    pin_offset = pin_offset.saturating_sub(1);
+                }
+            }
             Ok(turn) => candidate_turns.push(turn),
             Err(CompileError::RequiredRefusedByPolicy { reason, .. }) if idx < pin_start => {
                 let reason = match reason {
                     IfcRefusalReason::HiredDelegationConfidential => {
                         OmissionReason::ConfidentialDelegationBlocked
+                    }
+                    IfcRefusalReason::HiredDelegationPrivateWithOutside => {
+                        OmissionReason::HiredDelegationMixBlocked
                     }
                     IfcRefusalReason::SecretContent => OmissionReason::SecretExcluded,
                     _ => OmissionReason::CaveatRefused,

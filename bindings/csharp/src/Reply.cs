@@ -146,9 +146,32 @@ public sealed class ReplyStream
         if (!data.Contains((byte)'\n')) return [];
         var pending = received.GetBuffer().AsSpan(read, (int)received.Length - read);
         // Only whole lines are sure to be whole characters.
-        var lines = Encoding.UTF8.GetString(pending[..(pending.LastIndexOf((byte)'\n') + 1)]);
+        var raw = pending[..(pending.LastIndexOf((byte)'\n') + 1)];
+        var lines = Encoding.UTF8.GetString(raw);
+        var encoded = Encoding.UTF8.GetBytes(lines);
         var result = Core.Call("stream_deltas", new() { ["provider"] = provider, ["data"] = lines });
-        read += result.GetProperty("consumed").GetInt32();
+        var consumed = result.GetProperty("consumed").GetInt32();
+        if (encoded.Length == raw.Length)
+        {
+            read += consumed;
+        }
+        else if (consumed >= encoded.Length)
+        {
+            read += raw.Length;
+        }
+        else
+        {
+            var newlines = 0;
+            for (var i = 0; i < consumed; i++)
+                if (encoded[i] == (byte)'\n') newlines++;
+            var idx = 0;
+            for (var n = 0; n < newlines && idx < raw.Length; n++)
+            {
+                while (idx < raw.Length && raw[idx] != (byte)'\n') idx++;
+                if (idx < raw.Length) idx++;
+            }
+            read += idx;
+        }
         return [.. result.GetProperty("deltas").EnumerateArray().Select(delta => new StreamDelta(
             delta.GetProperty("kind").GetString() == "reasoning", delta.GetProperty("text").GetString()!))];
     }

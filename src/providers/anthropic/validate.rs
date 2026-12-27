@@ -8,26 +8,36 @@ use crate::providers::check::*;
 /// window; the API rejects more).
 const ANTHROPIC_MAX_IMAGES: usize = 600;
 
-/// Anthropic `image` block: base64 with an allowed `media_type` and data, or an https URL.
+/// Anthropic `image` or `document` (PDF) block: base64 with an allowed `media_type` and data, or an https URL.
 fn validate_anthropic_image(block: &serde_json::Value) -> Result<(), L3Error> {
+    let is_doc = block["type"] == "document";
     let src = &block["source"];
     match src["type"].as_str() {
         Some("base64") => {
+            let allowed: &[&str] = if is_doc {
+                &crate::media::WIRE_DOCUMENT_MIME_TYPES
+            } else {
+                &crate::media::WIRE_IMAGE_MIME_TYPES
+            };
             check_image_mime(
                 src["media_type"].as_str(),
-                &crate::media::WIRE_IMAGE_MIME_TYPES,
-                "Anthropic image",
+                allowed,
+                if is_doc {
+                    "Anthropic document"
+                } else {
+                    "Anthropic image"
+                },
             )?;
             if src["data"].as_str().map_or(true, str::is_empty) {
                 return Err(L3Error::ValidationFailed(
-                    "Anthropic base64 image has no data".into(),
+                    "Anthropic base64 media block has no data".into(),
                 ));
             }
             Ok(())
         }
-        Some("url") => check_image_url(src["url"].as_str(), false, "Anthropic image url"),
+        Some("url") => check_image_url(src["url"].as_str(), false, "Anthropic media url"),
         other => Err(L3Error::ValidationFailed(format!(
-            "Anthropic image source type {other:?} is not `base64` or `url`"
+            "Anthropic media source type {other:?} is not `base64` or `url`"
         ))),
     }
 }
@@ -140,6 +150,19 @@ pub(crate) fn validate(
             "Anthropic extended thinking requires temperature to be unset or 1".into(),
         ));
     }
+    if thinks {
+        if let Some(tc_type) = obj
+            .get("tool_choice")
+            .and_then(|v| v.get("type"))
+            .and_then(|v| v.as_str())
+        {
+            if matches!(tc_type, "any" | "tool") {
+                return Err(L3Error::ValidationFailed(
+                    "Anthropic extended thinking does not support forced tool_choice (`any` or `tool`)".into(),
+                ));
+            }
+        }
+    }
     validate_alternating_roles(
         obj.get("messages"),
         "role",
@@ -177,27 +200,30 @@ pub(crate) fn validate(
                 .filter(|_| block["type"] == "tool_result");
             let images = std::iter::once(block)
                 .chain(nested.into_iter().flatten())
-                .filter(|b| b["type"] == "image");
+                .filter(|b| b["type"] == "image" || b["type"] == "document");
             for image in images {
                 if role != "user" {
                     return Err(L3Error::ValidationFailed(
-                        "Anthropic image blocks may only appear in user messages".into(),
+                        "Anthropic image and document blocks may only appear in user messages"
+                            .into(),
                     ));
                 }
                 validate_anthropic_image(image)?;
-                image_count += 1;
+                if image["type"] == "image" {
+                    image_count += 1;
+                }
             }
             if let Some(nested) = nested {
                 for inner in nested {
                     match inner["type"].as_str() {
-                                Some("image") => {}
+                                Some("image") | Some("document") => {}
                                 Some("text")
                                     if inner["text"]
                                         .as_str()
                                         .is_some_and(|t| !t.trim().is_empty()) => {}
                                 _ => {
                                     return Err(L3Error::ValidationFailed(
-                                        "Anthropic tool_result content holds only non-empty text and image blocks".into(),
+                                        "Anthropic tool_result content holds only non-empty text, image, and document blocks".into(),
                                     ))
                                 }
                             }
@@ -247,6 +273,12 @@ pub(crate) fn validate(
         })?;
         let mut names = Vec::with_capacity(tools.len());
         for tool in tools {
+            if matches!(
+                tool.get("type").and_then(|v| v.as_str()),
+                Some("web_search_20250305" | "code_execution_20250522" | "mcp_toolset")
+            ) {
+                continue;
+            }
             names.push(tool.get("name").and_then(|v| v.as_str()).unwrap_or(""));
             validate_object_schema(
                 tool.get("input_schema"),

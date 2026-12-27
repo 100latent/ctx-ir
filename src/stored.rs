@@ -46,6 +46,57 @@ struct Body {
     layout: L2Layout,
 }
 
+/// The version [`to_session_json`] writes.
+pub const SESSION_VERSION: u32 = 1;
+
+/// Portable snapshot of a [`crate::session::Session`] across restarts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SessionSnapshot {
+    pub layout: L2Layout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_request: Option<crate::receipt::CacheFingerprint>,
+    #[serde(default)]
+    pub calibration: crate::response::Calibration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l0_digest: Option<String>,
+}
+
+impl SessionSnapshot {
+    /// Creates a snapshot containing only `layout`.
+    pub fn new(layout: L2Layout) -> Self {
+        Self {
+            layout,
+            last_request: None,
+            calibration: crate::response::Calibration::new(),
+            l0_digest: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SessionEnvelope<'a> {
+    session_version: u32,
+    snapshot: &'a SessionSnapshot,
+}
+
+#[derive(Deserialize)]
+struct SessionHeader {
+    session_version: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct SessionBody {
+    snapshot: SessionSnapshot,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SignedEnvelope {
+    layout_version: u32,
+    payload: String,
+    signature: String,
+}
+
 /// Why a saved layout could not be used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -61,6 +112,8 @@ pub enum StoredLayoutError {
     },
     /// The layout parsed but fails [`L2Layout::verify`]: it was damaged or edited.
     Inconsistent(CompileError),
+    /// The signature callback rejected the signed envelope payload.
+    InvalidSignature,
 }
 
 impl fmt::Display for StoredLayoutError {
@@ -82,6 +135,7 @@ impl fmt::Display for StoredLayoutError {
                 )
             }
             Self::Inconsistent(e) => write!(f, "saved layout is damaged: {e}"),
+            Self::InvalidSignature => write!(f, "saved layout signature is invalid"),
         }
     }
 }
@@ -116,4 +170,72 @@ pub fn from_json(json: &str) -> Result<L2Layout, StoredLayoutError> {
         .verify()
         .map_err(StoredLayoutError::Inconsistent)?;
     Ok(body.layout)
+}
+
+/// Writes a [`SessionSnapshot`] as versioned JSON.
+pub fn to_session_json(snapshot: &SessionSnapshot) -> Result<String, StoredLayoutError> {
+    serde_json::to_string(&SessionEnvelope {
+        session_version: SESSION_VERSION,
+        snapshot,
+    })
+    .map_err(|e| StoredLayoutError::Malformed(e.to_string()))
+}
+
+/// Reads and verifies a [`SessionSnapshot`] written by [`to_session_json`].
+pub fn from_session_json(json: &str) -> Result<SessionSnapshot, StoredLayoutError> {
+    let malformed = |e: serde_json::Error| StoredLayoutError::Malformed(e.to_string());
+    let header: SessionHeader = serde_json::from_str(json).map_err(malformed)?;
+    match header.session_version {
+        Some(SESSION_VERSION) => {}
+        found => {
+            return Err(StoredLayoutError::UnsupportedVersion {
+                found,
+                oldest: SESSION_VERSION,
+                newest: SESSION_VERSION,
+            })
+        }
+    }
+    let body: SessionBody = serde_json::from_str(json).map_err(malformed)?;
+    body.snapshot
+        .layout
+        .verify()
+        .map_err(StoredLayoutError::Inconsistent)?;
+    Ok(body.snapshot)
+}
+
+/// Zero-I/O signed layout serialization. The caller supplies the signing function over
+/// the exact versioned layout JSON bytes.
+pub fn to_signed_json(
+    layout: &L2Layout,
+    sign: impl FnOnce(&[u8]) -> String,
+) -> Result<String, StoredLayoutError> {
+    let payload = to_json(layout)?;
+    let signature = sign(payload.as_bytes());
+    serde_json::to_string(&SignedEnvelope {
+        layout_version: LAYOUT_VERSION,
+        payload,
+        signature,
+    })
+    .map_err(|e| StoredLayoutError::Malformed(e.to_string()))
+}
+
+/// Verifies a signed envelope with `verify(payload_bytes, signature)` before parsing and
+/// verifying the layout.
+pub fn from_signed_json(
+    json: &str,
+    verify: impl FnOnce(&[u8], &str) -> bool,
+) -> Result<L2Layout, StoredLayoutError> {
+    let env: SignedEnvelope =
+        serde_json::from_str(json).map_err(|e| StoredLayoutError::Malformed(e.to_string()))?;
+    if env.layout_version < OLDEST_LAYOUT_VERSION || env.layout_version > LAYOUT_VERSION {
+        return Err(StoredLayoutError::UnsupportedVersion {
+            found: Some(env.layout_version),
+            oldest: OLDEST_LAYOUT_VERSION,
+            newest: LAYOUT_VERSION,
+        });
+    }
+    if !verify(env.payload.as_bytes(), &env.signature) {
+        return Err(StoredLayoutError::InvalidSignature);
+    }
+    from_json(&env.payload)
 }

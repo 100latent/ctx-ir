@@ -31,3 +31,21 @@ name = "jcs_canonicalize"
 path = "fuzz_targets/jcs_canonicalize.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "stored_layout"
+path = "fuzz_targets/stored_layout.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "media_sniff"
+path = "fuzz_targets/media_sniff.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "import_conversations"
+path = "fuzz_targets/import_conversations.rs"
+test = false
+doc = false

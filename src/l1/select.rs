@@ -94,7 +94,6 @@ pub(super) fn select(
     let mut kept_rev = Vec::new();
     let pinned_count = history.pinned.len();
     for pinned in history.pinned.into_iter().rev() {
-        attempt_taint = attempt_taint.join(&pinned.group.aggregated_label);
         kept_rev.push(pinned);
     }
     let mut dropped_turns = history.refused;
@@ -103,7 +102,6 @@ pub(super) fn select(
         if !stopped_history && turn.token_cost <= hist_cap_left {
             hist_cap_left -= turn.token_cost;
             used_by_zone[3] += turn.token_cost;
-            attempt_taint = attempt_taint.join(&turn.group.aggregated_label);
             kept_rev.push(turn);
         } else {
             stopped_history = true;
@@ -130,6 +128,9 @@ pub(super) fn select(
             trimmed.group.turn_index,
             OmissionReason::BudgetExceeded,
         ));
+    }
+    for kept in &kept_rev {
+        attempt_taint = attempt_taint.join(&kept.group.aggregated_label);
     }
     if !dropped_turns.is_empty() && crate::replay::needs_unchanged_history(&input.target_model) {
         // The budget keeps counting what is removed here, so what is kept never depends on
