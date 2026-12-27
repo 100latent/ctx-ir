@@ -5,11 +5,12 @@ use crate::ifc::{
     check_attempt_taint, evaluate_ifc, is_redacted_atom, project_atom, project_turn_group,
     AtomClass, IfcDecision, IfcRefusalReason, RetentionClass,
 };
-use crate::l0::RequestParams;
 use crate::l0::{
-    canonicalize_json_value, policy_digest, sha256_hex, validate_turn_group_with_seen,
-    AttemptPolicy, AuthorityTier, ContentAtom, FactBlock, FactStatus, ProvenanceOrigin,
-    RepresentationForm, SecurityLabel, TargetModelSpec, ToolDefinition, TurnGroup, TurnPartRole,
+    canonicalize_json_value, policy_digest, sha256_hex, validate_l0_input,
+    validate_turn_group_with_seen, AttemptPolicy, AuthorityTier, Caveat, ContentAtom, FactBlock,
+    FactStatus, L0ContextInput, L0Error, ProvenanceOrigin, RepresentationForm, RequestParams,
+    RequiredReason, Retention, SecurityLabel, SourceUnit, TargetModelSpec, ToolDefinition,
+    TurnGroup, TurnPartRole,
 };
 use crate::l1::{verify_projected_part, CompileError, L1Plan, MeasureOracle};
 use crate::lineage::{self, Lineage, LineageState, StaleReport};
@@ -1437,6 +1438,197 @@ pub fn compact_turns_with_sources(
     )?;
 
     Ok(next)
+}
+
+/// Configuration for spawning a privilege-attenuated child [`L0ContextInput`] from a parent [`L2Layout`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SubagentForkSpec {
+    pub child_execution_id: String,
+    pub allow_narrowed_tools: bool,
+    pub allowed_tool_names: Vec<String>,
+    pub extra_caveats: Vec<Caveat>,
+    pub force_irreversible_actions: bool,
+    pub force_blind_evaluation: bool,
+    pub handover_units: Vec<SourceUnit>,
+    pub target_model_override: Option<TargetModelSpec>,
+}
+
+impl SubagentForkSpec {
+    /// Creates a restrictive fork spec with no tools and no extra overrides.
+    pub fn new(child_execution_id: impl Into<String>) -> Self {
+        Self {
+            child_execution_id: child_execution_id.into(),
+            allow_narrowed_tools: false,
+            allowed_tool_names: Vec::new(),
+            extra_caveats: Vec::new(),
+            force_irreversible_actions: false,
+            force_blind_evaluation: false,
+            handover_units: Vec::new(),
+            target_model_override: None,
+        }
+    }
+}
+
+/// Spawns a privilege-attenuated child [`L0ContextInput`] from a parent [`L2Layout`]:
+/// - `hired_delegation` is forced `true` (enforcing `validate_policy` side selection).
+/// - `disclosure_caveats` is a superset of the parent's caveats.
+/// - `irreversible_actions` and `blind_evaluation` are monotonic (cannot be cleared).
+/// - Tools are omitted unless `allow_narrowed_tools` is true, and must be a subset of the parent's catalog;
+///   per-tool `tool_permissions` are filtered to the surviving tools.
+/// - Handover units cannot smuggle tool definitions or claim authority above `MissionSpec` / provenance
+///   below `SenderSupplied`, and inherit `parent.attempt_taint`.
+pub fn fork_subagent(
+    parent: &L2Layout,
+    spec: &SubagentForkSpec,
+) -> Result<L0ContextInput, CompileError> {
+    parent.verify()?;
+
+    if !spec.allow_narrowed_tools && !spec.allowed_tool_names.is_empty() {
+        return Err(CompileError::InconsistentState(
+            "allowed_tool_names requires allow_narrowed_tools = true".into(),
+        ));
+    }
+
+    let mut caveats = parent.policy.disclosure_caveats.clone();
+    caveats.extend(spec.extra_caveats.iter().copied());
+    caveats.sort();
+    caveats.dedup();
+
+    let mut units = Vec::new();
+    let mut surviving_tools = BTreeSet::new();
+    if spec.allow_narrowed_tools {
+        let allowed_set: BTreeSet<&str> = spec
+            .allowed_tool_names
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for req_name in &allowed_set {
+            if !parent
+                .zone0_tool_catalog
+                .iter()
+                .any(|t| t.tool.name == *req_name)
+            {
+                return Err(CompileError::InconsistentState(format!(
+                    "unknown tool '{req_name}' not in parent catalog"
+                )));
+            }
+        }
+        for tool_seg in &parent.zone0_tool_catalog {
+            if allowed_set.contains(tool_seg.tool.name.as_str()) {
+                surviving_tools.insert(tool_seg.tool.name.clone());
+                let mut u = SourceUnit::new(
+                    tool_seg.unit_id.clone(),
+                    tool_seg.label.clone(),
+                    Retention::Required(RequiredReason::ToolCatalog),
+                    ContentAtom::Text(tool_seg.tool.description.clone()),
+                );
+                u.display_name = tool_seg.tool.name.clone();
+                u.verifiable_claim = true;
+                u.tool_definition = Some(tool_seg.tool.clone());
+                units.push(u);
+            }
+        }
+    }
+
+    let tool_permissions = parent.policy.tool_permissions.as_ref().map(|tp| {
+        let mut perms = crate::permissions::ToolPermissions::new().when_mixed(tp.when_mixed);
+        for (name, max) in &tp.max_provenance {
+            if surviving_tools.contains(name) {
+                perms = perms.limit(name.clone(), *max);
+            }
+        }
+        perms
+    });
+
+    let mut policy = AttemptPolicy::default();
+    policy.irreversible_actions =
+        parent.policy.irreversible_actions || spec.force_irreversible_actions;
+    policy.disclosure_caveats = caveats;
+    policy.blind_evaluation = parent.policy.blind_evaluation || spec.force_blind_evaluation;
+    policy.hired_delegation = true;
+    policy.tool_permissions = tool_permissions;
+
+    for p in &parent.zone1_tenant_policy {
+        let mut u = SourceUnit::new(
+            p.unit_id.clone(),
+            p.label.clone(),
+            Retention::Required(RequiredReason::OrgPolicy),
+            ContentAtom::Text(p.content.clone()),
+        );
+        u.display_name = p.display_name.clone();
+        u.verifiable_claim = true;
+        units.push(u);
+    }
+    for r in &parent.zone2_role_playbook {
+        let mut u = SourceUnit::new(
+            r.unit_id.clone(),
+            r.label.clone(),
+            Retention::Required(RequiredReason::SystemLayer),
+            ContentAtom::Text(r.content.clone()),
+        );
+        u.display_name = r.display_name.clone();
+        u.verifiable_claim = true;
+        units.push(u);
+    }
+    for f in &parent.zone3_frozen_facts {
+        let retention = if f.status == FactStatus::Disputed {
+            Retention::Required(RequiredReason::DisputedFact)
+        } else {
+            Retention::Required(RequiredReason::ScopeAnchoredFact)
+        };
+        let mut u = SourceUnit::new(
+            f.unit_id.clone(),
+            f.label.clone(),
+            retention,
+            f.atom.clone(),
+        );
+        u.display_name = f.display_name.clone();
+        u.verifiable_claim = true;
+        units.push(u);
+    }
+
+    for mut handover in spec.handover_units.clone() {
+        if handover.tool_definition.is_some()
+            || matches!(
+                handover.retention,
+                Retention::Required(RequiredReason::ToolCatalog)
+            )
+        {
+            return Err(CompileError::RequiredRefusedByPolicy {
+                unit_id: handover.id,
+                reason: IfcRefusalReason::UntrustedToolDefinition,
+            });
+        }
+        if handover.authority != handover.label.authority {
+            return Err(CompileError::InvalidL0(L0Error::AuthorityMismatch {
+                unit_id: handover.id,
+                unit_authority: handover.authority,
+                label_authority: handover.label.authority,
+            }));
+        }
+        handover.authority = handover.authority.max(AuthorityTier::MissionSpec);
+        let mut joined = parent.attempt_taint.join(&handover.label);
+        joined.authority = handover.authority;
+        joined.provenance = joined.provenance.max(ProvenanceOrigin::SenderSupplied);
+        handover.label = joined.normalized();
+        units.push(handover);
+    }
+
+    let target_model = spec
+        .target_model_override
+        .clone()
+        .unwrap_or_else(|| parent.target_model.clone());
+    let mut child = L0ContextInput::new(target_model);
+    child.tenant_id = parent.tenant_id.clone();
+    child.execution_id = spec.child_execution_id.clone();
+    child.policy = policy;
+    child.request_params = parent.request_params.clone();
+    child.context_profile = parent.context_profile.clone();
+    child.opening_turn = parent.opening_turn.clone();
+    child.units = units;
+    validate_l0_input(&child)?;
+    Ok(child)
 }
 
 #[cfg(test)]

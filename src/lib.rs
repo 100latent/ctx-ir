@@ -53,8 +53,13 @@ pub mod tokens;
 
 pub use ifc::{IfcRefusalReason, OmissionReason};
 pub use l1::{CompileError, FramingAwareOracle, MeasureOracle};
-pub use l2::{FactSegmentInput, KeptPrefixReport, L2Layout, TailDeltaInput};
-pub use l3::{L3Error, L3WireArtifact, WireRequest};
+pub use l2::{
+    fork_subagent, FactSegmentInput, KeptPrefixReport, L2Layout, SubagentForkSpec, TailDeltaInput,
+};
+pub use l3::{
+    compile_l2_to_gemini_cached_split, GeminiCachedSplitArtifact, L3Error, L3WireArtifact,
+    WireRequest,
+};
 pub use session::Session;
 
 /// Declares the compiler stages: public with the `unstable-internals` feature, private
@@ -68,7 +73,7 @@ macro_rules! internals {
         mod $name;
     )*};
 }
-internals!(ifc, l1, l2, l3);
+internals!(audit, ifc, l1, l2, l3);
 
 mod providers;
 mod render;

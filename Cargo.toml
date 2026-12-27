@@ -11,7 +11,7 @@ readme = "README.md"
 license = "MIT OR Apache-2.0"
 keywords = ["llm", "agents", "compiler-ir", "context-ir", "prompt-cache"]
 categories = ["compilers", "data-structures", "encoding"]
-exclude = [".github/", ".DS_Store", "bindings/"]
+exclude = [".github/", ".DS_Store", "bindings/", "fuzz/"]
 
 [features]
 # Makes the compiler stages (`ifc`, `l1`, `l2`, `l3`) public. They change in any release;

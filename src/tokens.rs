@@ -628,6 +628,53 @@ fn count_value(
     }
 }
 
+/// Zero-dependency vocabulary-injected greedy byte-pair encoding [`TokenCounter`].
+#[derive(Clone, Debug)]
+pub struct BpeCounter {
+    pub vocab: std::collections::BTreeMap<String, u32>,
+}
+
+impl BpeCounter {
+    /// Creates a [`BpeCounter`] from a merge table mapping concatenated token pairs to rank.
+    pub fn new(vocab: std::collections::BTreeMap<String, u32>) -> Self {
+        Self { vocab }
+    }
+
+    /// Counts tokens by greedily merging the lowest-rank adjacent pair present in `vocab`.
+    pub fn count_tokens(&self, text: &str) -> u64 {
+        let mut tokens: Vec<String> = text.chars().map(|c| c.to_string()).collect();
+        while tokens.len() >= 2 {
+            let mut best: Option<(usize, u32)> = None;
+            for i in 0..tokens.len() - 1 {
+                let mut merged = String::with_capacity(tokens[i].len() + tokens[i + 1].len());
+                merged.push_str(&tokens[i]);
+                merged.push_str(&tokens[i + 1]);
+                if let Some(&rank) = self.vocab.get(&merged) {
+                    if best.map_or(true, |(_, br)| rank < br) {
+                        best = Some((i, rank));
+                    }
+                }
+            }
+            let Some((idx, _)) = best else {
+                break;
+            };
+            let next = tokens.remove(idx + 1);
+            tokens[idx].push_str(&next);
+        }
+        tokens.len() as u64
+    }
+}
+
+impl TokenCounter for BpeCounter {
+    fn count_text(&self, text: &str) -> u64 {
+        self.count_tokens(text)
+    }
+
+    fn name(&self) -> &str {
+        "bpe"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
