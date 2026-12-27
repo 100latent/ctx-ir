@@ -309,6 +309,115 @@ pub struct AlternateForm {
     pub producer_digest_sha256: String,
 }
 
+/// Side-effect classification for tools, used by IFC and `ConsumerProfile` gating.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub enum ToolSideEffect {
+    #[default]
+    ReadOnly,
+    ReversibleWrite,
+    Irreversible,
+}
+
+/// Provider-neutral `tool_choice` directive sealed inside L3 wire output.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ToolChoice {
+    Auto,
+    Required,
+    None,
+    Named(String),
+}
+
+/// Structured output JSON-Schema specification sealed inside L3 wire output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredOutputSpec {
+    pub name: String,
+    pub description: Option<String>,
+    pub schema: serde_json::Value,
+    pub strict: bool,
+}
+
+/// Anthropic prompt-cache ephemeral TTL configuration.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub enum AnthropicCacheTtl {
+    #[default]
+    Ephemeral5m,
+    Ephemeral1h,
+}
+
+/// OpenAI `prompt_cache_key` prefix-sharing scope.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub enum OpenAiCacheScope {
+    #[default]
+    Zones0To4,
+    Zones0To3Shared,
+}
+
+/// OpenAI `prompt_cache_retention` policy.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub enum OpenAiCacheRetention {
+    #[default]
+    Default,
+    InMemory,
+    Hours24,
+}
+
+/// Sealed inference and cache-control configuration lowered canonically into L3 wire bodies.
+/// Uses integer basis points (`10_000 == 1.0`) to preserve exact `Eq` and deterministic JCS digests.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InferenceConfig {
+    pub stream: bool,
+    pub tool_choice: Option<ToolChoice>,
+    pub parallel_tool_calls: Option<bool>,
+    pub response_format: Option<StructuredOutputSpec>,
+    pub temperature_bp: Option<u16>,
+    pub top_p_bp: Option<u16>,
+    pub stop_sequences: Vec<String>,
+    pub store_response: bool,
+    pub anthropic_cache_ttl: AnthropicCacheTtl,
+    pub openai_cache_scope: OpenAiCacheScope,
+    pub openai_cache_retention: OpenAiCacheRetention,
+}
+
+/// Configurable integer weights for the 4 independent water-filling budget slots:
+/// `[DurableFacts, MissionMemory, SupplementalHistoryUnits, TurnHistory]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BudgetWeights {
+    pub durable_facts: u32,
+    pub mission_memory: u32,
+    pub supplemental_history: u32,
+    pub turn_history: u32,
+}
+
+impl Default for BudgetWeights {
+    fn default() -> Self {
+        Self {
+            durable_facts: 4,
+            mission_memory: 3,
+            supplemental_history: 2,
+            turn_history: 3,
+        }
+    }
+}
+
+impl BudgetWeights {
+    pub fn as_array(self) -> [u32; 4] {
+        [
+            self.durable_facts,
+            self.mission_memory,
+            self.supplemental_history,
+            self.turn_history,
+        ]
+    }
+}
+
 /// Tool schema definition placed in Zone 0.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolDefinition {
@@ -316,6 +425,8 @@ pub struct ToolDefinition {
     pub description: String,
     pub input_schema: serde_json::Value,
     pub strict: bool,
+    #[serde(default)]
+    pub side_effect: ToolSideEffect,
 }
 
 /// A single semantic input unit entering L0.
@@ -337,6 +448,13 @@ pub struct SourceUnit {
 pub enum TurnPartRole {
     UserText,
     AssistantText,
+    AssistantReasoning {
+        provider_origin: ProviderTarget,
+        summary_text: Option<String>,
+        signature: Option<String>,
+        opaque_payload: Option<String>,
+        redacted: bool,
+    },
     AssistantToolUse {
         call_id: String,
         tool_name: String,
@@ -387,6 +505,10 @@ pub struct L0ContextInput {
     pub consumer: ConsumerProfile,
     pub policy: AttemptPolicy,
     pub state_revision: u64,
+    #[serde(default)]
+    pub inference: InferenceConfig,
+    #[serde(default)]
+    pub budget_weights: BudgetWeights,
     pub units: Vec<SourceUnit>,
     pub history: Vec<TurnGroup>,
 }
@@ -410,6 +532,27 @@ pub enum L0Error {
         turn_index: u32,
         detail: String,
     },
+    UnsupportedSchemaVersion(u32),
+    EmptyTenantId,
+    EmptyTurnParts {
+        turn_index: u32,
+    },
+    DuplicateTurnPartId {
+        turn_index: u32,
+        part_id: String,
+    },
+    NonMonotonicTurnIndex {
+        prev: u32,
+        next: u32,
+    },
+    DisputedFactMustBeRequired {
+        unit_id: String,
+    },
+    InvalidToolDefinition {
+        unit_id: String,
+        detail: String,
+    },
+    InvalidInferenceConfig(String),
 }
 
 impl fmt::Display for L0Error {
@@ -435,6 +578,33 @@ impl fmt::Display for L0Error {
             ),
             Self::UnpairedToolCalls { turn_index, detail } => {
                 write!(f, "turn {turn_index} violates tool-call/result pairing: {detail}")
+            }
+            Self::UnsupportedSchemaVersion(v) => {
+                write!(f, "unsupported L0 schema_version: {v} (expected 1)")
+            }
+            Self::EmptyTenantId => write!(f, "tenant_id must not be empty"),
+            Self::EmptyTurnParts { turn_index } => {
+                write!(f, "turn {turn_index} must contain at least one part")
+            }
+            Self::DuplicateTurnPartId {
+                turn_index,
+                part_id,
+            } => write!(f, "duplicate part id '{part_id}' in turn {turn_index}"),
+            Self::NonMonotonicTurnIndex { prev, next } => {
+                write!(
+                    f,
+                    "turn_index must be strictly increasing across history: {prev} -> {next}"
+                )
+            }
+            Self::DisputedFactMustBeRequired { unit_id } => write!(
+                f,
+                "disputed fact unit '{unit_id}' must use Retention::Required(RequiredReason::DisputedFact)"
+            ),
+            Self::InvalidToolDefinition { unit_id, detail } => {
+                write!(f, "invalid tool definition on unit '{unit_id}': {detail}")
+            }
+            Self::InvalidInferenceConfig(detail) => {
+                write!(f, "invalid inference configuration: {detail}")
             }
         }
     }
@@ -464,11 +634,48 @@ pub fn canonical_atom_digest(atom: &ContentAtom) -> Result<String, L0Error> {
 }
 
 /// Validates structural L0 invariants:
-/// - unique unit IDs
-/// - consistent `unit.authority == unit.label.authority`
-/// - strict ordered 1:1 tool exchanges with globally unique `call_id`s across `history`.
+/// - `schema_version == 1` and non-empty `tenant_id`
+/// - valid `InferenceConfig` bounds
+/// - unique unit IDs, consistent `unit.authority == unit.label.authority`, valid `ToolDefinition`s,
+///   and `FactStatus::Disputed` requiring `Retention::Required(RequiredReason::DisputedFact)`
+/// - non-empty turns with unique `part.id`, strictly increasing `turn_index`, and strict ordered
+///   1:1 tool exchanges with globally unique `call_id`s across `history`.
 pub fn validate_l0_input(input: &L0ContextInput) -> Result<(), L0Error> {
+    if input.schema_version != 1 {
+        return Err(L0Error::UnsupportedSchemaVersion(input.schema_version));
+    }
+    if input.tenant_id.trim().is_empty() {
+        return Err(L0Error::EmptyTenantId);
+    }
+    if let Some(t) = input.inference.temperature_bp {
+        if t > 20_000 {
+            return Err(L0Error::InvalidInferenceConfig(format!(
+                "temperature_bp ({t}) exceeds 20000 (2.0)"
+            )));
+        }
+    }
+    if let Some(p) = input.inference.top_p_bp {
+        if p > 10_000 {
+            return Err(L0Error::InvalidInferenceConfig(format!(
+                "top_p_bp ({p}) exceeds 10000 (1.0)"
+            )));
+        }
+    }
+    if let Some(rf) = &input.inference.response_format {
+        if rf.name.trim().is_empty() {
+            return Err(L0Error::InvalidInferenceConfig(
+                "response_format.name must not be empty".into(),
+            ));
+        }
+        if !rf.schema.is_object() {
+            return Err(L0Error::InvalidInferenceConfig(
+                "response_format.schema must be a JSON object".into(),
+            ));
+        }
+    }
+
     let mut seen_units = HashSet::new();
+    let mut seen_tool_names = HashSet::new();
     for unit in &input.units {
         if !seen_units.insert(unit.id.as_str()) {
             return Err(L0Error::DuplicateUnitId(unit.id.clone()));
@@ -480,10 +687,59 @@ pub fn validate_l0_input(input: &L0ContextInput) -> Result<(), L0Error> {
                 label_authority: unit.label.authority,
             });
         }
+        if let Some(tool) = &unit.tool_definition {
+            if tool.name.trim().is_empty() {
+                return Err(L0Error::InvalidToolDefinition {
+                    unit_id: unit.id.clone(),
+                    detail: "tool name must not be empty".into(),
+                });
+            }
+            if !seen_tool_names.insert(tool.name.as_str()) {
+                return Err(L0Error::InvalidToolDefinition {
+                    unit_id: unit.id.clone(),
+                    detail: format!("duplicate tool name '{}'", tool.name),
+                });
+            }
+            if !tool.input_schema.is_object() {
+                return Err(L0Error::InvalidToolDefinition {
+                    unit_id: unit.id.clone(),
+                    detail: "input_schema must be a JSON object".into(),
+                });
+            }
+        }
+        if matches!(
+            unit.retention,
+            Retention::Required(RequiredReason::ToolCatalog)
+        ) && unit.tool_definition.is_none()
+        {
+            return Err(L0Error::InvalidToolDefinition {
+                unit_id: unit.id.clone(),
+                detail: "RequiredReason::ToolCatalog requires tool_definition: Some(_)".into(),
+            });
+        }
+        if let ContentAtom::Fact(fb) = &unit.atom {
+            if fb.status == FactStatus::Disputed
+                && unit.retention != Retention::Required(RequiredReason::DisputedFact)
+            {
+                return Err(L0Error::DisputedFactMustBeRequired {
+                    unit_id: unit.id.clone(),
+                });
+            }
+        }
     }
 
     let mut global_call_ids = HashSet::new();
+    let mut prev_turn_index: Option<u32> = None;
     for group in &input.history {
+        if let Some(prev) = prev_turn_index {
+            if group.turn_index <= prev {
+                return Err(L0Error::NonMonotonicTurnIndex {
+                    prev,
+                    next: group.turn_index,
+                });
+            }
+        }
+        prev_turn_index = Some(group.turn_index);
         validate_turn_group_with_seen(group, &mut global_call_ids)?;
     }
     Ok(())
@@ -500,10 +756,22 @@ pub fn validate_turn_group_with_seen(
     group: &TurnGroup,
     seen_call_ids: &mut HashSet<String>,
 ) -> Result<(), L0Error> {
+    if group.parts.is_empty() {
+        return Err(L0Error::EmptyTurnParts {
+            turn_index: group.turn_index,
+        });
+    }
+    let mut seen_part_ids = HashSet::new();
     let mut pending_calls: Vec<(String, String)> = Vec::new();
     let mut receiving_results = false;
 
     for part in &group.parts {
+        if !seen_part_ids.insert(part.id.as_str()) {
+            return Err(L0Error::DuplicateTurnPartId {
+                turn_index: group.turn_index,
+                part_id: part.id.clone(),
+            });
+        }
         match &part.role {
             TurnPartRole::AssistantToolUse {
                 call_id, tool_name, ..
@@ -553,12 +821,23 @@ pub fn validate_turn_group_with_seen(
                     receiving_results = false;
                 }
             }
-            TurnPartRole::UserText | TurnPartRole::AssistantText => {
+            TurnPartRole::UserText => {
                 if !pending_calls.is_empty() {
                     return Err(L0Error::UnpairedToolCalls {
                         turn_index: group.turn_index,
-                        detail: "text part cannot interrupt active tool_use/tool_result exchange"
-                            .into(),
+                        detail:
+                            "user text part cannot interrupt active tool_use/tool_result exchange"
+                                .into(),
+                    });
+                }
+            }
+            TurnPartRole::AssistantText | TurnPartRole::AssistantReasoning { .. } => {
+                if receiving_results && !pending_calls.is_empty() {
+                    return Err(L0Error::UnpairedToolCalls {
+                        turn_index: group.turn_index,
+                        detail:
+                            "assistant text/reasoning part cannot interrupt active tool_result batch"
+                                .into(),
                     });
                 }
             }

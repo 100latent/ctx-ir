@@ -1,0 +1,10 @@
+export function digest_l0_json(l0_json: string): string;
+export function compile_to_l3_json(l0_json: string): string;
+export function compile_with_trace_json(l0_json: string): string;
+export function append_delta_json(req_json: string): string;
+export function compact_turns_json(req_json: string): string;
+export function lift_provider_response_json(req_json: string): string;
+export function complete_turn_json(req_json: string): string;
+export function validate_wire_artifact_json(artifact_json: string): string;
+export function analyze_prefix_reuse_json(req_json: string): string;
+export function shred_and_verify_audit_json(req_json: string): string;

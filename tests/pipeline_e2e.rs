@@ -1,9 +1,10 @@
 use ctx_ir::l0::{
-    canonical_atom_digest, digest_l0, AlternateForm, AttemptPolicy, AuthorityTier, Caveat,
-    ConsumerProfile, ContentAtom, DisclosureScope, EncryptionScope, FactBlock, FactStatus,
-    L0ContextInput, L0Error, OptionalZone, PriorityTier, ProvenanceOrigin, ProviderTarget,
-    RepresentationForm, RequiredReason, Retention, RiskTier, SecurityLabel, SourceUnit,
-    TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
+    canonical_atom_digest, digest_l0, AlternateForm, AttemptPolicy, AuthorityTier, BudgetWeights,
+    Caveat, ConsumerProfile, ContentAtom, DisclosureScope, EncryptionScope, FactBlock, FactStatus,
+    InferenceConfig, L0ContextInput, L0Error, OptionalZone, PriorityTier, ProvenanceOrigin,
+    ProviderTarget, RepresentationForm, RequiredReason, Retention, RiskTier, SecurityLabel,
+    SourceUnit, TargetModelSpec, ToolDefinition, ToolSideEffect, TurnGroup, TurnPartNode,
+    TurnPartRole,
 };
 use ctx_ir::l1::{compile_l0_to_l1, CompileError, FramingAwareOracle};
 use ctx_ir::l2::{append_delta, compact_turns, compile_l1_to_l2, TailDeltaInput};
@@ -44,6 +45,8 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
             hired_delegation: false,
         },
         state_revision: 12,
+        inference: InferenceConfig::default(),
+        budget_weights: BudgetWeights::default(),
         units: vec![
             SourceUnit {
                 id: "tool-ledger".into(),
@@ -63,6 +66,7 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
                         "required": ["invoice_id"]
                     }),
                     strict: true,
+                    side_effect: ToolSideEffect::ReadOnly,
                 }),
             },
             SourceUnit {

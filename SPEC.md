@@ -38,7 +38,7 @@ flowchart LR
         L0["L0: Semantic Inputs & Security Labels"] -->|"IFC Lattice + Caveats + 4-Way Water-Fill"| L1["L1: Projected & Budgeted Plan"]
         L1 -->|"Typed 6-Zone Placement + Injective Escaping"| L2["L2: Monotonic 6-Zone Prefix Layout"]
         L2 -->|"Deterministic append_delta / compact_turns"| L2
-        L2 -->|"Provider Lowering (Anthropic / OpenAI / Gemini)"| L3["L3: Wire Body + EnvelopeTemplate + SegmentMap"]
+        L2 -->|"Provider Lowering (Anthropic / OpenAI Chat & Responses / Gemini)"| L3["L3: Wire Body + EnvelopeTemplate + SegmentMap"]
     end
 
     L3 -->|"wire_body + envelope + segment_map"| GW["Model Gateway (lift_envelope / materialize)"]
@@ -55,7 +55,7 @@ Borrowed directly from multi-level compiler design: **a separate IR level is jus
 |---|---|
 | `L0 -> IFC -> L1` | Unique unit IDs & `unit.authority == unit.label.authority`, strict 1:1 ordered tool-call/result pairs with globally unique `call_id`s, finite-lattice IFC (`ToolDefinition` provenance gating, disclosure caveats, web-taint stripping across prose/JSON/media/metadata for irreversible actions), output/thinking headroom reservation, fail-closed required-unit checks, 4-way strictly monotonic integer water-filling, narrow boxes-and-glue only on digest-verified non-verifiable spans, and stripped raw payloads from `L1Plan`. |
 | `L1 -> L2` | Strictly monotonic 6-zone ordering (`ToolCatalog -> TenantPolicy -> RolePlaybook -> FrozenFacts -> MissionMemory -> HistoryAndDeltas`), Zones 0–3 restricted **strictly** to `ProvenanceOrigin::TrustedDeterministic`, Zone 4 injective escaping for all `SenderSupplied`/`ToolSupplied`/`ExternalWeb`/memory items, cross-run cache-stable Zone 1 header (no `execution_id`, hashed tenant identity), chronological `TailEntry` ordering, budget enforcement in `append_delta`, and IFC-gated `compact_turns` with `SecurityLabel::join` taint preservation. |
-| `L2 -> L3` | Provider-faithful lowering (Anthropic `max_tokens = output_headroom + thinking_budget` & <= 4 top-level `cache_control` sites, OpenAI tenant-hashed `prompt_cache_key`, Gemini `GenerateContent`, Zone 4 and deltas placed strictly in user-role messages), paired **by construction** with an invertible `EnvelopeTemplate + SegmentSpan` lens (`materialize()` / `lift_envelope()`) enforcing `slot_index` and `expected_decoded_digest`, and `validate_wire_artifact()`. |
+| `L2 -> L3` | Provider-faithful lowering (Anthropic `max_tokens = output_headroom + thinking_budget`, <= 4 top-level `cache_control` sites incl. Zone 5 & TTL, OpenAI Chat & Responses tenant-hashed `prompt_cache_key` <= 51 chars & `store: false`, Gemini `GenerateContent` & explicit `cachedContent` split, sealed `InferenceConfig`, multi-turn `AssistantReasoning` continuity, native multimodal blocks via `MediaBindingMap` / `SlotEncoding::Base64Media`, Zone 4 and deltas strictly in user-role messages), paired **by construction** with an invertible `EnvelopeTemplate + SegmentSpan` lens (`materialize()` / `lift_envelope()`), `validate_wire_artifact()`, independent audit (`src/audit.rs`), response lifting (`src/response.rs`), and prefix diagnostics (`src/diagnostics.rs`). |
 
 ---
 
@@ -84,7 +84,7 @@ Borrowed directly from multi-level compiler design: **a separate IR level is jus
 
 `L0ContextInput` captures everything known *before* policy filtering, budgeting, or target-model layout:
 
-- `TargetModelSpec` with `ProviderTarget::{Anthropic, OpenAI, Gemini}`, `context_window`, `requested_budget: Option<u32>`, `output_headroom`, `thinking_budget`, `durable_zone_quantum`.
+- `TargetModelSpec` with `ProviderTarget::{Anthropic, OpenAI, OpenAiResponses, Gemini}`, `context_window`, `requested_budget: Option<u32>`, `output_headroom`, `thinking_budget`, `durable_zone_quantum`.
 - `AttemptPolicy` with `irreversible_actions`, `risk_level: RiskTier`, `disclosure_caveats: Vec<Caveat>`, `blind_evaluation`, `hired_delegation`.
 - `SecurityLabel` with `authority: AuthorityTier`, `disclosure: DisclosureScope`, `provenance: ProvenanceOrigin`, `content_key_ids: Vec<String>`, `encryption_scope: EncryptionScope`, and associative/commutative/idempotent `SecurityLabel::join`.
 - `ContentAtom`: `Text(String)`, `TypedJson(serde_json::Value)`, `Fact(FactBlock)`, `MediaRef { ... }`, `DigestOnlyRef { ... }`.
@@ -161,7 +161,7 @@ Shared invertible lens primitives:
 - Exhaustively tested finite-lattice IFC rules across `1,966,080` Cartesian states.
 - Fail-closed headroom and required-unit budgeting with overflow-checked `u64` arithmetic.
 - Strictly monotonic 4-way integer water-filling (`selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2`).
-- Byte-for-byte invertible `EnvelopeTemplate` round-trips with cryptographic slot-digest enforcement across Anthropic, OpenAI, and Gemini (`GenerateContent`).
+- Byte-for-byte invertible `EnvelopeTemplate` round-trips with cryptographic slot-digest enforcement across Anthropic, OpenAI Chat Completions, OpenAI Responses (`/v1/responses`), and Gemini (`GenerateContent`).
 
 ### Non-Goals
 - Network HTTP clients, retry loops, or provider SDK bindings.

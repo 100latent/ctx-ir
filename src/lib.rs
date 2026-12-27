@@ -7,9 +7,9 @@
 //! use ctx_ir::{
 //!     compile_to_l3,
 //!     l0::{
-//!         AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, L0ContextInput,
-//!         ProviderTarget, RequiredReason, Retention, RiskTier, SecurityLabel, SourceUnit,
-//!         TargetModelSpec, TurnGroup, TurnPartNode, TurnPartRole,
+//!         AttemptPolicy, AuthorityTier, BudgetWeights, ConsumerProfile, ContentAtom,
+//!         InferenceConfig, L0ContextInput, ProviderTarget, RequiredReason, Retention, RiskTier,
+//!         SecurityLabel, SourceUnit, TargetModelSpec, TurnGroup, TurnPartNode, TurnPartRole,
 //!     },
 //!     l1::FramingAwareOracle,
 //!     l3::{lift_envelope, materialize, validate_wire_artifact},
@@ -37,6 +37,8 @@
 //!         hired_delegation: false,
 //!     },
 //!     state_revision: 1,
+//!     inference: InferenceConfig::default(),
+//!     budget_weights: BudgetWeights::default(),
 //!     units: vec![SourceUnit {
 //!         id: "sys".into(),
 //!         display_name: "System".into(),
@@ -72,13 +74,18 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub mod audit;
+pub mod diagnostics;
 pub mod ifc;
 pub mod l0;
 pub mod l1;
 pub mod l2;
 pub mod l3;
+pub mod response;
+pub mod session;
 
-use l0::L0ContextInput;
+use audit::{build_audit_manifest, CompiledBundle};
+use l0::{digest_l0, L0ContextInput};
 use l1::{compile_l0_to_l1, CompileError, MeasureOracle};
 use l2::{compile_l1_to_l2, L2Layout};
 use l3::{compile_l2_to_l3, L3Error, L3WireArtifact};
@@ -132,4 +139,31 @@ pub fn compile_to_l3(
     let l2 = compile_to_l2(input, oracle)?;
     let l3 = compile_l2_to_l3(&l2)?;
     Ok(l3)
+}
+
+/// Compiles `L0ContextInput` end-to-end while retaining `L0` digest, `L1Plan`, `L2Layout`,
+/// `L3WireArtifact`, and an independently verifiable `AuditManifest`.
+pub fn compile_with_trace(
+    input: &L0ContextInput,
+    oracle: &dyn MeasureOracle,
+) -> Result<CompiledBundle, CompilePipelineError> {
+    let l0_digest = digest_l0(input).map_err(|e| CompilePipelineError::Compile(e.into()))?;
+    let l1_plan = compile_l0_to_l1(input, oracle)?;
+    let l2_layout = compile_l1_to_l2(&l1_plan)?;
+    let l3_artifact = compile_l2_to_l3(&l2_layout)?;
+    let manifest = build_audit_manifest(
+        l0_digest.clone(),
+        input.consumer.clone(),
+        l2_layout.state_revision,
+        &l1_plan,
+        &l2_layout,
+        &l3_artifact,
+    );
+    Ok(CompiledBundle {
+        l0_digest,
+        l1_plan,
+        l2_layout,
+        l3_artifact,
+        manifest,
+    })
 }

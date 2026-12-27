@@ -19,11 +19,16 @@ flowchart LR
 
 | Module | Responsibility |
 |---|---|
-| `src/l0.rs` | Canonical semantic inputs (`L0ContextInput`, `SourceUnit`, `FactBlock`, `TurnGroup`, `SecurityLabel`), `validate_l0_input`, RFC 8785 JCS `canonical_json_l0`, and SHA-256 `digest_l0`. |
-| `src/ifc.rs` | Finite product information-flow control lattice (`evaluate_ifc`, `project_atom`), `ToolDefinition` provenance gating, caveat enforcement, irreversible-action web taint stripping, blind-evaluation elision, and exhaustive Cartesian tests. |
-| `src/l1.rs` | Headroom deduction (`min(requested, context_window) - output_headroom - thinking_budget`), `MeasureOracle` / `FramingAwareOracle`, fail-closed required-unit checks, 4-way strictly monotonic integer water-filling, and narrow digest-verified boxes-and-glue. |
-| `src/l2.rs` | Explicit 6-zone prefix layout (`ToolCatalog -> TenantPolicy -> RolePlaybook -> FrozenFacts -> MissionMemory -> HistoryAndDeltas`), strict `TrustedDeterministic` gating on Zones 0–3, injective data escaping, chronological `TailEntry` `append_delta`, and IFC-enforced `compact_turns`. |
-| `src/l3.rs` | Pure provider wire lowering (`Anthropic`, `OpenAI`, `OpenAiResponses`, `Gemini`) keeping untrusted Zone 4 / deltas out of `system`/`developer`/`systemInstruction`, invertible `EnvelopeTemplate` lens (`materialize()`, `lift_envelope()`), and `validate_wire_artifact()`. |
+| `src/l0.rs` | Canonical semantic inputs (`L0ContextInput`, `SourceUnit`, `FactBlock`, `TurnGroup`, `SecurityLabel`, `InferenceConfig`, `BudgetWeights`, `ToolSideEffect`, `TurnPartRole::AssistantReasoning`), `validate_l0_input`, RFC 8785 JCS `canonical_json_l0`, and SHA-256 `digest_l0`. |
+| `src/ifc.rs` | Finite product information-flow control lattice (`evaluate_ifc`, `evaluate_ifc_with_context`, `project_atom`, `redact_json_value`), `ConsumerProfile` and `RiskTier::Critical` gating, `ToolDefinition` provenance gating, caveat enforcement, irreversible-action web taint stripping, and blind-evaluation elision. |
+| `src/l1.rs` | Headroom deduction, `MeasureOracle` v2 / `FramingAwareOracle`, `OracleCalibrator`, optional `bpe-oracle` (`BpeMeasureOracle`), fail-closed required-unit checks, Lethal-Trifecta guard, history-growth-invariant two-tier water-filling with `durable_zone_quantum` & `BudgetWeights`, and narrow digest-verified boxes-and-glue. |
+| `src/l2.rs` | Explicit 6-zone prefix layout, canonical Zone 0/3/4 placement, `TrustedDeterministic` gating on Zones 0–3, injective XML escaping, `append_delta`, policy-re-evaluating `compact_turns_with_report`, and privilege-attenuating `fork_subagent`. |
+| `src/l3.rs` | Pure provider wire lowering (`Anthropic`, `OpenAI`, `OpenAiResponses`, `Gemini`) with sealed `InferenceConfig`, multi-turn `AssistantReasoning` continuity, native multimodal lowering (`MediaBindingMap`, `SlotEncoding::Base64Media`), Gemini explicit `cachedContent` split, invertible `EnvelopeTemplate` lens (`materialize()`, `lift_envelope()`), and `validate_wire_artifact()`. |
+| `src/audit.rs` | End-to-end `AuditManifest`, `GatewayAttestation`, `verify_independent_audit` (wire trust-boundary scan + canonical rebuild + `attempt_taint` check), and crypto-shredding post-erasure verification (`plan_erasure`, `shred_bundle`, `verify_shredded_audit`). |
+| `src/response.rs` | Pure bidirectional `lift_provider_response` (text, thinking/signatures, encrypted reasoning, tool calls, normalized `ProviderUsage`) and `complete_turn`. |
+| `src/diagnostics.rs` | Structural IR diffs (`diff_l0`, `diff_l1`), `analyze_prefix_reuse`, `reconcile_l3_budget`, and `verify_jcs_replay`. |
+| `src/session.rs` | Fluent `L0Builder`, `SourceUnitBuilder`, and pure functional `CompiledSession`. |
+| `crates/ctx-ir-wasm` & `crates/ctx-ir-py` | Zero-I/O JSON/bytes WebAssembly (TypeScript) and Python (PyO3) binding crates. |
 
 ## Quickstart
 
@@ -100,7 +105,7 @@ assert!(report.byte_exact_rebuild);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Run the included end-to-end demo across all three providers:
+Run the included end-to-end demo across all four provider targets:
 
 ```bash
 cargo run --example compile_demo
@@ -112,7 +117,7 @@ cargo run --example compile_demo
 2. **Exhaustive Finite-Lattice IFC:** `evaluate_ifc` is total over the entire finite Cartesian product of `(AttemptPolicy, SecurityLabel, AtomClass, RetentionClass)` and verified across `1,966,080` states in unit tests.
 3. **Fail-Closed Headroom & Strict Budget Monotonicity:** Reserves `output_headroom + thinking_budget` up front, fails closed if required units overflow or exceed budget, and guarantees `selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2`.
 4. **Prompt-Cache Prefix Stability & Taint-Safe Compaction:** 6-zone layout prevents volatile tail changes (`append_delta`) or per-execution IDs from invalidating Zones 0–4; Zones 0–3 accept strictly `TrustedDeterministic` units; `compact_turns` enforces IFC on summaries/facts and preserves `SecurityLabel::join` and `content_key_ids`.
-5. **Byte-Exact Invertible Wire Lens:** `materialize()` and `lift_envelope()` verify `slot_index` and `expected_decoded_digest` and account for 100% of `wire_body` bytes across Anthropic, OpenAI, and Gemini (`GenerateContent`).
+5. **Byte-Exact Invertible Wire Lens:** `materialize()` and `lift_envelope()` verify `slot_index` and `expected_decoded_digest` and account for 100% of `wire_body` bytes across Anthropic, OpenAI Chat Completions, OpenAI Responses (`/v1/responses`), and Gemini (`GenerateContent`).
 
 ## Non-Goals
 

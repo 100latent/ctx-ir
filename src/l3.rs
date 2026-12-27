@@ -3,12 +3,12 @@
 //! `lift_envelope()`) and translation validation.
 
 use crate::l0::{
-    canonicalize_json_value, sha256_hex, ProvenanceOrigin, ProviderTarget, SecurityLabel,
-    TurnPartRole,
+    canonicalize_json_value, sha256_hex, AnthropicCacheTtl, ContentAtom, OpenAiCacheRetention,
+    OpenAiCacheScope, ProvenanceOrigin, ProviderTarget, SecurityLabel, ToolChoice, TurnPartRole,
 };
 use crate::l2::{L2Layout, LoweredTurnPart, TailEntry};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 /// Encoding strategy for a dynamic slot inside `EnvelopeTemplate`.
@@ -18,6 +18,142 @@ pub enum SlotEncoding {
     JsonString,
     /// Decoded UTF-8 bytes representing a canonical JSON value spliced verbatim.
     RawJson,
+    /// Raw decoded media bytes encoded as an RFC 4648 standard base64 JSON string literal.
+    Base64Media,
+}
+
+/// Content-addressed external media binding supplied at L3 lowering time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaSourceBinding {
+    InlineBytes(Vec<u8>),
+    ExternalUrl(String),
+    ProviderFileId(String),
+}
+
+/// Map keyed by `MediaRef.digest_sha256` resolving media payloads outside `L0`/`L1`/`L2`.
+pub type MediaBindingMap = BTreeMap<String, MediaSourceBinding>;
+
+/// Gemini explicit context-caching split artifact pair (`cachedContents` + suffix `GenerateContent`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeminiCachedSplitArtifact {
+    pub create_cached_content: L3WireArtifact,
+    pub generate_content_suffix: L3WireArtifact,
+    pub cached_prefix_digest: String,
+}
+
+/// Pure RFC 4648 standard base64 encoder (zero external dependencies).
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Error returned by `base64_decode` on malformed RFC 4648 base64 input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Base64DecodeError;
+
+impl fmt::Display for Base64DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid RFC 4648 base64")
+    }
+}
+
+impl std::error::Error for Base64DecodeError {}
+
+/// Pure RFC 4648 standard base64 decoder (zero external dependencies).
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, Base64DecodeError> {
+    fn val(b: u8) -> Result<u8, Base64DecodeError> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(Base64DecodeError),
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() % 4 != 0 {
+        return Err(Base64DecodeError);
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let total_chunks = bytes.len() / 4;
+    for (chunk_idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad_c = chunk[2] == b'=';
+        let pad_d = chunk[3] == b'=';
+        if (pad_c || pad_d) && chunk_idx + 1 != total_chunks {
+            return Err(Base64DecodeError);
+        }
+        if pad_c && !pad_d {
+            return Err(Base64DecodeError);
+        }
+        if pad_c && (b & 0x0f) != 0 {
+            return Err(Base64DecodeError);
+        }
+        let c = if pad_c { 0 } else { val(chunk[2])? };
+        if pad_d && !pad_c && (c & 0x03) != 0 {
+            return Err(Base64DecodeError);
+        }
+        let d = if pad_d { 0 } else { val(chunk[3])? };
+        let n = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
+        out.push(((n >> 16) & 0xff) as u8);
+        if !pad_c {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if !pad_d {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Formats integer basis points (`10_000 == 1.0`) as a canonical minimal decimal string.
+fn format_bp_decimal(bp: u16) -> String {
+    let whole = bp / 10_000;
+    let frac = bp % 10_000;
+    if frac == 0 {
+        whole.to_string()
+    } else {
+        let s = format!("{whole}.{frac:04}");
+        s.trim_end_matches('0').to_string()
+    }
+}
+
+/// Structural cache-hierarchy zone assigned to every slot by L3 lowering.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub enum SlotZone {
+    ToolCatalog,
+    SystemPolicy,
+    FrozenFact,
+    #[default]
+    MissionMemory,
+    TailHistory,
+    ModelOrInference,
 }
 
 /// Slot descriptor inside an invertible `EnvelopeTemplate`.
@@ -30,6 +166,8 @@ pub struct EnvelopeSlot {
     pub content_key_ids: Vec<String>,
     pub security_label: SecurityLabel,
     pub expected_decoded_digest: String,
+    #[serde(default)]
+    pub zone: SlotZone,
 }
 
 /// Structural wire skeleton containing static JSON chunks interleaved with typed slots.
@@ -54,12 +192,18 @@ pub struct SegmentSpan {
     pub decoded_digest: String,
     pub wire_start: usize,
     pub wire_end: usize,
+    #[serde(default)]
+    pub zone: SlotZone,
 }
 
 /// Complete L3 output handed to a model gateway and audit verifier.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L3WireArtifact {
     pub provider: ProviderTarget,
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub stream_requested: bool,
     pub wire_body: Vec<u8>,
     pub whole_request_digest: String,
     pub envelope: EnvelopeTemplate,
@@ -118,6 +262,18 @@ pub enum L3Error {
         slot_index: usize,
         detail: String,
     },
+    InvalidBase64Segment {
+        slot_index: usize,
+    },
+    InvalidWireMessageOrder(String),
+    MediaDigestMismatch {
+        expected: String,
+        actual: String,
+    },
+    MediaByteLengthMismatch {
+        expected: u64,
+        actual: u64,
+    },
     EnvelopeMismatch {
         detail: String,
     },
@@ -165,6 +321,24 @@ impl fmt::Display for L3Error {
             Self::InvalidJsonSegment { slot_index, detail } => {
                 write!(f, "slot {slot_index} is not valid JSON: {detail}")
             }
+            Self::InvalidBase64Segment { slot_index } => {
+                write!(f, "slot {slot_index} is not valid RFC 4648 base64")
+            }
+            Self::InvalidWireMessageOrder(msg) => {
+                write!(f, "invalid provider wire message ordering: {msg}")
+            }
+            Self::MediaDigestMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "media binding sha256 mismatch: expected {expected}, got {actual}"
+                )
+            }
+            Self::MediaByteLengthMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "media binding byte_len mismatch: expected {expected}, got {actual}"
+                )
+            }
             Self::EnvelopeMismatch { detail } => write!(f, "envelope lift mismatch: {detail}"),
             Self::ValidationFailed(msg) => write!(f, "L3 wire validation failed: {msg}"),
         }
@@ -182,6 +356,7 @@ struct SlotMeta {
 struct WireJsonBuilder {
     provider: ProviderTarget,
     model_id: String,
+    current_zone: SlotZone,
     wire_body: Vec<u8>,
     current_chunk: Vec<u8>,
     chunks: Vec<Vec<u8>>,
@@ -195,6 +370,7 @@ impl WireJsonBuilder {
         Self {
             provider,
             model_id,
+            current_zone: SlotZone::ModelOrInference,
             wire_body: Vec::new(),
             current_chunk: Vec::new(),
             chunks: Vec::new(),
@@ -202,6 +378,10 @@ impl WireJsonBuilder {
             decoded_segments: Vec::new(),
             segment_map: Vec::new(),
         }
+    }
+
+    fn set_zone(&mut self, zone: SlotZone) {
+        self.current_zone = zone;
     }
 
     fn push_literal(&mut self, s: &str) {
@@ -231,6 +411,20 @@ impl WireJsonBuilder {
         Ok(())
     }
 
+    fn push_base64_media_slot(&mut self, raw_bytes: &[u8], meta: SlotMeta) -> Result<(), L3Error> {
+        self.chunks.push(std::mem::take(&mut self.current_chunk));
+        let b64 = base64_encode(raw_bytes);
+        let wire_encoded =
+            serde_json::to_vec(&b64).map_err(|e| L3Error::SerializationError(e.to_string()))?;
+        self.record_slot(
+            SlotEncoding::Base64Media,
+            raw_bytes.to_vec(),
+            wire_encoded,
+            meta,
+        );
+        Ok(())
+    }
+
     fn record_slot(
         &mut self,
         encoding: SlotEncoding,
@@ -253,6 +447,7 @@ impl WireJsonBuilder {
             content_key_ids: label.content_key_ids.clone(),
             security_label: label.clone(),
             expected_decoded_digest: decoded_digest.clone(),
+            zone: self.current_zone,
         });
         self.segment_map.push(SegmentSpan {
             slot_index,
@@ -264,19 +459,30 @@ impl WireJsonBuilder {
             decoded_digest,
             wire_start,
             wire_end,
+            zone: self.current_zone,
         });
         self.decoded_segments.push(decoded);
     }
 
     fn finish(
         mut self,
-        attempt_taint: SecurityLabel,
+        _attempt_taint: SecurityLabel,
         cache_breakpoints_used: usize,
+        stream_requested: bool,
     ) -> L3WireArtifact {
         self.chunks.push(std::mem::take(&mut self.current_chunk));
         let whole_request_digest = sha256_hex(&self.wire_body);
+        let model_id = self.model_id.clone();
+        // Always derive `attempt_taint` from emitted `segment_map` slots so skipped
+        // reasoning blocks or split Gemini artifacts satisfy `verify_independent_audit`.
+        let mut attempt_taint = SecurityLabel::bottom();
+        for span in &self.segment_map {
+            attempt_taint = attempt_taint.join(&span.security_label);
+        }
         L3WireArtifact {
             provider: self.provider,
+            model_id,
+            stream_requested,
             wire_body: self.wire_body,
             whole_request_digest,
             envelope: EnvelopeTemplate {
@@ -369,17 +575,65 @@ fn collect_trusted_system_blocks(layout: &L2Layout) -> Result<Vec<TrustedSystemB
 
 /// Lowers `L2Layout` into a provider-specific `L3WireArtifact` with invertible `EnvelopeTemplate`.
 pub fn compile_l2_to_l3(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
+    compile_l2_to_l3_with_media(layout, &MediaBindingMap::new())
+}
+
+/// Lowers `L2Layout` with content-addressed external media bindings (`MediaRef.digest_sha256`).
+/// Redacted `MediaRef`s were already projected to `TypedJson` at L1/L2, so raw pixels never leak
+/// onto the wire under `irreversible_actions`.
+pub fn compile_l2_to_l3_with_media(
+    layout: &L2Layout,
+    media: &MediaBindingMap,
+) -> Result<L3WireArtifact, L3Error> {
     if layout.zone4_mission_memory.is_empty() && layout.zone5_history_and_deltas.entries.is_empty()
     {
         return Err(L3Error::EmptyConversation);
     }
 
     match layout.target_model.provider {
-        ProviderTarget::Anthropic => lower_anthropic(layout),
-        ProviderTarget::OpenAI => lower_openai_family(layout, OpenAiWireMode::ChatCompletions),
-        ProviderTarget::OpenAiResponses => lower_openai_family(layout, OpenAiWireMode::Responses),
-        ProviderTarget::Gemini => lower_gemini(layout),
+        ProviderTarget::Anthropic => lower_anthropic(layout, media),
+        ProviderTarget::OpenAI => {
+            lower_openai_family(layout, OpenAiWireMode::ChatCompletions, media)
+        }
+        ProviderTarget::OpenAiResponses => {
+            lower_openai_family(layout, OpenAiWireMode::Responses, media)
+        }
+        ProviderTarget::Gemini => lower_gemini(layout, media),
     }
+}
+
+fn verify_and_resolve_media<'a>(
+    atom: &'a ContentAtom,
+    media: &'a MediaBindingMap,
+) -> Result<Option<(&'a str, &'a MediaSourceBinding)>, L3Error> {
+    let ContentAtom::MediaRef {
+        mime_type,
+        digest_sha256,
+        byte_len,
+        ..
+    } = atom
+    else {
+        return Ok(None);
+    };
+    let Some(binding) = media.get(digest_sha256) else {
+        return Ok(None);
+    };
+    if let MediaSourceBinding::InlineBytes(bytes) = binding {
+        let actual_digest = sha256_hex(bytes);
+        if actual_digest != *digest_sha256 {
+            return Err(L3Error::MediaDigestMismatch {
+                expected: digest_sha256.clone(),
+                actual: actual_digest,
+            });
+        }
+        if bytes.len() as u64 != *byte_len {
+            return Err(L3Error::MediaByteLengthMismatch {
+                expected: *byte_len,
+                actual: bytes.len() as u64,
+            });
+        }
+    }
+    Ok(Some((mime_type.as_str(), binding)))
 }
 
 enum UserOrTurnPart<'a> {
@@ -387,6 +641,7 @@ enum UserOrTurnPart<'a> {
         unit_id: &'a str,
         text: &'a str,
         label: &'a SecurityLabel,
+        atom: &'a ContentAtom,
     },
     TurnPart(&'a LoweredTurnPart),
     Delta {
@@ -410,11 +665,68 @@ fn push_grouped_part<'a>(
     grouped.push((role, vec![item]));
 }
 
-fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
+fn anthropic_cache_control_literal(ttl: AnthropicCacheTtl) -> &'static str {
+    match ttl {
+        AnthropicCacheTtl::Ephemeral5m => "{\"type\":\"ephemeral\"}",
+        AnthropicCacheTtl::Ephemeral1h => "{\"ttl\":\"1h\",\"type\":\"ephemeral\"}",
+    }
+}
+
+fn push_anthropic_media_block(
+    b: &mut WireJsonBuilder,
+    mime_type: &str,
+    binding: &MediaSourceBinding,
+    meta: SlotMeta,
+    cache_control: Option<&str>,
+) -> Result<(), L3Error> {
+    let block_type = if mime_type == "application/pdf" {
+        "document"
+    } else {
+        "image"
+    };
+    b.push_literal("{");
+    if let Some(cc) = cache_control {
+        b.push_literal(&format!("\"cache_control\":{cc},"));
+    }
+    b.push_literal("\"source\":{");
+    match binding {
+        MediaSourceBinding::InlineBytes(bytes) => {
+            b.push_literal("\"data\":");
+            b.push_base64_media_slot(bytes, meta)?;
+            b.push_literal(",\"media_type\":");
+            let mime_meta = SlotMeta {
+                origin: ProvenanceOrigin::TrustedDeterministic,
+                producer_ref: "media:mime_type".into(),
+                security_label: SecurityLabel::bottom(),
+            };
+            b.push_json_string_slot(mime_type, mime_meta)?;
+            b.push_literal(",\"type\":\"base64\"");
+        }
+        MediaSourceBinding::ExternalUrl(url) => {
+            b.push_literal("\"type\":\"url\",\"url\":");
+            b.push_json_string_slot(url, meta)?;
+        }
+        MediaSourceBinding::ProviderFileId(file_id) => {
+            b.push_literal("\"file_id\":");
+            b.push_json_string_slot(file_id, meta)?;
+            b.push_literal(",\"type\":\"file\"");
+        }
+    }
+    b.push_literal(&format!("}},\"type\":\"{block_type}\"}}"));
+    Ok(())
+}
+
+fn lower_anthropic(layout: &L2Layout, media: &MediaBindingMap) -> Result<L3WireArtifact, L3Error> {
     if layout.target_model.output_headroom == 0 {
         return Err(L3Error::InvalidGenerationBudget(
             "Anthropic output_headroom must be > 0".into(),
         ));
+    }
+    if layout.target_model.thinking_budget > 0 && layout.target_model.thinking_budget < 1024 {
+        return Err(L3Error::InvalidGenerationBudget(format!(
+            "Anthropic thinking_budget ({}) must be 0 or >= 1024",
+            layout.target_model.thinking_budget
+        )));
     }
     let max_tokens = layout
         .target_model
@@ -430,6 +742,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     );
     let mut breakpoints_used = 0usize;
     const MAX_ANTHROPIC_BREAKPOINTS: usize = 4;
+    let cc_lit = anthropic_cache_control_literal(layout.inference.anthropic_cache_ttl);
 
     b.push_literal("{\"max_tokens\":");
     b.push_literal(&max_tokens.to_string());
@@ -445,6 +758,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 unit_id: &d.unit_id,
                 text: &d.escaped_xml,
                 label: &d.label,
+                atom: &d.atom,
             },
         );
     }
@@ -452,11 +766,26 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         match entry {
             TailEntry::Turn(turn) => {
                 for part in &turn.parts {
+                    if let TurnPartRole::AssistantReasoning {
+                        provider_origin,
+                        summary_text,
+                        opaque_payload,
+                        redacted,
+                        ..
+                    } = &part.role
+                    {
+                        if *provider_origin != ProviderTarget::Anthropic
+                            || (*redacted && opaque_payload.is_none())
+                            || (!*redacted && summary_text.is_none())
+                        {
+                            continue;
+                        }
+                    }
                     let role = match &part.role {
                         TurnPartRole::UserText | TurnPartRole::ToolResult { .. } => "user",
-                        TurnPartRole::AssistantText | TurnPartRole::AssistantToolUse { .. } => {
-                            "assistant"
-                        }
+                        TurnPartRole::AssistantText
+                        | TurnPartRole::AssistantReasoning { .. }
+                        | TurnPartRole::AssistantToolUse { .. } => "assistant",
                     };
                     push_grouped_part(&mut grouped_messages, role, UserOrTurnPart::TurnPart(part));
                 }
@@ -475,13 +804,26 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         }
     }
 
+    if grouped_messages.is_empty() {
+        return Err(L3Error::EmptyConversation);
+    }
+    if let Some((first_role, _)) = grouped_messages.first() {
+        if *first_role != "user" {
+            return Err(L3Error::InvalidWireMessageOrder(
+                "Anthropic messages[0].role must be 'user'".into(),
+            ));
+        }
+    }
+
     let has_z4_breakpoint = !layout.zone4_mission_memory.is_empty()
         && layout.cache_breakpoints.iter().any(|a| a.zone_index == 4);
+    let has_z5_breakpoint =
+        grouped_messages.len() > 1 && layout.cache_breakpoints.iter().any(|a| a.zone_index == 5);
     let system_blocks = collect_trusted_system_blocks(layout)?;
     let last_zone2_idx = system_blocks.iter().rposition(|blk| blk.zone <= 2);
     let last_zone3_idx = system_blocks.iter().rposition(|blk| blk.zone == 3);
 
-    // Budget up to 4 breakpoints: Zone 0 tools, Zone 2 system, Zone 3 frozen facts, Zone 4 context.
+    // Budget up to 4 breakpoints: Zone 0 tools, Zone 2 system, Zone 3 frozen facts, Zone 4 context, Zone 5 tail prefix.
     let reserve_tool_bp = usize::from(!layout.zone0_tool_catalog.is_empty());
     let mut sys_bp_indices = HashSet::new();
     for candidate in [last_zone2_idx, last_zone3_idx].into_iter().flatten() {
@@ -491,10 +833,17 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     }
     let place_z4_msg_bp =
         has_z4_breakpoint && (reserve_tool_bp + sys_bp_indices.len() < MAX_ANTHROPIC_BREAKPOINTS);
+    let used_before_z5 = reserve_tool_bp + sys_bp_indices.len() + usize::from(place_z4_msg_bp);
+    let place_z5_msg_bp = has_z5_breakpoint && used_before_z5 < MAX_ANTHROPIC_BREAKPOINTS;
 
     // Track last Zone4 part index inside grouped_messages[0] if any
     let z4_bp_part_idx = if place_z4_msg_bp {
         Some(layout.zone4_mission_memory.len() - 1)
+    } else {
+        None
+    };
+    let z5_bp_msg_idx = if place_z5_msg_bp {
+        Some(grouped_messages.len() - 2)
     } else {
         None
     };
@@ -509,35 +858,65 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
             if p_idx > 0 {
                 b.push_literal(",");
             }
-            let emit_bp = msg_idx == 0 && z4_bp_part_idx == Some(p_idx);
+            let emit_z4_bp = msg_idx == 0 && z4_bp_part_idx == Some(p_idx);
+            let emit_z5_bp = z5_bp_msg_idx == Some(msg_idx) && p_idx + 1 == parts.len();
+            let emit_bp = emit_z4_bp || emit_z5_bp;
             match item {
                 UserOrTurnPart::Zone4Data {
                     unit_id,
                     text,
                     label,
+                    atom,
                 } => {
-                    b.push_literal("{");
-                    if emit_bp && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
-                        b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
-                        breakpoints_used += 1;
+                    b.set_zone(SlotZone::MissionMemory);
+                    if let Some((mime, binding)) = verify_and_resolve_media(atom, media)? {
+                        let cc = if emit_bp && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
+                            breakpoints_used += 1;
+                            Some(cc_lit)
+                        } else {
+                            None
+                        };
+                        push_anthropic_media_block(
+                            &mut b,
+                            mime,
+                            binding,
+                            SlotMeta {
+                                origin: label.provenance,
+                                producer_ref: (*unit_id).to_string(),
+                                security_label: (*label).clone(),
+                            },
+                            cc,
+                        )?;
+                    } else {
+                        b.push_literal("{");
+                        if emit_bp && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
+                            b.push_literal(&format!("\"cache_control\":{cc_lit},"));
+                            breakpoints_used += 1;
+                        }
+                        b.push_literal("\"text\":");
+                        b.push_json_string_slot(
+                            text,
+                            SlotMeta {
+                                origin: label.provenance,
+                                producer_ref: (*unit_id).to_string(),
+                                security_label: (*label).clone(),
+                            },
+                        )?;
+                        b.push_literal(",\"type\":\"text\"}");
                     }
-                    b.push_literal("\"text\":");
-                    b.push_json_string_slot(
-                        text,
-                        SlotMeta {
-                            origin: label.provenance,
-                            producer_ref: (*unit_id).to_string(),
-                            security_label: (*label).clone(),
-                        },
-                    )?;
-                    b.push_literal(",\"type\":\"text\"}");
                 }
                 UserOrTurnPart::Delta {
                     delta_id,
                     text,
                     label,
                 } => {
-                    b.push_literal("{\"text\":");
+                    b.set_zone(SlotZone::TailHistory);
+                    b.push_literal("{");
+                    if emit_bp && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
+                        b.push_literal(&format!("\"cache_control\":{cc_lit},"));
+                        breakpoints_used += 1;
+                    }
+                    b.push_literal("\"text\":");
                     b.push_json_string_slot(
                         text,
                         SlotMeta {
@@ -550,23 +929,103 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 }
                 UserOrTurnPart::TurnPart(part) => match &part.role {
                     TurnPartRole::UserText | TurnPartRole::AssistantText => {
-                        b.push_literal("{\"text\":");
-                        b.push_json_string_slot(
-                            &part.rendered_content,
-                            SlotMeta {
-                                origin: part.label.provenance,
-                                producer_ref: part.part_id.clone(),
-                                security_label: part.label.clone(),
-                            },
-                        )?;
-                        b.push_literal(",\"type\":\"text\"}");
+                        b.set_zone(SlotZone::TailHistory);
+                        if let Some((mime, binding)) = verify_and_resolve_media(&part.atom, media)?
+                        {
+                            let cc = if emit_bp && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
+                                breakpoints_used += 1;
+                                Some(cc_lit)
+                            } else {
+                                None
+                            };
+                            push_anthropic_media_block(
+                                &mut b,
+                                mime,
+                                binding,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: part.part_id.clone(),
+                                    security_label: part.label.clone(),
+                                },
+                                cc,
+                            )?;
+                        } else {
+                            b.push_literal("{");
+                            if emit_bp && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
+                                b.push_literal(&format!("\"cache_control\":{cc_lit},"));
+                                breakpoints_used += 1;
+                            }
+                            b.push_literal("\"text\":");
+                            b.push_json_string_slot(
+                                &part.rendered_content,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: part.part_id.clone(),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            b.push_literal(",\"type\":\"text\"}");
+                        }
+                    }
+                    TurnPartRole::AssistantReasoning {
+                        summary_text,
+                        signature,
+                        opaque_payload,
+                        redacted,
+                        ..
+                    } => {
+                        b.set_zone(SlotZone::TailHistory);
+                        if *redacted {
+                            let data = opaque_payload.as_deref().unwrap_or_default();
+                            b.push_literal("{\"data\":");
+                            b.push_json_string_slot(
+                                data,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: format!("{}:redacted_thinking", part.part_id),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            b.push_literal(",\"type\":\"redacted_thinking\"}");
+                        } else {
+                            let thinking = summary_text.as_deref().unwrap_or_default();
+                            b.push_literal("{");
+                            if let Some(sig) = signature {
+                                b.push_literal("\"signature\":");
+                                b.push_json_string_slot(
+                                    sig,
+                                    SlotMeta {
+                                        origin: part.label.provenance,
+                                        producer_ref: format!("{}:signature", part.part_id),
+                                        security_label: part.label.clone(),
+                                    },
+                                )?;
+                                b.push_literal(",");
+                            }
+                            b.push_literal("\"thinking\":");
+                            b.push_json_string_slot(
+                                thinking,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: part.part_id.clone(),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            b.push_literal(",\"type\":\"thinking\"}");
+                        }
                     }
                     TurnPartRole::AssistantToolUse {
                         call_id,
                         tool_name,
                         arguments,
                     } => {
-                        b.push_literal("{\"id\":");
+                        b.set_zone(SlotZone::TailHistory);
+                        b.push_literal("{");
+                        if emit_bp && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
+                            b.push_literal(&format!("\"cache_control\":{cc_lit},"));
+                            breakpoints_used += 1;
+                        }
+                        b.push_literal("\"id\":");
                         b.push_json_string_slot(
                             call_id,
                             SlotMeta {
@@ -598,15 +1057,38 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                     TurnPartRole::ToolResult {
                         call_id, is_error, ..
                     } => {
-                        b.push_literal("{\"content\":");
-                        b.push_json_string_slot(
-                            &part.rendered_content,
-                            SlotMeta {
-                                origin: part.label.provenance,
-                                producer_ref: part.part_id.clone(),
-                                security_label: part.label.clone(),
-                            },
-                        )?;
+                        b.set_zone(SlotZone::TailHistory);
+                        b.push_literal("{");
+                        if emit_bp && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
+                            b.push_literal(&format!("\"cache_control\":{cc_lit},"));
+                            breakpoints_used += 1;
+                        }
+                        b.push_literal("\"content\":");
+                        if let Some((mime, binding)) = verify_and_resolve_media(&part.atom, media)?
+                        {
+                            b.push_literal("[");
+                            push_anthropic_media_block(
+                                &mut b,
+                                mime,
+                                binding,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: part.part_id.clone(),
+                                    security_label: part.label.clone(),
+                                },
+                                None,
+                            )?;
+                            b.push_literal("]");
+                        } else {
+                            b.push_json_string_slot(
+                                &part.rendered_content,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: part.part_id.clone(),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                        }
                         if *is_error {
                             b.push_literal(",\"is_error\":true");
                         }
@@ -625,6 +1107,11 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
             }
         }
         b.push_literal("],\"role\":");
+        b.set_zone(if msg_idx == 0 && !layout.zone4_mission_memory.is_empty() {
+            SlotZone::MissionMemory
+        } else {
+            SlotZone::TailHistory
+        });
         b.push_json_string_slot(
             role,
             SlotMeta {
@@ -637,6 +1124,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     }
     b.push_literal("]");
 
+    b.set_zone(SlotZone::ModelOrInference);
     b.push_literal(",\"model\":");
     b.push_json_string_slot(
         &layout.target_model.model_id,
@@ -647,14 +1135,54 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         },
     )?;
 
+    if let Some(rf) = &layout.inference.response_format {
+        b.push_literal(",\"output_config\":{\"format\":{\"schema\":");
+        b.push_raw_json_slot(
+            &rf.schema,
+            SlotMeta {
+                origin: ProvenanceOrigin::TrustedDeterministic,
+                producer_ref: "inference:response_format:schema".into(),
+                security_label: SecurityLabel::bottom(),
+            },
+        )?;
+        b.push_literal(",\"type\":\"json_schema\"}}");
+    }
+
+    if !layout.inference.stop_sequences.is_empty() {
+        b.push_literal(",\"stop_sequences\":[");
+        for (i, seq) in layout.inference.stop_sequences.iter().enumerate() {
+            if i > 0 {
+                b.push_literal(",");
+            }
+            b.push_json_string_slot(
+                seq,
+                SlotMeta {
+                    origin: ProvenanceOrigin::TrustedDeterministic,
+                    producer_ref: format!("inference:stop:{i}"),
+                    security_label: SecurityLabel::bottom(),
+                },
+            )?;
+        }
+        b.push_literal("]");
+    }
+
+    if layout.inference.stream {
+        b.push_literal(",\"stream\":true");
+    }
+
     b.push_literal(",\"system\":[");
     for (idx, blk) in system_blocks.iter().enumerate() {
         if idx > 0 {
             b.push_literal(",");
         }
+        b.set_zone(if blk.zone == 3 {
+            SlotZone::FrozenFact
+        } else {
+            SlotZone::SystemPolicy
+        });
         b.push_literal("{");
         if sys_bp_indices.contains(&idx) && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
-            b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
+            b.push_literal(&format!("\"cache_control\":{cc_lit},"));
             breakpoints_used += 1;
         }
         b.push_literal("\"text\":");
@@ -670,22 +1198,64 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     }
     b.push_literal("]");
 
+    if let Some(temp) = layout.inference.temperature_bp {
+        b.push_literal(&format!(",\"temperature\":{}", format_bp_decimal(temp)));
+    }
+
     if layout.target_model.thinking_budget > 0 {
         b.push_literal(",\"thinking\":{\"budget_tokens\":");
         b.push_literal(&layout.target_model.thinking_budget.to_string());
         b.push_literal(",\"type\":\"enabled\"}");
     }
 
+    if layout.inference.tool_choice.is_some()
+        || (layout.inference.parallel_tool_calls == Some(false)
+            && !layout.zone0_tool_catalog.is_empty())
+    {
+        b.set_zone(SlotZone::ModelOrInference);
+        let tc = layout
+            .inference
+            .tool_choice
+            .as_ref()
+            .unwrap_or(&ToolChoice::Auto);
+        let disable_par =
+            layout.inference.parallel_tool_calls == Some(false) && !matches!(tc, ToolChoice::None);
+        b.push_literal(",\"tool_choice\":{");
+        if disable_par {
+            b.push_literal("\"disable_parallel_tool_use\":true,");
+        }
+        match tc {
+            ToolChoice::Auto => b.push_literal("\"type\":\"auto\""),
+            ToolChoice::Required => b.push_literal("\"type\":\"any\""),
+            ToolChoice::None => b.push_literal("\"type\":\"none\""),
+            ToolChoice::Named(name) => {
+                b.push_literal("\"name\":");
+                b.push_json_string_slot(
+                    name,
+                    SlotMeta {
+                        origin: ProvenanceOrigin::TrustedDeterministic,
+                        producer_ref: "inference:tool_choice".into(),
+                        security_label: SecurityLabel::bottom(),
+                    },
+                )?;
+                b.push_literal(",\"type\":\"tool\"");
+            }
+        }
+        b.push_literal("}");
+    }
+
     if !layout.zone0_tool_catalog.is_empty() {
+        b.set_zone(SlotZone::ToolCatalog);
         b.push_literal(",\"tools\":[");
         let last_idx = layout.zone0_tool_catalog.len() - 1;
         for (idx, t) in layout.zone0_tool_catalog.iter().enumerate() {
             if idx > 0 {
                 b.push_literal(",");
             }
+            let sanitized_schema = strip_cache_control_from_schema(&t.tool.input_schema);
             b.push_literal("{");
             if idx == last_idx && breakpoints_used < MAX_ANTHROPIC_BREAKPOINTS {
-                b.push_literal("\"cache_control\":{\"type\":\"ephemeral\"},");
+                b.push_literal(&format!("\"cache_control\":{cc_lit},"));
                 breakpoints_used += 1;
             }
             b.push_literal("\"description\":");
@@ -699,7 +1269,7 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
             )?;
             b.push_literal(",\"input_schema\":");
             b.push_raw_json_slot(
-                &t.tool.input_schema,
+                &sanitized_schema,
                 SlotMeta {
                     origin: t.label.provenance,
                     producer_ref: format!("{}:schema", t.unit_id),
@@ -720,8 +1290,16 @@ fn lower_anthropic(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         b.push_literal("]");
     }
 
+    if let Some(top_p) = layout.inference.top_p_bp {
+        b.push_literal(&format!(",\"top_p\":{}", format_bp_decimal(top_p)));
+    }
+
     b.push_literal("}");
-    Ok(b.finish(layout.attempt_taint.clone(), breakpoints_used))
+    Ok(b.finish(
+        layout.attempt_taint.clone(),
+        breakpoints_used,
+        layout.inference.stream,
+    ))
 }
 
 fn strip_cache_control_from_schema(node: &serde_json::Value) -> serde_json::Value {
@@ -756,7 +1334,7 @@ fn strip_cache_control_from_schema(node: &serde_json::Value) -> serde_json::Valu
     }
 }
 
-fn normalize_openai_tool_schema(schema: &serde_json::Value) -> serde_json::Value {
+fn normalize_tool_schema(schema: &serde_json::Value) -> serde_json::Value {
     let sanitized = strip_cache_control_from_schema(schema);
     if sanitized.is_object() {
         sanitized
@@ -786,12 +1364,100 @@ fn openai_responses_reasoning_effort(thinking_budget: u32) -> Option<&'static st
     }
 }
 
-fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArtifact, L3Error> {
+fn push_openai_media_part(
+    b: &mut WireJsonBuilder,
+    mode: OpenAiWireMode,
+    mime_type: &str,
+    binding: &MediaSourceBinding,
+    meta: SlotMeta,
+) -> Result<(), L3Error> {
+    let is_image = mime_type.starts_with("image/");
+    match mode {
+        OpenAiWireMode::ChatCompletions => match binding {
+            MediaSourceBinding::InlineBytes(bytes) if is_image => {
+                let data_url = format!("data:{mime_type};base64,{}", base64_encode(bytes));
+                b.push_literal("{\"image_url\":{\"url\":");
+                b.push_json_string_slot(&data_url, meta)?;
+                b.push_literal("},\"type\":\"image_url\"}");
+            }
+            MediaSourceBinding::InlineBytes(bytes) => {
+                b.push_literal("{\"file\":{\"file_data\":");
+                b.push_base64_media_slot(bytes, meta)?;
+                b.push_literal(",\"filename\":\"attachment\"},\"type\":\"file\"}");
+            }
+            MediaSourceBinding::ExternalUrl(url) => {
+                b.push_literal("{\"image_url\":{\"url\":");
+                b.push_json_string_slot(url, meta)?;
+                b.push_literal("},\"type\":\"image_url\"}");
+            }
+            MediaSourceBinding::ProviderFileId(file_id) => {
+                b.push_literal("{\"file\":{\"file_id\":");
+                b.push_json_string_slot(file_id, meta)?;
+                b.push_literal("},\"type\":\"file\"}");
+            }
+        },
+        OpenAiWireMode::Responses => match binding {
+            MediaSourceBinding::InlineBytes(bytes) if is_image => {
+                let data_url = format!("data:{mime_type};base64,{}", base64_encode(bytes));
+                b.push_literal("{\"image_url\":");
+                b.push_json_string_slot(&data_url, meta)?;
+                b.push_literal(",\"type\":\"input_image\"}");
+            }
+            MediaSourceBinding::InlineBytes(bytes) => {
+                b.push_literal("{\"file_data\":");
+                b.push_base64_media_slot(bytes, meta)?;
+                b.push_literal(",\"filename\":\"attachment\",\"type\":\"input_file\"}");
+            }
+            MediaSourceBinding::ExternalUrl(url) if is_image => {
+                b.push_literal("{\"image_url\":");
+                b.push_json_string_slot(url, meta)?;
+                b.push_literal(",\"type\":\"input_image\"}");
+            }
+            MediaSourceBinding::ExternalUrl(url) => {
+                b.push_literal("{\"file_url\":");
+                b.push_json_string_slot(url, meta)?;
+                b.push_literal(",\"type\":\"input_file\"}");
+            }
+            MediaSourceBinding::ProviderFileId(file_id) => {
+                b.push_literal("{\"file_id\":");
+                b.push_json_string_slot(file_id, meta)?;
+                b.push_literal(",\"type\":\"input_file\"}");
+            }
+        },
+    }
+    Ok(())
+}
+
+fn openai_tool_result_wire_content(rendered_content: &str, is_error: bool) -> String {
+    if is_error {
+        let v = serde_json::json!({
+            "content": rendered_content,
+            "is_error": true,
+        });
+        canonicalize_json_value(&v).unwrap_or_else(|_| rendered_content.to_string())
+    } else {
+        rendered_content.to_string()
+    }
+}
+
+fn lower_openai_family(
+    layout: &L2Layout,
+    mode: OpenAiWireMode,
+    media: &MediaBindingMap,
+) -> Result<L3WireArtifact, L3Error> {
     if layout.target_model.output_headroom == 0 {
         return Err(L3Error::InvalidGenerationBudget(
             "OpenAI output_headroom must be > 0".into(),
         ));
     }
+
+    let total_output_tokens = layout
+        .target_model
+        .output_headroom
+        .checked_add(layout.target_model.thinking_budget)
+        .ok_or_else(|| {
+            L3Error::InvalidGenerationBudget("output_headroom + thinking_budget overflow".into())
+        })?;
 
     let (provider, token_field, items_field) = match mode {
         OpenAiWireMode::ChatCompletions => {
@@ -805,11 +1471,17 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
     };
 
     let mut b = WireJsonBuilder::new(provider, layout.target_model.model_id.clone());
-    b.push_literal(&format!("{{\"{token_field}\":"));
-    b.push_literal(&layout.target_model.output_headroom.to_string());
-    b.push_literal(&format!(",\"{items_field}\":["));
+    // Emit top-level keys in alphabetical order for both modes.
+    if mode == OpenAiWireMode::Responses {
+        b.push_literal("{\"input\":[");
+    } else {
+        b.push_literal(&format!("{{\"{token_field}\":"));
+        b.push_literal(&total_output_tokens.to_string());
+        b.push_literal(&format!(",\"{items_field}\":["));
+    }
 
     let mut msg_emitted = false;
+    let mut conv_item_emitted = false;
     // Zones 1-3 strictly TrustedDeterministic -> "developer" role
     let system_blocks = collect_trusted_system_blocks(layout)?;
     for blk in system_blocks {
@@ -817,6 +1489,11 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
             b.push_literal(",");
         }
         msg_emitted = true;
+        b.set_zone(if blk.zone == 3 {
+            SlotZone::FrozenFact
+        } else {
+            SlotZone::SystemPolicy
+        });
         b.push_literal("{\"content\":");
         b.push_json_string_slot(
             &blk.text,
@@ -830,71 +1507,129 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
     }
 
     // Zone 4 (untrusted / retrieved / mission / memory) -> "user" role (NEVER "developer")
+    b.set_zone(SlotZone::MissionMemory);
     for d in &layout.zone4_mission_memory {
         if msg_emitted {
             b.push_literal(",");
         }
         msg_emitted = true;
-        b.push_literal("{\"content\":");
-        b.push_json_string_slot(
-            &d.escaped_xml,
-            SlotMeta {
-                origin: d.label.provenance,
-                producer_ref: d.unit_id.clone(),
-                security_label: d.label.clone(),
-            },
-        )?;
-        b.push_literal(",\"role\":\"user\"}");
+        conv_item_emitted = true;
+        if let Some((mime, binding)) = verify_and_resolve_media(&d.atom, media)? {
+            b.push_literal("{\"content\":[");
+            push_openai_media_part(
+                &mut b,
+                mode,
+                mime,
+                binding,
+                SlotMeta {
+                    origin: d.label.provenance,
+                    producer_ref: d.unit_id.clone(),
+                    security_label: d.label.clone(),
+                },
+            )?;
+            b.push_literal("],\"role\":\"user\"}");
+        } else {
+            b.push_literal("{\"content\":");
+            b.push_json_string_slot(
+                &d.escaped_xml,
+                SlotMeta {
+                    origin: d.label.provenance,
+                    producer_ref: d.unit_id.clone(),
+                    security_label: d.label.clone(),
+                },
+            )?;
+            b.push_literal(",\"role\":\"user\"}");
+        }
     }
 
     // Zone 5 chronological entries
+    b.set_zone(SlotZone::TailHistory);
     for entry in &layout.zone5_history_and_deltas.entries {
         match entry {
             TailEntry::Turn(turn) => {
                 let mut idx = 0;
                 while idx < turn.parts.len() {
                     let part = &turn.parts[idx];
-                    if msg_emitted {
-                        b.push_literal(",");
-                    }
-                    msg_emitted = true;
-
                     match &part.role {
                         TurnPartRole::UserText => {
-                            b.push_literal("{\"content\":");
-                            b.push_json_string_slot(
-                                &part.rendered_content,
-                                SlotMeta {
-                                    origin: part.label.provenance,
-                                    producer_ref: part.part_id.clone(),
-                                    security_label: part.label.clone(),
-                                },
-                            )?;
-                            b.push_literal(",\"role\":\"user\"}");
+                            if msg_emitted {
+                                b.push_literal(",");
+                            }
+                            msg_emitted = true;
+                            conv_item_emitted = true;
+                            if let Some((mime, binding)) =
+                                verify_and_resolve_media(&part.atom, media)?
+                            {
+                                b.push_literal("{\"content\":[");
+                                push_openai_media_part(
+                                    &mut b,
+                                    mode,
+                                    mime,
+                                    binding,
+                                    SlotMeta {
+                                        origin: part.label.provenance,
+                                        producer_ref: part.part_id.clone(),
+                                        security_label: part.label.clone(),
+                                    },
+                                )?;
+                                b.push_literal("],\"role\":\"user\"}");
+                            } else {
+                                b.push_literal("{\"content\":");
+                                b.push_json_string_slot(
+                                    &part.rendered_content,
+                                    SlotMeta {
+                                        origin: part.label.provenance,
+                                        producer_ref: part.part_id.clone(),
+                                        security_label: part.label.clone(),
+                                    },
+                                )?;
+                                b.push_literal(",\"role\":\"user\"}");
+                            }
                             idx += 1;
                         }
                         TurnPartRole::AssistantText => {
-                            b.push_literal("{\"content\":");
-                            b.push_json_string_slot(
-                                &part.rendered_content,
-                                SlotMeta {
-                                    origin: part.label.provenance,
-                                    producer_ref: part.part_id.clone(),
-                                    security_label: part.label.clone(),
-                                },
-                            )?;
-                            b.push_literal(",\"role\":\"assistant\"}");
-                            idx += 1;
-                        }
-                        TurnPartRole::AssistantToolUse {
-                            call_id,
-                            tool_name,
-                            arguments,
-                        } => match mode {
-                            OpenAiWireMode::ChatCompletions => {
-                                b.push_literal("{\"role\":\"assistant\",\"tool_calls\":[");
+                            let next_non_ignored = (idx + 1..turn.parts.len()).find(|&k| {
+                                !matches!(
+                                    turn.parts[k].role,
+                                    TurnPartRole::AssistantReasoning { .. }
+                                )
+                            });
+                            if mode == OpenAiWireMode::ChatCompletions
+                                && next_non_ignored.is_some_and(|k| {
+                                    matches!(
+                                        turn.parts[k].role,
+                                        TurnPartRole::AssistantToolUse { .. }
+                                    )
+                                })
+                            {
+                                // Coalesce AssistantText + following AssistantToolUse(s) (skipping
+                                // ignored AssistantReasoning parts) into a single Chat Completions
+                                // assistant message with both `content` and `tool_calls`.
+                                if msg_emitted {
+                                    b.push_literal(",");
+                                }
+                                msg_emitted = true;
+                                conv_item_emitted = true;
+                                b.push_literal("{\"content\":");
+                                b.push_json_string_slot(
+                                    &part.rendered_content,
+                                    SlotMeta {
+                                        origin: part.label.provenance,
+                                        producer_ref: part.part_id.clone(),
+                                        security_label: part.label.clone(),
+                                    },
+                                )?;
+                                b.push_literal(",\"role\":\"assistant\",\"tool_calls\":[");
+                                idx += 1;
                                 let mut first_tc = true;
                                 while idx < turn.parts.len() {
+                                    if matches!(
+                                        turn.parts[idx].role,
+                                        TurnPartRole::AssistantReasoning { .. }
+                                    ) {
+                                        idx += 1;
+                                        continue;
+                                    }
                                     if let TurnPartRole::AssistantToolUse {
                                         call_id,
                                         tool_name,
@@ -949,47 +1684,214 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
                                     }
                                 }
                                 b.push_literal("]}");
-                            }
-                            OpenAiWireMode::Responses => {
-                                let args_json = canonicalize_json_value(arguments)
-                                    .map_err(|e| L3Error::SerializationError(e.to_string()))?;
-                                b.push_literal("{\"arguments\":");
+                            } else {
+                                if msg_emitted {
+                                    b.push_literal(",");
+                                }
+                                msg_emitted = true;
+                                conv_item_emitted = true;
+                                b.push_literal("{\"content\":");
                                 b.push_json_string_slot(
-                                    &args_json,
+                                    &part.rendered_content,
                                     SlotMeta {
                                         origin: part.label.provenance,
                                         producer_ref: part.part_id.clone(),
                                         security_label: part.label.clone(),
                                     },
                                 )?;
-                                b.push_literal(",\"call_id\":");
-                                b.push_json_string_slot(
-                                    call_id,
-                                    SlotMeta {
-                                        origin: part.label.provenance,
-                                        producer_ref: format!("{}:call_id", part.part_id),
-                                        security_label: part.label.clone(),
-                                    },
-                                )?;
-                                b.push_literal(",\"name\":");
-                                b.push_json_string_slot(
-                                    tool_name,
-                                    SlotMeta {
-                                        origin: part.label.provenance,
-                                        producer_ref: format!("{}:tool_name", part.part_id),
-                                        security_label: part.label.clone(),
-                                    },
-                                )?;
-                                b.push_literal(",\"type\":\"function_call\"}");
+                                b.push_literal(",\"role\":\"assistant\"}");
                                 idx += 1;
                             }
-                        },
-                        TurnPartRole::ToolResult { call_id, .. } => {
+                        }
+                        TurnPartRole::AssistantReasoning {
+                            provider_origin,
+                            summary_text,
+                            signature,
+                            opaque_payload,
+                            redacted,
+                        } => {
+                            if mode == OpenAiWireMode::Responses
+                                && *provider_origin == ProviderTarget::OpenAiResponses
+                                && !*redacted
+                                && (opaque_payload.is_some() || summary_text.is_some())
+                            {
+                                if msg_emitted {
+                                    b.push_literal(",");
+                                }
+                                msg_emitted = true;
+                                conv_item_emitted = true;
+                                b.push_literal("{");
+                                if let Some(enc) = opaque_payload {
+                                    b.push_literal("\"encrypted_content\":");
+                                    b.push_json_string_slot(
+                                        enc,
+                                        SlotMeta {
+                                            origin: part.label.provenance,
+                                            producer_ref: format!(
+                                                "{}:encrypted_content",
+                                                part.part_id
+                                            ),
+                                            security_label: part.label.clone(),
+                                        },
+                                    )?;
+                                    b.push_literal(",");
+                                }
+                                if let Some(rid) = signature {
+                                    b.push_literal("\"id\":");
+                                    b.push_json_string_slot(
+                                        rid,
+                                        SlotMeta {
+                                            origin: part.label.provenance,
+                                            producer_ref: format!("{}:reasoning_id", part.part_id),
+                                            security_label: part.label.clone(),
+                                        },
+                                    )?;
+                                    b.push_literal(",");
+                                }
+                                b.push_literal("\"summary\":[");
+                                if let Some(sum) = summary_text {
+                                    b.push_literal("{\"text\":");
+                                    b.push_json_string_slot(
+                                        sum,
+                                        SlotMeta {
+                                            origin: part.label.provenance,
+                                            producer_ref: part.part_id.clone(),
+                                            security_label: part.label.clone(),
+                                        },
+                                    )?;
+                                    b.push_literal(",\"type\":\"summary_text\"}");
+                                }
+                                b.push_literal("],\"type\":\"reasoning\"}");
+                            }
+                            idx += 1;
+                        }
+                        TurnPartRole::AssistantToolUse {
+                            call_id,
+                            tool_name,
+                            arguments,
+                        } => {
+                            if msg_emitted {
+                                b.push_literal(",");
+                            }
+                            msg_emitted = true;
+                            conv_item_emitted = true;
+                            match mode {
+                                OpenAiWireMode::ChatCompletions => {
+                                    b.push_literal("{\"role\":\"assistant\",\"tool_calls\":[");
+                                    let mut first_tc = true;
+                                    while idx < turn.parts.len() {
+                                        if matches!(
+                                            turn.parts[idx].role,
+                                            TurnPartRole::AssistantReasoning { .. }
+                                        ) {
+                                            idx += 1;
+                                            continue;
+                                        }
+                                        if let TurnPartRole::AssistantToolUse {
+                                            call_id,
+                                            tool_name,
+                                            arguments,
+                                        } = &turn.parts[idx].role
+                                        {
+                                            if !first_tc {
+                                                b.push_literal(",");
+                                            }
+                                            first_tc = false;
+                                            let args_json = canonicalize_json_value(arguments)
+                                                .map_err(|e| {
+                                                    L3Error::SerializationError(e.to_string())
+                                                })?;
+                                            b.push_literal("{\"function\":{\"arguments\":");
+                                            b.push_json_string_slot(
+                                                &args_json,
+                                                SlotMeta {
+                                                    origin: turn.parts[idx].label.provenance,
+                                                    producer_ref: turn.parts[idx].part_id.clone(),
+                                                    security_label: turn.parts[idx].label.clone(),
+                                                },
+                                            )?;
+                                            b.push_literal(",\"name\":");
+                                            b.push_json_string_slot(
+                                                tool_name,
+                                                SlotMeta {
+                                                    origin: turn.parts[idx].label.provenance,
+                                                    producer_ref: format!(
+                                                        "{}:tool_name",
+                                                        turn.parts[idx].part_id
+                                                    ),
+                                                    security_label: turn.parts[idx].label.clone(),
+                                                },
+                                            )?;
+                                            b.push_literal("},\"id\":");
+                                            b.push_json_string_slot(
+                                                call_id,
+                                                SlotMeta {
+                                                    origin: turn.parts[idx].label.provenance,
+                                                    producer_ref: format!(
+                                                        "{}:call_id",
+                                                        turn.parts[idx].part_id
+                                                    ),
+                                                    security_label: turn.parts[idx].label.clone(),
+                                                },
+                                            )?;
+                                            b.push_literal(",\"type\":\"function\"}");
+                                            idx += 1;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    b.push_literal("]}");
+                                }
+                                OpenAiWireMode::Responses => {
+                                    let args_json = canonicalize_json_value(arguments)
+                                        .map_err(|e| L3Error::SerializationError(e.to_string()))?;
+                                    b.push_literal("{\"arguments\":");
+                                    b.push_json_string_slot(
+                                        &args_json,
+                                        SlotMeta {
+                                            origin: part.label.provenance,
+                                            producer_ref: part.part_id.clone(),
+                                            security_label: part.label.clone(),
+                                        },
+                                    )?;
+                                    b.push_literal(",\"call_id\":");
+                                    b.push_json_string_slot(
+                                        call_id,
+                                        SlotMeta {
+                                            origin: part.label.provenance,
+                                            producer_ref: format!("{}:call_id", part.part_id),
+                                            security_label: part.label.clone(),
+                                        },
+                                    )?;
+                                    b.push_literal(",\"name\":");
+                                    b.push_json_string_slot(
+                                        tool_name,
+                                        SlotMeta {
+                                            origin: part.label.provenance,
+                                            producer_ref: format!("{}:tool_name", part.part_id),
+                                            security_label: part.label.clone(),
+                                        },
+                                    )?;
+                                    b.push_literal(",\"type\":\"function_call\"}");
+                                    idx += 1;
+                                }
+                            }
+                        }
+                        TurnPartRole::ToolResult {
+                            call_id, is_error, ..
+                        } => {
+                            if msg_emitted {
+                                b.push_literal(",");
+                            }
+                            msg_emitted = true;
+                            conv_item_emitted = true;
+                            let wire_text =
+                                openai_tool_result_wire_content(&part.rendered_content, *is_error);
                             match mode {
                                 OpenAiWireMode::ChatCompletions => {
                                     b.push_literal("{\"content\":");
                                     b.push_json_string_slot(
-                                        &part.rendered_content,
+                                        &wire_text,
                                         SlotMeta {
                                             origin: part.label.provenance,
                                             producer_ref: part.part_id.clone(),
@@ -1019,7 +1921,7 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
                                     )?;
                                     b.push_literal(",\"output\":");
                                     b.push_json_string_slot(
-                                        &part.rendered_content,
+                                        &wire_text,
                                         SlotMeta {
                                             origin: part.label.provenance,
                                             producer_ref: part.part_id.clone(),
@@ -1039,6 +1941,7 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
                     b.push_literal(",");
                 }
                 msg_emitted = true;
+                conv_item_emitted = true;
                 b.push_literal("{\"content\":");
                 b.push_json_string_slot(
                     &delta.rendered_content,
@@ -1053,7 +1956,18 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
         }
     }
 
-    b.push_literal("],\"model\":");
+    if !conv_item_emitted {
+        return Err(L3Error::EmptyConversation);
+    }
+
+    b.push_literal("]");
+    if mode == OpenAiWireMode::Responses {
+        b.push_literal(",\"max_output_tokens\":");
+        b.push_literal(&total_output_tokens.to_string());
+    }
+
+    b.set_zone(SlotZone::ModelOrInference);
+    b.push_literal(",\"model\":");
     b.push_json_string_slot(
         &layout.target_model.model_id,
         SlotMeta {
@@ -1063,13 +1977,40 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
         },
     )?;
 
+    if let Some(par) = layout.inference.parallel_tool_calls {
+        b.push_literal(if par {
+            ",\"parallel_tool_calls\":true"
+        } else {
+            ",\"parallel_tool_calls\":false"
+        });
+    }
+
     let short_tenant = &layout.zone1_tenant_header.tenant_hash
         [..16.min(layout.zone1_tenant_header.tenant_hash.len())];
-    let short_digest = &layout.frozen_prefix_digest[..16.min(layout.frozen_prefix_digest.len())];
-    let cache_key = format!(
-        "th:{}:model:{}:prefix:{}",
-        short_tenant, layout.target_model.model_id, short_digest
-    );
+    let model_hash = sha256_hex(layout.target_model.model_id.as_bytes());
+    let short_model = &model_hash[..12.min(model_hash.len())];
+    let z0_to_3_digest = match layout.inference.openai_cache_scope {
+        OpenAiCacheScope::Zones0To4 => None,
+        OpenAiCacheScope::Zones0To3Shared => {
+            let v = serde_json::json!({
+                "z0": &layout.zone0_tool_catalog,
+                "z1_hdr": &layout.zone1_tenant_header,
+                "z1_pol": &layout.zone1_tenant_policy,
+                "z2": &layout.zone2_role_playbook,
+                "z3": &layout.zone3_frozen_facts,
+            });
+            let canon = canonicalize_json_value(&v)
+                .map_err(|e| L3Error::SerializationError(e.to_string()))?;
+            Some(sha256_hex(canon.as_bytes()))
+        }
+    };
+    let prefix_source = z0_to_3_digest
+        .as_deref()
+        .unwrap_or(layout.frozen_prefix_digest.as_str());
+    let short_digest = &prefix_source[..16.min(prefix_source.len())];
+    // Guaranteed <= 51 chars (well under OpenAI's 64-character prompt_cache_key limit).
+    let cache_key = format!("th:{short_tenant}:m:{short_model}:p:{short_digest}");
+    b.set_zone(SlotZone::ModelOrInference);
     b.push_literal(",\"prompt_cache_key\":");
     b.push_json_string_slot(
         &cache_key,
@@ -1080,14 +2021,179 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
         },
     )?;
 
+    match layout.inference.openai_cache_retention {
+        OpenAiCacheRetention::Default => {}
+        OpenAiCacheRetention::InMemory => {
+            b.push_literal(",\"prompt_cache_retention\":\"in_memory\"")
+        }
+        OpenAiCacheRetention::Hours24 => b.push_literal(",\"prompt_cache_retention\":\"24h\""),
+    }
+
     if mode == OpenAiWireMode::Responses {
         if let Some(effort) = openai_responses_reasoning_effort(layout.target_model.thinking_budget)
         {
             b.push_literal(&format!(",\"reasoning\":{{\"effort\":\"{effort}\"}}"));
         }
+    } else if let Some(effort) =
+        openai_responses_reasoning_effort(layout.target_model.thinking_budget)
+    {
+        b.push_literal(&format!(",\"reasoning_effort\":\"{effort}\""));
+    }
+
+    if mode == OpenAiWireMode::ChatCompletions {
+        if let Some(rf) = &layout.inference.response_format {
+            b.push_literal(",\"response_format\":{\"json_schema\":{");
+            if let Some(desc) = &rf.description {
+                b.push_literal("\"description\":");
+                b.push_json_string_slot(
+                    desc,
+                    SlotMeta {
+                        origin: ProvenanceOrigin::TrustedDeterministic,
+                        producer_ref: "inference:response_format:description".into(),
+                        security_label: SecurityLabel::bottom(),
+                    },
+                )?;
+                b.push_literal(",");
+            }
+            b.push_literal("\"name\":");
+            b.push_json_string_slot(
+                &rf.name,
+                SlotMeta {
+                    origin: ProvenanceOrigin::TrustedDeterministic,
+                    producer_ref: "inference:response_format:name".into(),
+                    security_label: SecurityLabel::bottom(),
+                },
+            )?;
+            b.push_literal(",\"schema\":");
+            b.push_raw_json_slot(
+                &rf.schema,
+                SlotMeta {
+                    origin: ProvenanceOrigin::TrustedDeterministic,
+                    producer_ref: "inference:response_format:schema".into(),
+                    security_label: SecurityLabel::bottom(),
+                },
+            )?;
+            b.push_literal(if rf.strict {
+                ",\"strict\":true"
+            } else {
+                ",\"strict\":false"
+            });
+            b.push_literal("},\"type\":\"json_schema\"}");
+        }
+        if !layout.inference.stop_sequences.is_empty() {
+            b.push_literal(",\"stop\":[");
+            for (i, seq) in layout.inference.stop_sequences.iter().enumerate() {
+                if i > 0 {
+                    b.push_literal(",");
+                }
+                b.push_json_string_slot(
+                    seq,
+                    SlotMeta {
+                        origin: ProvenanceOrigin::TrustedDeterministic,
+                        producer_ref: format!("inference:stop:{i}"),
+                        security_label: SecurityLabel::bottom(),
+                    },
+                )?;
+            }
+            b.push_literal("]");
+        }
+    }
+
+    if mode == OpenAiWireMode::Responses {
+        b.push_literal(if layout.inference.store_response {
+            ",\"store\":true"
+        } else {
+            ",\"store\":false"
+        });
+    }
+
+    if layout.inference.stream {
+        b.push_literal(",\"stream\":true");
+    }
+
+    if let Some(temp) = layout.inference.temperature_bp {
+        b.push_literal(&format!(",\"temperature\":{}", format_bp_decimal(temp)));
+    }
+
+    if mode == OpenAiWireMode::Responses {
+        if let Some(rf) = &layout.inference.response_format {
+            b.push_literal(",\"text\":{\"format\":{");
+            if let Some(desc) = &rf.description {
+                b.push_literal("\"description\":");
+                b.push_json_string_slot(
+                    desc,
+                    SlotMeta {
+                        origin: ProvenanceOrigin::TrustedDeterministic,
+                        producer_ref: "inference:response_format:description".into(),
+                        security_label: SecurityLabel::bottom(),
+                    },
+                )?;
+                b.push_literal(",");
+            }
+            b.push_literal("\"name\":");
+            b.push_json_string_slot(
+                &rf.name,
+                SlotMeta {
+                    origin: ProvenanceOrigin::TrustedDeterministic,
+                    producer_ref: "inference:response_format:name".into(),
+                    security_label: SecurityLabel::bottom(),
+                },
+            )?;
+            b.push_literal(",\"schema\":");
+            b.push_raw_json_slot(
+                &rf.schema,
+                SlotMeta {
+                    origin: ProvenanceOrigin::TrustedDeterministic,
+                    producer_ref: "inference:response_format:schema".into(),
+                    security_label: SecurityLabel::bottom(),
+                },
+            )?;
+            b.push_literal(if rf.strict {
+                ",\"strict\":true"
+            } else {
+                ",\"strict\":false"
+            });
+            b.push_literal(",\"type\":\"json_schema\"}}");
+        }
+    }
+
+    if let Some(tc) = &layout.inference.tool_choice {
+        b.push_literal(",\"tool_choice\":");
+        match tc {
+            ToolChoice::Auto => b.push_literal("\"auto\""),
+            ToolChoice::Required => b.push_literal("\"required\""),
+            ToolChoice::None => b.push_literal("\"none\""),
+            ToolChoice::Named(name) => match mode {
+                OpenAiWireMode::ChatCompletions => {
+                    b.push_literal("{\"function\":{\"name\":");
+                    b.push_json_string_slot(
+                        name,
+                        SlotMeta {
+                            origin: ProvenanceOrigin::TrustedDeterministic,
+                            producer_ref: "inference:tool_choice".into(),
+                            security_label: SecurityLabel::bottom(),
+                        },
+                    )?;
+                    b.push_literal("},\"type\":\"function\"}");
+                }
+                OpenAiWireMode::Responses => {
+                    b.push_literal("{\"name\":");
+                    b.push_json_string_slot(
+                        name,
+                        SlotMeta {
+                            origin: ProvenanceOrigin::TrustedDeterministic,
+                            producer_ref: "inference:tool_choice".into(),
+                            security_label: SecurityLabel::bottom(),
+                        },
+                    )?;
+                    b.push_literal(",\"type\":\"function\"}");
+                }
+            },
+        }
     }
 
     if !layout.zone0_tool_catalog.is_empty() {
+        b.set_zone(SlotZone::ToolCatalog);
         let (tool_prefix, tool_suffix) = match mode {
             OpenAiWireMode::ChatCompletions => (
                 "{\"function\":{\"description\":",
@@ -1100,7 +2206,7 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
             if idx > 0 {
                 b.push_literal(",");
             }
-            let sanitized_schema = normalize_openai_tool_schema(&t.tool.input_schema);
+            let sanitized_schema = normalize_tool_schema(&t.tool.input_schema);
             b.push_literal(tool_prefix);
             b.push_json_string_slot(
                 &t.tool.description,
@@ -1135,16 +2241,74 @@ fn lower_openai_family(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3Wire
         b.push_literal("]");
     }
 
+    if let Some(top_p) = layout.inference.top_p_bp {
+        b.push_literal(&format!(",\"top_p\":{}", format_bp_decimal(top_p)));
+    }
+
     b.push_literal("}");
-    Ok(b.finish(layout.attempt_taint.clone(), 1))
+    Ok(b.finish(layout.attempt_taint.clone(), 1, layout.inference.stream))
 }
 
-fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
+fn push_gemini_media_part(
+    b: &mut WireJsonBuilder,
+    mime_type: &str,
+    binding: &MediaSourceBinding,
+    meta: SlotMeta,
+) -> Result<(), L3Error> {
+    match binding {
+        MediaSourceBinding::InlineBytes(bytes) => {
+            b.push_literal("{\"inlineData\":{\"data\":");
+            b.push_base64_media_slot(bytes, meta)?;
+            b.push_literal(",\"mimeType\":");
+            b.push_json_string_slot(
+                mime_type,
+                SlotMeta {
+                    origin: ProvenanceOrigin::TrustedDeterministic,
+                    producer_ref: "media:mime_type".into(),
+                    security_label: SecurityLabel::bottom(),
+                },
+            )?;
+            b.push_literal("}}");
+        }
+        MediaSourceBinding::ExternalUrl(uri) | MediaSourceBinding::ProviderFileId(uri) => {
+            b.push_literal("{\"fileData\":{\"fileUri\":");
+            b.push_json_string_slot(uri, meta)?;
+            b.push_literal(",\"mimeType\":");
+            b.push_json_string_slot(
+                mime_type,
+                SlotMeta {
+                    origin: ProvenanceOrigin::TrustedDeterministic,
+                    producer_ref: "media:mime_type".into(),
+                    security_label: SecurityLabel::bottom(),
+                },
+            )?;
+            b.push_literal("}}");
+        }
+    }
+    Ok(())
+}
+
+fn lower_gemini(layout: &L2Layout, media: &MediaBindingMap) -> Result<L3WireArtifact, L3Error> {
+    lower_gemini_internal(layout, media, None)
+}
+
+fn lower_gemini_internal(
+    layout: &L2Layout,
+    media: &MediaBindingMap,
+    cached_content_name: Option<&str>,
+) -> Result<L3WireArtifact, L3Error> {
     if layout.target_model.output_headroom == 0 {
         return Err(L3Error::InvalidGenerationBudget(
             "Gemini output_headroom must be > 0".into(),
         ));
     }
+    let max_output_tokens = layout
+        .target_model
+        .output_headroom
+        .checked_add(layout.target_model.thinking_budget)
+        .ok_or_else(|| {
+            L3Error::InvalidGenerationBudget("output_headroom + thinking_budget overflow".into())
+        })?;
 
     let mut b = WireJsonBuilder::new(ProviderTarget::Gemini, layout.target_model.model_id.clone());
 
@@ -1158,6 +2322,7 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 unit_id: &d.unit_id,
                 text: &d.escaped_xml,
                 label: &d.label,
+                atom: &d.atom,
             },
         );
     }
@@ -1165,11 +2330,26 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         match entry {
             TailEntry::Turn(turn) => {
                 for part in &turn.parts {
+                    if let TurnPartRole::AssistantReasoning {
+                        provider_origin,
+                        summary_text,
+                        signature,
+                        redacted,
+                        ..
+                    } = &part.role
+                    {
+                        if *provider_origin != ProviderTarget::Gemini
+                            || *redacted
+                            || (summary_text.is_none() && signature.is_none())
+                        {
+                            continue;
+                        }
+                    }
                     let role = match &part.role {
                         TurnPartRole::UserText | TurnPartRole::ToolResult { .. } => "user",
-                        TurnPartRole::AssistantText | TurnPartRole::AssistantToolUse { .. } => {
-                            "model"
-                        }
+                        TurnPartRole::AssistantText
+                        | TurnPartRole::AssistantReasoning { .. }
+                        | TurnPartRole::AssistantToolUse { .. } => "model",
                     };
                     push_grouped_part(&mut grouped_contents, role, UserOrTurnPart::TurnPart(part));
                 }
@@ -1188,38 +2368,130 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         }
     }
 
-    b.push_literal("{\"contents\":[");
+    if grouped_contents.is_empty() {
+        return Err(L3Error::EmptyConversation);
+    }
+    if let Some((first_role, _)) = grouped_contents.first() {
+        if *first_role != "user" {
+            return Err(L3Error::InvalidWireMessageOrder(
+                "Gemini contents[0].role must be 'user'".into(),
+            ));
+        }
+    }
+
+    fn flush_pending_thought_sig(
+        b: &mut WireJsonBuilder,
+        pending: &mut Option<(&str, &LoweredTurnPart)>,
+        emitted_part: &mut bool,
+    ) -> Result<(), L3Error> {
+        if let Some((sig, sig_part)) = pending.take() {
+            if *emitted_part {
+                b.push_literal(",");
+            }
+            *emitted_part = true;
+            b.set_zone(SlotZone::TailHistory);
+            b.push_literal("{\"text\":\"\",\"thought\":true,\"thoughtSignature\":");
+            b.push_json_string_slot(
+                sig,
+                SlotMeta {
+                    origin: sig_part.label.provenance,
+                    producer_ref: format!("{}:thought_signature", sig_part.part_id),
+                    security_label: sig_part.label.clone(),
+                },
+            )?;
+            b.push_literal("}");
+        }
+        Ok(())
+    }
+
+    b.push_literal("{");
+    if let Some(cc_name) = cached_content_name {
+        b.set_zone(SlotZone::ModelOrInference);
+        b.push_literal("\"cachedContent\":");
+        b.push_json_string_slot(
+            cc_name,
+            SlotMeta {
+                origin: ProvenanceOrigin::TrustedDeterministic,
+                producer_ref: "gemini:cached_content".into(),
+                security_label: SecurityLabel::bottom(),
+            },
+        )?;
+        b.push_literal(",");
+    }
+
+    b.push_literal("\"contents\":[");
     for (c_idx, (role, parts)) in grouped_contents.iter().enumerate() {
         if c_idx > 0 {
             b.push_literal(",");
         }
         b.push_literal("{\"parts\":[");
-        for (p_idx, item) in parts.iter().enumerate() {
-            if p_idx > 0 {
+        let mut pending_thought_sig: Option<(&str, &LoweredTurnPart)> = None;
+        let mut emitted_part = false;
+        for item in parts {
+            if let UserOrTurnPart::TurnPart(part) = item {
+                if let TurnPartRole::AssistantReasoning {
+                    summary_text: None,
+                    signature: Some(sig),
+                    ..
+                } = &part.role
+                {
+                    flush_pending_thought_sig(&mut b, &mut pending_thought_sig, &mut emitted_part)?;
+                    pending_thought_sig = Some((sig.as_str(), part));
+                    continue;
+                }
+            }
+            let will_attach_sig = matches!(
+                item,
+                UserOrTurnPart::TurnPart(part)
+                    if matches!(part.role, TurnPartRole::AssistantToolUse { .. })
+                        || (matches!(part.role, TurnPartRole::UserText | TurnPartRole::AssistantText)
+                            && verify_and_resolve_media(&part.atom, media)?.is_none())
+            );
+            if !will_attach_sig {
+                flush_pending_thought_sig(&mut b, &mut pending_thought_sig, &mut emitted_part)?;
+            }
+            if emitted_part {
                 b.push_literal(",");
             }
+            emitted_part = true;
             match item {
                 UserOrTurnPart::Zone4Data {
                     unit_id,
                     text,
                     label,
+                    atom,
                 } => {
-                    b.push_literal("{\"text\":");
-                    b.push_json_string_slot(
-                        text,
-                        SlotMeta {
-                            origin: label.provenance,
-                            producer_ref: (*unit_id).to_string(),
-                            security_label: (*label).clone(),
-                        },
-                    )?;
-                    b.push_literal("}");
+                    b.set_zone(SlotZone::MissionMemory);
+                    if let Some((mime, binding)) = verify_and_resolve_media(atom, media)? {
+                        push_gemini_media_part(
+                            &mut b,
+                            mime,
+                            binding,
+                            SlotMeta {
+                                origin: label.provenance,
+                                producer_ref: (*unit_id).to_string(),
+                                security_label: (*label).clone(),
+                            },
+                        )?;
+                    } else {
+                        b.push_literal("{\"text\":");
+                        b.push_json_string_slot(
+                            text,
+                            SlotMeta {
+                                origin: label.provenance,
+                                producer_ref: (*unit_id).to_string(),
+                                security_label: (*label).clone(),
+                            },
+                        )?;
+                        b.push_literal("}");
+                    }
                 }
                 UserOrTurnPart::Delta {
                     delta_id,
                     text,
                     label,
                 } => {
+                    b.set_zone(SlotZone::TailHistory);
                     b.push_literal("{\"text\":");
                     b.push_json_string_slot(
                         text,
@@ -1231,75 +2503,174 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                     )?;
                     b.push_literal("}");
                 }
-                UserOrTurnPart::TurnPart(part) => match &part.role {
-                    TurnPartRole::UserText | TurnPartRole::AssistantText => {
-                        b.push_literal("{\"text\":");
-                        b.push_json_string_slot(
-                            &part.rendered_content,
-                            SlotMeta {
-                                origin: part.label.provenance,
-                                producer_ref: part.part_id.clone(),
-                                security_label: part.label.clone(),
-                            },
-                        )?;
-                        b.push_literal("}");
-                    }
-                    TurnPartRole::AssistantToolUse {
-                        tool_name,
-                        arguments,
-                        ..
-                    } => {
-                        b.push_literal("{\"functionCall\":{\"args\":");
-                        b.push_raw_json_slot(
+                UserOrTurnPart::TurnPart(part) => {
+                    b.set_zone(SlotZone::TailHistory);
+                    match &part.role {
+                        TurnPartRole::UserText | TurnPartRole::AssistantText => {
+                            if let Some((mime, binding)) =
+                                verify_and_resolve_media(&part.atom, media)?
+                            {
+                                push_gemini_media_part(
+                                    &mut b,
+                                    mime,
+                                    binding,
+                                    SlotMeta {
+                                        origin: part.label.provenance,
+                                        producer_ref: part.part_id.clone(),
+                                        security_label: part.label.clone(),
+                                    },
+                                )?;
+                            } else {
+                                b.push_literal("{\"text\":");
+                                b.push_json_string_slot(
+                                    &part.rendered_content,
+                                    SlotMeta {
+                                        origin: part.label.provenance,
+                                        producer_ref: part.part_id.clone(),
+                                        security_label: part.label.clone(),
+                                    },
+                                )?;
+                                if let Some((sig, sig_part)) = pending_thought_sig.take() {
+                                    b.push_literal(",\"thoughtSignature\":");
+                                    b.push_json_string_slot(
+                                        sig,
+                                        SlotMeta {
+                                            origin: sig_part.label.provenance,
+                                            producer_ref: format!(
+                                                "{}:thought_signature",
+                                                sig_part.part_id
+                                            ),
+                                            security_label: sig_part.label.clone(),
+                                        },
+                                    )?;
+                                }
+                                b.push_literal("}");
+                            }
+                        }
+                        TurnPartRole::AssistantReasoning {
+                            summary_text,
+                            signature,
+                            ..
+                        } => {
+                            b.push_literal("{\"text\":");
+                            b.push_json_string_slot(
+                                summary_text.as_deref().unwrap_or_default(),
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: part.part_id.clone(),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            b.push_literal(",\"thought\":true");
+                            if let Some(sig) = signature {
+                                b.push_literal(",\"thoughtSignature\":");
+                                b.push_json_string_slot(
+                                    sig,
+                                    SlotMeta {
+                                        origin: part.label.provenance,
+                                        producer_ref: format!("{}:thought_signature", part.part_id),
+                                        security_label: part.label.clone(),
+                                    },
+                                )?;
+                            }
+                            b.push_literal("}");
+                        }
+                        TurnPartRole::AssistantToolUse {
+                            call_id,
+                            tool_name,
                             arguments,
-                            SlotMeta {
-                                origin: part.label.provenance,
-                                producer_ref: part.part_id.clone(),
-                                security_label: part.label.clone(),
-                            },
-                        )?;
-                        b.push_literal(",\"name\":");
-                        b.push_json_string_slot(
+                        } => {
+                            b.push_literal("{\"functionCall\":{\"args\":");
+                            b.push_raw_json_slot(
+                                arguments,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: part.part_id.clone(),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            b.push_literal(",\"id\":");
+                            b.push_json_string_slot(
+                                call_id,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: format!("{}:call_id", part.part_id),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            b.push_literal(",\"name\":");
+                            b.push_json_string_slot(
+                                tool_name,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: format!("{}:tool_name", part.part_id),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            b.push_literal("}");
+                            if let Some((sig, sig_part)) = pending_thought_sig.take() {
+                                b.push_literal(",\"thoughtSignature\":");
+                                b.push_json_string_slot(
+                                    sig,
+                                    SlotMeta {
+                                        origin: sig_part.label.provenance,
+                                        producer_ref: format!(
+                                            "{}:thought_signature",
+                                            sig_part.part_id
+                                        ),
+                                        security_label: sig_part.label.clone(),
+                                    },
+                                )?;
+                            }
+                            b.push_literal("}");
+                        }
+                        TurnPartRole::ToolResult {
+                            call_id,
                             tool_name,
-                            SlotMeta {
-                                origin: part.label.provenance,
-                                producer_ref: format!("{}:tool_name", part.part_id),
-                                security_label: part.label.clone(),
-                            },
-                        )?;
-                        b.push_literal("}}");
+                            is_error,
+                        } => {
+                            b.push_literal("{\"functionResponse\":{\"id\":");
+                            b.push_json_string_slot(
+                                call_id,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: format!("{}:tool_use_id", part.part_id),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            b.push_literal(",\"name\":");
+                            b.push_json_string_slot(
+                                tool_name,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: format!("{}:tool_name", part.part_id),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            b.push_literal(",\"response\":{\"content\":");
+                            b.push_json_string_slot(
+                                &part.rendered_content,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: part.part_id.clone(),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            b.push_literal(",\"is_error\":");
+                            b.push_literal(if *is_error { "true" } else { "false" });
+                            b.push_literal("}}}");
+                        }
                     }
-                    TurnPartRole::ToolResult {
-                        tool_name,
-                        is_error,
-                        ..
-                    } => {
-                        b.push_literal("{\"functionResponse\":{\"name\":");
-                        b.push_json_string_slot(
-                            tool_name,
-                            SlotMeta {
-                                origin: part.label.provenance,
-                                producer_ref: format!("{}:tool_name", part.part_id),
-                                security_label: part.label.clone(),
-                            },
-                        )?;
-                        b.push_literal(",\"response\":{\"content\":");
-                        b.push_json_string_slot(
-                            &part.rendered_content,
-                            SlotMeta {
-                                origin: part.label.provenance,
-                                producer_ref: part.part_id.clone(),
-                                security_label: part.label.clone(),
-                            },
-                        )?;
-                        b.push_literal(",\"is_error\":");
-                        b.push_literal(if *is_error { "true" } else { "false" });
-                        b.push_literal("}}}");
-                    }
-                },
+                }
             }
         }
+        flush_pending_thought_sig(&mut b, &mut pending_thought_sig, &mut emitted_part)?;
         b.push_literal("],\"role\":");
+        b.set_zone(if c_idx == 0 && !layout.zone4_mission_memory.is_empty() {
+            SlotZone::MissionMemory
+        } else {
+            SlotZone::TailHistory
+        });
         b.push_json_string_slot(
             role,
             SlotMeta {
@@ -1312,35 +2683,102 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     }
     b.push_literal("]");
 
+    b.set_zone(SlotZone::ModelOrInference);
     b.push_literal(",\"generationConfig\":{\"maxOutputTokens\":");
-    b.push_literal(&layout.target_model.output_headroom.to_string());
+    b.push_literal(&max_output_tokens.to_string());
+    if let Some(rf) = &layout.inference.response_format {
+        b.push_literal(",\"responseJsonSchema\":");
+        b.push_raw_json_slot(
+            &rf.schema,
+            SlotMeta {
+                origin: ProvenanceOrigin::TrustedDeterministic,
+                producer_ref: "inference:response_format:schema".into(),
+                security_label: SecurityLabel::bottom(),
+            },
+        )?;
+        b.push_literal(",\"responseMimeType\":\"application/json\"");
+    }
+    if !layout.inference.stop_sequences.is_empty() {
+        b.push_literal(",\"stopSequences\":[");
+        for (i, seq) in layout.inference.stop_sequences.iter().enumerate() {
+            if i > 0 {
+                b.push_literal(",");
+            }
+            b.push_json_string_slot(
+                seq,
+                SlotMeta {
+                    origin: ProvenanceOrigin::TrustedDeterministic,
+                    producer_ref: format!("inference:stop:{i}"),
+                    security_label: SecurityLabel::bottom(),
+                },
+            )?;
+        }
+        b.push_literal("]");
+    }
+    if let Some(temp) = layout.inference.temperature_bp {
+        b.push_literal(&format!(",\"temperature\":{}", format_bp_decimal(temp)));
+    }
     if layout.target_model.thinking_budget > 0 {
         b.push_literal(",\"thinkingConfig\":{\"thinkingBudget\":");
         b.push_literal(&layout.target_model.thinking_budget.to_string());
         b.push_literal("}");
     }
+    if let Some(top_p) = layout.inference.top_p_bp {
+        b.push_literal(&format!(",\"topP\":{}", format_bp_decimal(top_p)));
+    }
     b.push_literal("}");
 
-    let system_blocks = collect_trusted_system_blocks(layout)?;
-    b.push_literal(",\"systemInstruction\":{\"parts\":[");
-    for (idx, blk) in system_blocks.iter().enumerate() {
-        if idx > 0 {
-            b.push_literal(",");
+    if cached_content_name.is_none() {
+        let system_blocks = collect_trusted_system_blocks(layout)?;
+        b.push_literal(",\"systemInstruction\":{\"parts\":[");
+        for (idx, blk) in system_blocks.iter().enumerate() {
+            if idx > 0 {
+                b.push_literal(",");
+            }
+            b.set_zone(if blk.zone == 3 {
+                SlotZone::FrozenFact
+            } else {
+                SlotZone::SystemPolicy
+            });
+            b.push_literal("{\"text\":");
+            b.push_json_string_slot(
+                &blk.text,
+                SlotMeta {
+                    origin: blk.origin,
+                    producer_ref: blk.producer_ref.clone(),
+                    security_label: blk.label.clone(),
+                },
+            )?;
+            b.push_literal("}");
         }
-        b.push_literal("{\"text\":");
-        b.push_json_string_slot(
-            &blk.text,
-            SlotMeta {
-                origin: blk.origin,
-                producer_ref: blk.producer_ref.clone(),
-                security_label: blk.label.clone(),
-            },
-        )?;
-        b.push_literal("}");
+        b.push_literal("]}");
     }
-    b.push_literal("]}");
 
-    if !layout.zone0_tool_catalog.is_empty() {
+    if let Some(tc) = &layout.inference.tool_choice {
+        b.set_zone(SlotZone::ModelOrInference);
+        b.push_literal(",\"toolConfig\":{\"functionCallingConfig\":{");
+        match tc {
+            ToolChoice::Auto => b.push_literal("\"mode\":\"AUTO\""),
+            ToolChoice::Required => b.push_literal("\"mode\":\"ANY\""),
+            ToolChoice::None => b.push_literal("\"mode\":\"NONE\""),
+            ToolChoice::Named(name) => {
+                b.push_literal("\"allowedFunctionNames\":[");
+                b.push_json_string_slot(
+                    name,
+                    SlotMeta {
+                        origin: ProvenanceOrigin::TrustedDeterministic,
+                        producer_ref: "inference:tool_choice".into(),
+                        security_label: SecurityLabel::bottom(),
+                    },
+                )?;
+                b.push_literal("],\"mode\":\"ANY\"");
+            }
+        }
+        b.push_literal("}}");
+    }
+
+    if cached_content_name.is_none() && !layout.zone0_tool_catalog.is_empty() {
+        b.set_zone(SlotZone::ToolCatalog);
         b.push_literal(",\"tools\":[{\"functionDeclarations\":[");
         for (idx, t) in layout.zone0_tool_catalog.iter().enumerate() {
             if idx > 0 {
@@ -1364,8 +2802,8 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                     security_label: t.label.clone(),
                 },
             )?;
-            b.push_literal(",\"parameters\":");
-            let sanitized_schema = strip_cache_control_from_schema(&t.tool.input_schema);
+            b.push_literal(",\"parametersJsonSchema\":");
+            let sanitized_schema = normalize_tool_schema(&t.tool.input_schema);
             b.push_raw_json_slot(
                 &sanitized_schema,
                 SlotMeta {
@@ -1380,7 +2818,120 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     }
 
     b.push_literal("}");
-    Ok(b.finish(layout.attempt_taint.clone(), 0))
+    Ok(b.finish(
+        layout.attempt_taint.clone(),
+        usize::from(cached_content_name.is_some()),
+        layout.inference.stream,
+    ))
+}
+
+/// Lowers `L2Layout` into a Gemini explicit-caching split pair:
+/// - `create_cached_content`: `cachedContents` payload holding Zones 0-3 (`systemInstruction` + `tools`).
+/// - `generate_content_suffix`: `GenerateContent` payload referencing `cachedContent` and carrying Zones 4-5.
+///
+/// Both artifacts retain byte-exact invertible `EnvelopeTemplate`s.
+pub fn compile_l2_to_gemini_cached_split(
+    layout: &L2Layout,
+    cached_content_name: &str,
+    ttl_seconds: Option<u32>,
+) -> Result<GeminiCachedSplitArtifact, L3Error> {
+    if layout.target_model.provider != ProviderTarget::Gemini {
+        return Err(L3Error::ValidationFailed(
+            "compile_l2_to_gemini_cached_split requires ProviderTarget::Gemini".into(),
+        ));
+    }
+    if layout.zone4_mission_memory.is_empty() && layout.zone5_history_and_deltas.entries.is_empty()
+    {
+        return Err(L3Error::EmptyConversation);
+    }
+    let media = MediaBindingMap::new();
+    let system_blocks = collect_trusted_system_blocks(layout)?;
+    let mut b = WireJsonBuilder::new(ProviderTarget::Gemini, layout.target_model.model_id.clone());
+    b.set_zone(SlotZone::ModelOrInference);
+    b.push_literal("{\"model\":");
+    b.push_json_string_slot(
+        &layout.target_model.model_id,
+        SlotMeta {
+            origin: ProvenanceOrigin::TrustedDeterministic,
+            producer_ref: "target_model:model_id".into(),
+            security_label: SecurityLabel::bottom(),
+        },
+    )?;
+    b.push_literal(",\"systemInstruction\":{\"parts\":[");
+    for (idx, blk) in system_blocks.iter().enumerate() {
+        if idx > 0 {
+            b.push_literal(",");
+        }
+        b.set_zone(if blk.zone == 3 {
+            SlotZone::FrozenFact
+        } else {
+            SlotZone::SystemPolicy
+        });
+        b.push_literal("{\"text\":");
+        b.push_json_string_slot(
+            &blk.text,
+            SlotMeta {
+                origin: blk.origin,
+                producer_ref: blk.producer_ref.clone(),
+                security_label: blk.label.clone(),
+            },
+        )?;
+        b.push_literal("}");
+    }
+    b.push_literal("]}");
+    if !layout.zone0_tool_catalog.is_empty() {
+        b.set_zone(SlotZone::ToolCatalog);
+        b.push_literal(",\"tools\":[{\"functionDeclarations\":[");
+        for (idx, t) in layout.zone0_tool_catalog.iter().enumerate() {
+            if idx > 0 {
+                b.push_literal(",");
+            }
+            b.push_literal("{\"description\":");
+            b.push_json_string_slot(
+                &t.tool.description,
+                SlotMeta {
+                    origin: t.label.provenance,
+                    producer_ref: format!("{}:description", t.unit_id),
+                    security_label: t.label.clone(),
+                },
+            )?;
+            b.push_literal(",\"name\":");
+            b.push_json_string_slot(
+                &t.tool.name,
+                SlotMeta {
+                    origin: t.label.provenance,
+                    producer_ref: format!("{}:name", t.unit_id),
+                    security_label: t.label.clone(),
+                },
+            )?;
+            b.push_literal(",\"parametersJsonSchema\":");
+            let sanitized = normalize_tool_schema(&t.tool.input_schema);
+            b.push_raw_json_slot(
+                &sanitized,
+                SlotMeta {
+                    origin: t.label.provenance,
+                    producer_ref: format!("{}:schema", t.unit_id),
+                    security_label: t.label.clone(),
+                },
+            )?;
+            b.push_literal("}");
+        }
+        b.push_literal("]}]");
+    }
+    if let Some(secs) = ttl_seconds {
+        b.push_literal(&format!(",\"ttl\":\"{secs}s\""));
+    }
+    b.push_literal("}");
+
+    let create_cached_content = b.finish(SecurityLabel::bottom(), 1, false);
+    let cached_prefix_digest = create_cached_content.whole_request_digest.clone();
+    let generate_content_suffix = lower_gemini_internal(layout, &media, Some(cached_content_name))?;
+
+    Ok(GeminiCachedSplitArtifact {
+        create_cached_content,
+        generate_content_suffix,
+        cached_prefix_digest,
+    })
 }
 
 /// Pure invertible wire materializer shared between Compiler, Model Gateway, and Verifier.
@@ -1391,7 +2942,7 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
 ///
 /// ```rust
 /// use ctx_ir::l0::{sha256_hex, ProvenanceOrigin, ProviderTarget, SecurityLabel};
-/// use ctx_ir::l3::{lift_envelope, materialize, EnvelopeSlot, EnvelopeTemplate, SlotEncoding};
+/// use ctx_ir::l3::{lift_envelope, materialize, EnvelopeSlot, EnvelopeTemplate, SlotEncoding, SlotZone};
 ///
 /// let payload = b"hello world";
 /// let env = EnvelopeTemplate {
@@ -1406,6 +2957,7 @@ fn lower_gemini(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
 ///         content_key_ids: vec![],
 ///         security_label: SecurityLabel::bottom(),
 ///         expected_decoded_digest: sha256_hex(payload),
+///         zone: SlotZone::TailHistory,
 ///     }],
 /// };
 ///
@@ -1467,6 +3019,12 @@ pub fn materialize(
                         detail: e.to_string(),
                     })?;
                 out.extend_from_slice(raw);
+            }
+            SlotEncoding::Base64Media => {
+                let b64 = base64_encode(raw);
+                let encoded = serde_json::to_vec(&b64)
+                    .map_err(|e| L3Error::SerializationError(e.to_string()))?;
+                out.extend_from_slice(&encoded);
             }
         }
         out.extend_from_slice(&envelope.chunks[idx + 1]);
@@ -1575,6 +3133,19 @@ pub fn lift_envelope(
                     }
                 }
             }
+            SlotEncoding::Base64Media => {
+                let token_len = scan_json_string_token_len(&wire_body[cursor..])?;
+                let token_slice = &wire_body[cursor..cursor + token_len];
+                let b64_str: String = serde_json::from_slice(token_slice).map_err(|e| {
+                    L3Error::InvalidJsonSegment {
+                        slot_index: idx,
+                        detail: e.to_string(),
+                    }
+                })?;
+                let raw_media = base64_decode(&b64_str)
+                    .map_err(|_| L3Error::InvalidBase64Segment { slot_index: idx })?;
+                (cursor + token_len, raw_media)
+            }
         };
 
         let decoded_digest = sha256_hex(&decoded);
@@ -1605,6 +3176,7 @@ pub fn lift_envelope(
             decoded_digest,
             wire_start,
             wire_end,
+            zone: slot.zone,
         });
         decoded_segments.push(decoded);
     }
@@ -1846,6 +3418,24 @@ fn validate_provider_json(
                     "OpenAI Responses payload missing `max_output_tokens`".into(),
                 ));
             }
+            if provider == ProviderTarget::OpenAI && !obj.contains_key("max_completion_tokens") {
+                return Err(L3Error::ValidationFailed(
+                    "OpenAI Chat Completions payload missing `max_completion_tokens`".into(),
+                ));
+            }
+            if let Some(key) = obj.get("prompt_cache_key").and_then(|v| v.as_str()) {
+                if key.len() > 64 {
+                    return Err(L3Error::ValidationFailed(format!(
+                        "OpenAI prompt_cache_key length ({}) exceeds 64-character limit",
+                        key.len()
+                    )));
+                }
+            }
+            if reported_breakpoints != 1 {
+                return Err(L3Error::ValidationFailed(format!(
+                    "OpenAI cache_breakpoints_used ({reported_breakpoints}) must be 1"
+                )));
+            }
             if obj
                 .get(items_key)
                 .and_then(|v| v.as_array())
@@ -1899,20 +3489,60 @@ fn validate_provider_json(
             }
         }
         ProviderTarget::Gemini => {
-            if !obj.contains_key("systemInstruction")
-                || !obj.contains_key("contents")
-                || !obj.contains_key("generationConfig")
-            {
-                return Err(L3Error::ValidationFailed(
-                    "Gemini GenerateContent payload missing required top-level fields".into(),
-                ));
+            let has_cache_ref = obj.contains_key("cachedContent");
+            let is_create_cache = obj.contains_key("model")
+                && obj.contains_key("systemInstruction")
+                && !obj.contains_key("contents")
+                && !obj.contains_key("generationConfig");
+            if is_create_cache {
+                if reported_breakpoints != 1 {
+                    return Err(L3Error::ValidationFailed(format!(
+                        "Gemini create_cached_content cache_breakpoints_used ({reported_breakpoints}) != 1"
+                    )));
+                }
+            } else {
+                if !has_cache_ref && !obj.contains_key("systemInstruction") {
+                    return Err(L3Error::ValidationFailed(
+                        "Gemini GenerateContent payload missing `systemInstruction` or `cachedContent`"
+                            .into(),
+                    ));
+                }
+                if !obj.contains_key("contents") || !obj.contains_key("generationConfig") {
+                    return Err(L3Error::ValidationFailed(
+                        "Gemini GenerateContent payload missing required top-level fields".into(),
+                    ));
+                }
+                if obj
+                    .get("contents")
+                    .and_then(|v| v.as_array())
+                    .map_or(true, Vec::is_empty)
+                {
+                    return Err(L3Error::EmptyConversation);
+                }
+                let expected_bp = usize::from(has_cache_ref);
+                if reported_breakpoints != expected_bp {
+                    return Err(L3Error::ValidationFailed(format!(
+                        "Gemini cache_breakpoints_used ({reported_breakpoints}) != expected ({expected_bp})"
+                    )));
+                }
             }
-            if obj
-                .get("contents")
-                .and_then(|v| v.as_array())
-                .map_or(true, Vec::is_empty)
-            {
-                return Err(L3Error::EmptyConversation);
+            if let Some(serde_json::Value::Array(tools)) = obj.get("tools") {
+                for group in tools {
+                    if let Some(serde_json::Value::Array(decls)) = group.get("functionDeclarations")
+                    {
+                        for decl in decls {
+                            if !decl
+                                .get("parametersJsonSchema")
+                                .or_else(|| decl.get("parameters"))
+                                .is_some_and(serde_json::Value::is_object)
+                            {
+                                return Err(L3Error::ValidationFailed(
+                                    "Gemini functionDeclaration missing object schema".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1923,10 +3553,10 @@ fn validate_provider_json(
 mod tests {
     use super::*;
     use crate::l0::{
-        AttemptPolicy, AuthorityTier, ConsumerProfile, ContentAtom, DisclosureScope,
-        EncryptionScope, FactBlock, FactStatus, L0ContextInput, OptionalZone, PriorityTier,
-        RequiredReason, Retention, RiskTier, SourceUnit, TargetModelSpec, ToolDefinition,
-        TurnGroup, TurnPartNode,
+        AttemptPolicy, AuthorityTier, BudgetWeights, ConsumerProfile, ContentAtom, DisclosureScope,
+        EncryptionScope, FactBlock, FactStatus, InferenceConfig, L0ContextInput, OptionalZone,
+        PriorityTier, RequiredReason, Retention, RiskTier, SourceUnit, TargetModelSpec,
+        ToolDefinition, ToolSideEffect, TurnGroup, TurnPartNode,
     };
     use crate::l1::{compile_l0_to_l1, FramingAwareOracle};
     use crate::l2::compile_l1_to_l2;
@@ -1960,6 +3590,8 @@ mod tests {
                 hired_delegation: false,
             },
             state_revision: 7,
+            inference: InferenceConfig::default(),
+            budget_weights: BudgetWeights::default(),
             units: vec![
                 SourceUnit {
                     id: "tool-lookup".into(),
@@ -1983,6 +3615,7 @@ mod tests {
                             "additionalProperties": false
                         }),
                         strict: true,
+                        side_effect: ToolSideEffect::ReadOnly,
                     }),
                 },
                 SourceUnit {
@@ -2362,7 +3995,7 @@ mod tests {
 
         let parsed: serde_json::Value = serde_json::from_slice(&l3_a.wire_body).unwrap();
         assert_eq!(parsed["model"], "gpt-6.2-sol");
-        assert_eq!(parsed["max_output_tokens"], 4096);
+        assert_eq!(parsed["max_output_tokens"], 5120);
         assert_eq!(parsed["reasoning"]["effort"], "low");
         assert!(parsed.get("messages").is_none());
         assert!(parsed.get("max_completion_tokens").is_none());

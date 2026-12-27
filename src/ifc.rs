@@ -1,8 +1,9 @@
 //! Finite product information-flow control (IFC) lattice and total policy evaluator.
 
 use crate::l0::{
-    canonicalize_json_value, sha256_hex, AttemptPolicy, Caveat, ContentAtom, DisclosureScope,
-    FactBlock, ProvenanceOrigin, Retention, SecurityLabel,
+    canonicalize_json_value, sha256_hex, AttemptPolicy, Caveat, ConsumerProfile, ContentAtom,
+    DisclosureScope, FactBlock, ProvenanceOrigin, Retention, RiskTier, SecurityLabel,
+    ToolSideEffect,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -66,6 +67,7 @@ pub enum OmissionReason {
     CaveatRefused,
     ConfidentialDelegationBlocked,
     UntrustedToolBlocked,
+    ConsumerProfileBlocked,
     BudgetExceeded,
     CompactionPruned,
 }
@@ -78,12 +80,24 @@ pub enum IfcRefusalReason {
     MaxDisclosureExceeded,
     HiredDelegationConfidential,
     UntrustedToolDefinition,
+    ConsumerProfileToolBlocked,
+    LethalTrifectaBlocked,
 }
 
 /// Reason an admitted atom had free text, arbitrary JSON strings, or raw media stripped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RedactionReason {
     IrreversibleWebTaint,
+    CriticalRiskUntrustedTaint,
+}
+
+impl RedactionReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IrreversibleWebTaint => "irreversible_web_taint",
+            Self::CriticalRiskUntrustedTaint => "critical_risk_untrusted_taint",
+        }
+    }
 }
 
 /// Total output of evaluating one unit against the finite IFC product lattice.
@@ -139,6 +153,27 @@ pub fn evaluate_ifc(
     label: &SecurityLabel,
     atom_class: AtomClass,
     retention: RetentionClass,
+) -> IfcDecision {
+    evaluate_ifc_with_context(
+        policy,
+        label,
+        atom_class,
+        retention,
+        &ConsumerProfile::AgentExecution,
+        ToolSideEffect::ReadOnly,
+    )
+}
+
+/// Context-aware finite-lattice IFC evaluator enforcing caveats, delegation, tool provenance,
+/// `ConsumerProfile` tool restrictions, `JudgeEvaluation` blind-eval enforcement, and
+/// `RiskTier::Critical` untrusted taint redaction.
+pub fn evaluate_ifc_with_context(
+    policy: &AttemptPolicy,
+    label: &SecurityLabel,
+    atom_class: AtomClass,
+    retention: RetentionClass,
+    consumer: &ConsumerProfile,
+    tool_side_effect: ToolSideEffect,
 ) -> IfcDecision {
     // 1. NoExternalContent caveat
     if policy
@@ -204,12 +239,47 @@ pub fn evaluate_ifc(
         };
     }
 
-    let elide_standing = policy.blind_evaluation && atom_class == AtomClass::FactBlock;
+    // 6. ConsumerProfile tool gating
+    if atom_class == AtomClass::ToolDefinition {
+        let blocked_by_consumer = match consumer {
+            ConsumerProfile::AgentExecution => false,
+            ConsumerProfile::DiscoveryOnly => tool_side_effect != ToolSideEffect::ReadOnly,
+            ConsumerProfile::JudgeEvaluation => true,
+            ConsumerProfile::SubagentFork {
+                allow_narrowed_tools,
+            } => !*allow_narrowed_tools,
+        };
+        if blocked_by_consumer {
+            return match retention {
+                RetentionClass::Required => {
+                    IfcDecision::RefuseRequired(IfcRefusalReason::ConsumerProfileToolBlocked)
+                }
+                RetentionClass::Optional => {
+                    IfcDecision::Omit(OmissionReason::ConsumerProfileBlocked)
+                }
+            };
+        }
+    }
 
-    // 6. Irreversible action vs. ExternalWeb taint: strip ALL untrusted prose/strings/media
+    let force_blind = matches!(consumer, ConsumerProfile::JudgeEvaluation);
+    let elide_standing =
+        (policy.blind_evaluation || force_blind) && atom_class == AtomClass::FactBlock;
+
+    // 7. Irreversible action vs. ExternalWeb taint: strip ALL untrusted prose/strings/media
     if policy.irreversible_actions && label.provenance == ProvenanceOrigin::ExternalWeb {
         return IfcDecision::AdmitRedactedProjection {
             reason: RedactionReason::IrreversibleWebTaint,
+            elide_standing,
+        };
+    }
+
+    // 8. Critical risk + irreversible action also redacts ToolSupplied untrusted payloads
+    if policy.irreversible_actions
+        && policy.risk_level == RiskTier::Critical
+        && label.provenance == ProvenanceOrigin::ToolSupplied
+    {
+        return IfcDecision::AdmitRedactedProjection {
+            reason: RedactionReason::CriticalRiskUntrustedTaint,
             elide_standing,
         };
     }
@@ -233,7 +303,15 @@ pub fn sanitize_display_name(raw: &str) -> String {
     }
 }
 
-/// Summarizes JSON structural shape without preserving any untrusted string values.
+fn sanitize_hex_or_label(raw: &str) -> String {
+    if raw.len() <= 128 && raw.bytes().all(|b| b.is_ascii_hexdigit()) && !raw.is_empty() {
+        raw.to_ascii_lowercase()
+    } else {
+        sanitize_display_name(raw)
+    }
+}
+
+/// Summarizes JSON structural shape without preserving any untrusted string values or object keys.
 fn summarize_json_shape(val: &serde_json::Value, depth: u8) -> serde_json::Value {
     if depth >= 3 {
         return json!("nested");
@@ -243,14 +321,46 @@ fn summarize_json_shape(val: &serde_json::Value, depth: u8) -> serde_json::Value
         serde_json::Value::Bool(_) => json!("bool"),
         serde_json::Value::Number(_) => json!("number"),
         serde_json::Value::String(s) => json!(format!("string(len={})", s.len())),
-        serde_json::Value::Array(arr) => json!({ "array_len": arr.len() }),
+        serde_json::Value::Array(arr) => {
+            let elem_shapes: Vec<serde_json::Value> = arr
+                .iter()
+                .take(4)
+                .map(|item| summarize_json_shape(item, depth + 1))
+                .collect();
+            json!({ "array_len": arr.len(), "sample_shapes": elem_shapes })
+        }
         serde_json::Value::Object(map) => {
-            let mut keys: Vec<String> = map.keys().map(|k| sanitize_display_name(k)).collect();
-            keys.sort();
-            keys.truncate(16);
-            json!({ "object_keys": keys, "field_count": map.len() })
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            entries.truncate(16);
+            let mut value_shapes: Vec<serde_json::Value> = entries
+                .into_iter()
+                .map(|(_, v)| summarize_json_shape(v, depth + 1))
+                .collect();
+            value_shapes.sort_by_key(|v| canonicalize_json_value(v).unwrap_or_default());
+            json!({ "field_count": map.len(), "value_shapes": value_shapes })
         }
     }
+}
+
+/// Deterministically redacts an untrusted JSON value (e.g., `AssistantToolUse.arguments`).
+pub fn redact_json_value(
+    val: &serde_json::Value,
+    unit_id: &str,
+    display_name: &str,
+    reason: RedactionReason,
+) -> serde_json::Value {
+    let payload_sha256 = canonicalize_json_value(val)
+        .map(|c| sha256_hex(c.as_bytes()))
+        .unwrap_or_else(|_| "non-canonical".to_string());
+    json!({
+        "display_name": sanitize_display_name(display_name),
+        "payload_sha256": payload_sha256,
+        "redacted": true,
+        "redaction_reason": reason.as_str(),
+        "shape": summarize_json_shape(val, 0),
+        "unit_id": sanitize_display_name(unit_id),
+    })
 }
 
 /// Applies deterministic redaction and blind-evaluation elision to a `ContentAtom`.
@@ -260,72 +370,67 @@ pub fn project_atom(
     display_name: &str,
     decision: IfcDecision,
 ) -> ContentAtom {
-    let (redact_web_taint, elide_standing) = match decision {
-        IfcDecision::AdmitFull { elide_standing } => (false, elide_standing),
-        IfcDecision::AdmitRedactedProjection { elide_standing, .. } => (true, elide_standing),
+    let (redaction_reason, elide_standing) = match decision {
+        IfcDecision::AdmitFull { elide_standing } => (None, elide_standing),
+        IfcDecision::AdmitRedactedProjection {
+            reason,
+            elide_standing,
+        } => (Some(reason), elide_standing),
         IfcDecision::Omit(_) | IfcDecision::RefuseRequired(_) => return atom.clone(),
     };
 
     let safe_name = sanitize_display_name(display_name);
+    let safe_unit_id = sanitize_display_name(unit_id);
 
     match atom {
-        ContentAtom::Text(_) if redact_web_taint => ContentAtom::TypedJson(json!({
+        ContentAtom::Text(_) if redaction_reason.is_some() => ContentAtom::TypedJson(json!({
             "display_name": safe_name,
             "redacted": true,
-            "redaction_reason": "irreversible_web_taint",
-            "unit_id": unit_id,
+            "redaction_reason": redaction_reason.unwrap().as_str(),
+            "unit_id": safe_unit_id,
         })),
-        ContentAtom::TypedJson(val) if redact_web_taint => {
-            let payload_sha256 = canonicalize_json_value(val)
-                .map(|c| sha256_hex(c.as_bytes()))
-                .unwrap_or_else(|_| "non-canonical".to_string());
-            ContentAtom::TypedJson(json!({
-                "display_name": safe_name,
-                "payload_sha256": payload_sha256,
-                "redacted": true,
-                "redaction_reason": "irreversible_web_taint",
-                "shape": summarize_json_shape(val, 0),
-                "unit_id": unit_id,
-            }))
-        }
+        ContentAtom::TypedJson(val) if redaction_reason.is_some() => ContentAtom::TypedJson(
+            redact_json_value(val, unit_id, display_name, redaction_reason.unwrap()),
+        ),
         ContentAtom::MediaRef {
             mime_type,
             digest_sha256,
             byte_len,
             ..
-        } if redact_web_taint => ContentAtom::TypedJson(json!({
+        } if redaction_reason.is_some() => ContentAtom::TypedJson(json!({
             "byte_len": byte_len,
-            "digest_sha256": digest_sha256,
+            "digest_sha256": sanitize_hex_or_label(digest_sha256),
             "display_name": safe_name,
             "mime_type": sanitize_display_name(mime_type),
             "redacted": true,
-            "redaction_reason": "irreversible_web_taint",
-            "unit_id": unit_id,
+            "redaction_reason": redaction_reason.unwrap().as_str(),
+            "unit_id": safe_unit_id,
         })),
         ContentAtom::DigestOnlyRef {
             digest_sha256,
             byte_len,
             ..
-        } if redact_web_taint => ContentAtom::DigestOnlyRef {
-            digest_sha256: digest_sha256.clone(),
+        } if redaction_reason.is_some() => ContentAtom::DigestOnlyRef {
+            digest_sha256: sanitize_hex_or_label(digest_sha256),
             byte_len: *byte_len,
             summary_hint: None,
         },
         ContentAtom::Fact(fact) => {
-            let redacted_meta = if redact_web_taint {
+            let redacted_meta = if let Some(reason) = redaction_reason {
                 let meta_sha = canonicalize_json_value(&fact.metadata)
                     .map(|c| sha256_hex(c.as_bytes()))
                     .unwrap_or_else(|_| "non-canonical".to_string());
                 json!({
                     "metadata_sha256": meta_sha,
                     "redacted": true,
+                    "redaction_reason": reason.as_str(),
                 })
             } else {
                 fact.metadata.clone()
             };
             ContentAtom::Fact(FactBlock {
-                fact_id: fact.fact_id.clone(),
-                statement: if redact_web_taint {
+                fact_id: sanitize_display_name(&fact.fact_id),
+                statement: if redaction_reason.is_some() {
                     format!("[REDACTED: {safe_name}]")
                 } else {
                     fact.statement.clone()
@@ -347,6 +452,149 @@ pub fn project_atom(
 mod tests {
     use super::*;
     use crate::l0::{AuthorityTier, EncryptionScope, RiskTier};
+
+    #[test]
+    fn consumer_profile_risk_tier_and_authority_coverage() {
+        let scopes = [
+            EncryptionScope::Tenant,
+            EncryptionScope::Execution,
+            EncryptionScope::Subjects(["subj-1".into()].into()),
+            EncryptionScope::ExecutionAndSubjects(["subj-1".into()].into()),
+        ];
+        let consumers = [
+            ConsumerProfile::AgentExecution,
+            ConsumerProfile::DiscoveryOnly,
+            ConsumerProfile::JudgeEvaluation,
+            ConsumerProfile::SubagentFork {
+                allow_narrowed_tools: false,
+            },
+            ConsumerProfile::SubagentFork {
+                allow_narrowed_tools: true,
+            },
+        ];
+        let side_effects = [
+            ToolSideEffect::ReadOnly,
+            ToolSideEffect::ReversibleWrite,
+            ToolSideEffect::Irreversible,
+        ];
+        let base_policy = AttemptPolicy {
+            irreversible_actions: false,
+            risk_level: RiskTier::Medium,
+            disclosure_caveats: vec![],
+            blind_evaluation: false,
+            hired_delegation: false,
+        };
+        for &authority in &AuthorityTier::ALL {
+            for scope in &scopes {
+                let lbl = SecurityLabel {
+                    authority,
+                    disclosure: DisclosureScope::Internal,
+                    provenance: ProvenanceOrigin::TrustedDeterministic,
+                    content_key_ids: vec!["k-1".into()],
+                    encryption_scope: scope.clone(),
+                };
+                assert_eq!(
+                    evaluate_ifc(
+                        &base_policy,
+                        &lbl,
+                        AtomClass::FreeText,
+                        RetentionClass::Optional
+                    ),
+                    IfcDecision::AdmitFull {
+                        elide_standing: false
+                    }
+                );
+            }
+        }
+        let trusted_lbl = SecurityLabel::bottom();
+        for consumer in &consumers {
+            for &se in &side_effects {
+                let decision = evaluate_ifc_with_context(
+                    &base_policy,
+                    &trusted_lbl,
+                    AtomClass::ToolDefinition,
+                    RetentionClass::Required,
+                    consumer,
+                    se,
+                );
+                match consumer {
+                    ConsumerProfile::DiscoveryOnly if se != ToolSideEffect::ReadOnly => {
+                        assert_eq!(
+                            decision,
+                            IfcDecision::RefuseRequired(
+                                IfcRefusalReason::ConsumerProfileToolBlocked
+                            )
+                        );
+                    }
+                    ConsumerProfile::JudgeEvaluation
+                    | ConsumerProfile::SubagentFork {
+                        allow_narrowed_tools: false,
+                    } => {
+                        assert_eq!(
+                            decision,
+                            IfcDecision::RefuseRequired(
+                                IfcRefusalReason::ConsumerProfileToolBlocked
+                            )
+                        );
+                    }
+                    _ => assert!(matches!(decision, IfcDecision::AdmitFull { .. })),
+                }
+            }
+            if matches!(consumer, ConsumerProfile::JudgeEvaluation) {
+                assert_eq!(
+                    evaluate_ifc_with_context(
+                        &base_policy,
+                        &trusted_lbl,
+                        AtomClass::FactBlock,
+                        RetentionClass::Optional,
+                        consumer,
+                        ToolSideEffect::ReadOnly,
+                    ),
+                    IfcDecision::AdmitFull {
+                        elide_standing: true
+                    }
+                );
+            }
+        }
+
+        let critical_policy = AttemptPolicy {
+            irreversible_actions: true,
+            risk_level: RiskTier::Critical,
+            disclosure_caveats: vec![],
+            blind_evaluation: false,
+            hired_delegation: false,
+        };
+        let tool_lbl = SecurityLabel {
+            authority: AuthorityTier::ToolOutput,
+            disclosure: DisclosureScope::Internal,
+            provenance: ProvenanceOrigin::ToolSupplied,
+            content_key_ids: vec![],
+            encryption_scope: EncryptionScope::Execution,
+        };
+        assert_eq!(
+            evaluate_ifc(
+                &critical_policy,
+                &tool_lbl,
+                AtomClass::FreeText,
+                RetentionClass::Optional
+            ),
+            IfcDecision::AdmitRedactedProjection {
+                reason: RedactionReason::CriticalRiskUntrustedTaint,
+                elide_standing: false
+            }
+        );
+
+        let nested = json!({"a": {"b": {"c": {"secret": "DROP_ME"}}}});
+        let redacted = redact_json_value(
+            &nested,
+            "u\n1",
+            "d\t1",
+            RedactionReason::IrreversibleWebTaint,
+        );
+        let s = serde_json::to_string(&redacted).unwrap();
+        assert!(!s.contains("DROP_ME"));
+        assert!(s.contains("nested"));
+    }
 
     #[test]
     fn exhaustive_finite_product_lattice_coverage() {
