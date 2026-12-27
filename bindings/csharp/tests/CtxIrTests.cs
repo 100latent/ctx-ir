@@ -318,7 +318,7 @@ public class CtxIrTests
             .System("sys", "Be concise.")
             .Tool("zeta", "z", new { type = "object" }, strict: true)
             .Tool("alpha", "a", new { type = "object" })
-            .AnthropicMessages([new { role = "user", content = "hi" }], system: "sys prompt")
+            .AnthropicMessages(new[] { new { role = "user", content = "hi" } }, system: "sys prompt")
             .Compile();
 
         using var doc = JsonDocument.Parse(compiled.Body);
@@ -336,7 +336,7 @@ public class CtxIrTests
 
         var gem = new ContextBuilder(Provider.Gemini, "gemini-4-neon")
             .System("sys", "Be concise.")
-            .GeminiContents([new { role = "user", parts = new[] { new { text = "hello" } } }])
+            .GeminiContents(new[] { new { role = "user", parts = new[] { new { text = "hello" } } } })
             .Compile();
         var split = gem.Layout.GeminiCachedSplit("cachedContents/test", ttlSeconds: 600);
         Assert.Contains("cachedContents/test", split.GenerateContentSuffix);
@@ -344,7 +344,7 @@ public class CtxIrTests
         var resp = new ContextBuilder(Provider.OpenAiResponses, "gpt-6.2-sol")
             .System("sys", "Be concise.")
             .OpenAiResponsesMessages(
-                [new { role = "user", content = new[] { new { type = "input_text", text = "hi" } } }],
+                new[] { new { role = "user", content = new[] { new { type = "input_text", text = "hi" } } } },
                 instructions: "be brief")
             .Compile();
         Assert.Contains("hi", resp.Body);

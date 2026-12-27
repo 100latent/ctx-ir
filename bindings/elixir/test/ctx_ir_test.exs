@@ -415,9 +415,7 @@ defmodule CtxIrTest do
     assert tokens > 0
 
     assert {:ok, %{"execution_id" => "child-1"}} =
-             CtxIr.fork_subagent(compiled.layout, "child-1",
-               extra_caveats: ["NoExternalContent"]
-             )
+             CtxIr.fork_subagent(compiled.layout, "child-1", extra_caveats: ["NoExternalContent"])
 
     assert {:ok, %{"report" => %{"erased_keys" => ["nonexistent"]}}} =
              CtxIr.erase(compiled.layout, key_ids: ["nonexistent"])
@@ -430,6 +428,7 @@ defmodule CtxIrTest do
 
     assert {:ok, split} =
              CtxIr.gemini_cached_split(gem.layout, "cachedContents/test", ttl_seconds: 600)
+
     assert split["generate_content_suffix"] =~ "cachedContents/test"
 
     resp =
