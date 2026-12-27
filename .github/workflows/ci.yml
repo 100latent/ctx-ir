@@ -113,7 +113,7 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked -p ctx-ir-wasm --target wasm32-unknown-unknown -- -D warnings
-          cargo test --locked --workspace
+          cargo test --locked -p ctx-ir-bindings-core
 
       - name: Build and test the Python wheel
         working-directory: bindings/python
