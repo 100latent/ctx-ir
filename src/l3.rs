@@ -763,7 +763,7 @@ pub fn validate_wire_artifact(artifact: &L3WireArtifact) -> Result<ValidationRep
 
     let mut prev_media: Option<usize> = None;
     for m in &artifact.media_slots {
-        let ok = prev_media.map_or(true, |p| m.slot_index > p)
+        let ok = prev_media.is_none_or(|p| m.slot_index > p)
             && artifact
                 .envelope
                 .slots

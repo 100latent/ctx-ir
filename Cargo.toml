@@ -3,6 +3,8 @@ name = "ctx-ir"
 version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
+# Pick dependency versions that build on `rust-version`; the MSRV job relies on it.
+resolver = "3"
 description = "Pure, zero-I/O multi-level Context Compiler IR (L0 -> IFC -> L1 -> L2 -> L3) with invertible wire envelope lens for LLM agents"
 repository = "https://github.com/100latent/ctx-ir"
 homepage = "https://github.com/100latent/ctx-ir"

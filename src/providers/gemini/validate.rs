@@ -22,7 +22,7 @@ pub(crate) fn validate_size(artifact: &L3WireArtifact) -> Result<(), L3Error> {
 fn validate_contents(contents_val: Option<&serde_json::Value>) -> Result<(), L3Error> {
     if contents_val
         .and_then(|v| v.as_array())
-        .map_or(true, Vec::is_empty)
+        .is_none_or(Vec::is_empty)
     {
         return Err(L3Error::EmptyConversation);
     }
@@ -79,7 +79,7 @@ fn validate_contents(contents_val: Option<&serde_json::Value>) -> Result<(), L3E
                 } else {
                     image["fileUri"].as_str()
                 };
-                if payload.map_or(true, str::is_empty) {
+                if payload.is_none_or(str::is_empty) {
                     return Err(L3Error::ValidationFailed(
                         "Gemini image part has no data or fileUri".into(),
                     ));
