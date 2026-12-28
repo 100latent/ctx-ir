@@ -207,7 +207,7 @@ jobs:
         with:
           name: ctx-ir-wasm
           path: bindings/target/wasm32-unknown-unknown/wasm
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
       - name: Test and pack C#
