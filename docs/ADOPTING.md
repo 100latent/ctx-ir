@@ -121,14 +121,18 @@ present, `when_mixed` picks what gives:
 You can also cap the highest disclosure tier visible when calling a tool with
 `ToolPermissions::max_disclosure(tool, DisclosureScope::...)`.
 
-Under `RefuseCalls`, ask before you run **every** tool call, on the layout that produced
-the response (or via `session.authorize_tool_call(call.tool_name)`, which checks the
-exact layout snapshot from the last render to prevent TOCTOU drift):
+Under `RefuseCalls`, ask before you run **every** tool call — prefer
+`session.authorized_tool_calls(&reply)` (or `session.authorize_tool_call(name)`), which
+checks against the exact layout snapshot from the last render so post-render appends
+cannot cause TOCTOU drift:
 
 ```rust,ignore
-match layout.authorize_tool_call(call.tool_name) {
-    Ok(()) => run(call),
-    Err(refusal) => return_tool_error(call, refusal.to_string()),
+let (allowed, refused) = session.authorized_tool_calls(&response);
+for call in allowed {
+    run(call);
+}
+for (call, refusal) in refused {
+    return_tool_error(call, refusal.to_string());
 }
 ```
 
@@ -162,15 +166,17 @@ This does not protect against:
 
 A new group starts at each user message with text; tool results join the group of the
 call they answer. Anthropic `thinking` and `redacted_thinking` blocks, OpenAI Responses
-reasoning items, and Gemini thought signatures become reasoning parts. Content ctx-ir does
-not model is refused with `ImportError::UnsupportedContent` rather than dropped. Images
-keep their data or URL and are re-sent as the target provider's native image block.
+reasoning items, and Gemini thought signatures become reasoning parts. Mixed text+image
+tool results and unmodeled server-tool items are refused with
+`ImportError::UnsupportedContent` rather than silently dropped. Images keep their data or
+URL and are re-sent as the target provider's native image block.
 
 ## Images, PDFs, and audio
 
 Attach an image with `ContentAtom::image_bytes(mime, &bytes)`,
 `ContentAtom::image_base64(mime, data)` or `ContentAtom::image_url(url, mime, dims)`, then
-add it with `ContextBuilder::user_image`, or pass it to `retrieved`, `memory` or
+add it via `ContextBuilder::{user_image, user_image_with_detail, user_pdf, user_pdf_url,
+user_audio}` (all honor `.disclosure(...)`), or pass it to `retrieved`, `memory` or
 `tool_result`. PNG, JPEG, GIF and WebP are accepted (Gemini takes no GIF). Each provider
 gets its own image block; Chat Completions tool messages and Gemini function responses
 take text only, so an image returned by a tool reaches those two as its descriptor — on
@@ -182,7 +188,9 @@ PDF `page_count` metadata.
 PDFs and audio clips are attached with `ContentAtom::pdf_bytes(bytes, page_count)` and
 `ContentAtom::audio_bytes(mime, bytes)` (`audio/mpeg`, `audio/wav`, `audio/ogg`,
 `audio/mp4`, `audio/webm`, `audio/flac`), with format sniffing, size limits, and
-conservative token floors.
+conservative token floors. See [docs/COOKBOOK.md](./COOKBOOK.md) for streaming,
+`tiktoken-rs`, HMAC-signed `SessionSnapshot` persistence, subagent forking, and gateway
+presets (`TargetCapabilities::{openai_compatible, anthropic_bedrock, anthropic_vertex}`).
 
 Base64 data is checked against the descriptor, so a receipt's digest names the bytes that
 were sent. Images are budgeted by size, not by base64 length: give `image_dims` for a URL

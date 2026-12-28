@@ -78,6 +78,21 @@ outputs =
 The [adoption guide](https://github.com/100latent/ctx-ir/blob/main/docs/ADOPTING.md) covers
 labels, budgets and persistence.
 
+## Examples
+
+Runnable examples live in [`examples/`](./examples):
+
+- [`examples/compile_demo.exs`](./examples/compile_demo.exs) — compiles across all four
+  provider targets, checks web redaction under `irreversible_actions`, appends a delta,
+  explains cache preservation, and compacts a turn.
+- [`examples/agent_loop.exs`](./examples/agent_loop.exs) — runs a 12-step agent loop that
+  preserves the cached prefix and compacts automatically on budget exhaustion.
+
+```bash
+mix run examples/compile_demo.exs
+mix run examples/agent_loop.exs
+```
+
 ## Development
 
 ```bash

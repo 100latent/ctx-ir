@@ -87,6 +87,8 @@ pub(crate) struct ContextSpec {
     #[serde(default)]
     multimodal_tool_responses: Option<bool>,
     #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
     capabilities: Option<TargetCapabilitiesDto>,
     #[serde(default)]
     server_tools: Vec<ServerToolDto>,
@@ -186,6 +188,14 @@ pub(crate) struct TargetCapabilitiesDto {
     effort_levels: Vec<ReasoningEffort>,
     #[serde(default = "enabled")]
     can_disable_reasoning: bool,
+    #[serde(default)]
+    use_max_tokens_field: bool,
+    #[serde(default)]
+    omit_false_tool_strict: bool,
+    #[serde(default)]
+    omit_model_field: bool,
+    #[serde(default)]
+    anthropic_version_body: Option<String>,
 }
 
 impl From<TargetCapabilitiesDto> for TargetCapabilities {
@@ -201,6 +211,10 @@ impl From<TargetCapabilitiesDto> for TargetCapabilities {
         caps.thinking = dto.thinking;
         caps.effort_levels = dto.effort_levels;
         caps.can_disable_reasoning = dto.can_disable_reasoning;
+        caps.use_max_tokens_field = dto.use_max_tokens_field;
+        caps.omit_false_tool_strict = dto.omit_false_tool_strict;
+        caps.omit_model_field = dto.omit_model_field;
+        caps.anthropic_version_body = dto.anthropic_version_body;
         caps
     }
 }
@@ -798,6 +812,7 @@ impl ContextSpec {
             reasoning_summary => reasoning_summary,
             include_thoughts => include_thoughts,
             multimodal_tool_responses => multimodal_tool_responses,
+            stream => stream,
         }
         if let Some(so) = self.structured_output {
             b = b.structured_output(so.into());
@@ -838,7 +853,13 @@ impl ContextSpec {
                     "mixed_tool_rule does nothing without tool_permissions",
                 ))
             }
-            (None, None) => {}
+            (None, None) => {
+                if self.max_disclosure.is_some() {
+                    return Err(BindingError::request(
+                        "max_disclosure requires tool_permissions",
+                    ));
+                }
+            }
         }
         if let Some(profile) = self.context_profile {
             b = b.context_profile(match profile.as_str() {

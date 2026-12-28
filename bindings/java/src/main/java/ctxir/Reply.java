@@ -33,7 +33,9 @@ public record Reply(
         String otherStopReason,
         Usage usage,
         int discardedToolCalls,
-        Label label) {
+        Label label,
+        List<JsonNode> citations,
+        List<JsonNode> serverToolExchanges) {
 
     /** A tool call the model made. Nothing has checked it: see {@link Layout#authorizeToolCall}. */
     public record ToolCall(String callId, String toolName, JsonNode arguments) {}
@@ -80,6 +82,17 @@ public record Reply(
                                 usage.get("output_tokens").longValue(),
                                 usage.get("reasoning_tokens").longValue()),
                 node.get("discarded_tool_calls").intValue(),
-                new Label(node.get("label")));
+                new Label(node.get("label")),
+                nodeList(node.get("citations")),
+                nodeList(node.get("server_tool_exchanges")));
+    }
+
+    private static List<JsonNode> nodeList(JsonNode array) {
+        if (array == null || !array.isArray()) {
+            return List.of();
+        }
+        List<JsonNode> out = new ArrayList<>();
+        array.forEach(out::add);
+        return List.copyOf(out);
     }
 }

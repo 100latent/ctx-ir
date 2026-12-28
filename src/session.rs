@@ -225,6 +225,29 @@ impl<O: MeasureOracle> Session<O> {
         snap
     }
 
+    /// Number of history turn groups currently in the session.
+    pub fn turn_count(&self) -> usize {
+        self.layout.zone5_history_and_deltas().turn_count()
+    }
+
+    /// Clones the history turn groups currently in the session, in order.
+    pub fn turns(&self) -> Vec<TurnGroup> {
+        self.layout
+            .zone5_history_and_deltas()
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                crate::l2::TailEntry::Turn(t) => Some(t.original_turn.clone()),
+                crate::l2::TailEntry::Delta(_) => None,
+            })
+            .collect()
+    }
+
+    /// Returns the oldest `count` history turn groups (useful for building a compaction summary).
+    pub fn turns_to_compact(&self, count: usize) -> Vec<TurnGroup> {
+        self.turns().into_iter().take(count).collect()
+    }
+
     /// The current layout, to store or inspect.
     pub fn layout(&self) -> &L2Layout {
         &self.layout
@@ -259,6 +282,26 @@ impl<O: MeasureOracle> Session<O> {
     /// (preventing TOCTOU drift if `self.layout` was mutated after rendering).
     pub fn authorize_tool_call(&self, tool: &str) -> Result<(), ToolCallRefusal> {
         self.rendered_snapshot.layout.authorize_tool_call(tool)
+    }
+
+    /// Partitions all tool calls in `response` into `(authorized, refused)` against the
+    /// last rendered layout snapshot (TOCTOU-free).
+    pub fn authorized_tool_calls<'a>(
+        &self,
+        response: &'a ModelResponse,
+    ) -> (
+        Vec<crate::response::ToolCall<'a>>,
+        Vec<(crate::response::ToolCall<'a>, ToolCallRefusal)>,
+    ) {
+        let mut authorized = Vec::new();
+        let mut refused = Vec::new();
+        for call in response.tool_calls() {
+            match self.authorize_tool_call(call.tool_name) {
+                Ok(()) => authorized.push(call),
+                Err(err) => refused.push((call, err)),
+            }
+        }
+        (authorized, refused)
     }
 
     /// Spawns a privilege-attenuated subagent input from the current layout.
@@ -365,14 +408,16 @@ impl<O: MeasureOracle> Session<O> {
         Ok(())
     }
 
-    /// Builds an independent audit manifest for `artifact` produced by this session.
+    /// Builds an independent audit manifest for `artifact` produced by the last rendered request.
     #[cfg(feature = "unstable-internals")]
     pub fn audit_manifest(&self, artifact: &L3WireArtifact) -> crate::audit::AuditManifest {
-        let digest = self
-            .l0_digest
-            .clone()
-            .unwrap_or_else(|| self.layout.frozen_prefix_digest().to_owned());
-        crate::audit::build_audit_manifest(digest, &self.layout, artifact)
+        let digest = self.l0_digest.clone().unwrap_or_else(|| {
+            self.rendered_snapshot
+                .layout
+                .frozen_prefix_digest()
+                .to_owned()
+        });
+        crate::audit::build_audit_manifest(digest, &self.rendered_snapshot.layout, artifact)
     }
 
     /// Starts building the turn that follows the last one, with its index and part IDs
@@ -397,6 +442,22 @@ impl<O: MeasureOracle> Session<O> {
         self.layout = next;
         self.changed_since_request = true;
         Ok(report)
+    }
+
+    /// Adds a turn built with [`TurnBuilder`] and atomically applies any lineage attached
+    /// via [`TurnBuilder::read_from`] or [`TurnBuilder::derived_from`].
+    pub fn append_turn(
+        &mut self,
+        turn: TurnBuilder,
+    ) -> Result<(KeptPrefixReport, StaleReport), CompilePipelineError> {
+        let (group, lineage) = turn.into_turn_and_lineage();
+        let report = self.append(group, vec![])?;
+        let stale = if lineage.is_empty() {
+            StaleReport::default()
+        } else {
+            self.refresh_sources(&lineage)?
+        };
+        Ok((report, stale))
     }
 
     /// Parses the reply to the last request rendered, whole
@@ -507,7 +568,7 @@ impl<O: MeasureOracle> Session<O> {
         Ok((artifact, receipt))
     }
 
-    /// Lowers the current layout as a Gemini explicit cached-content split.
+    /// Lowers the current layout as a validated Gemini explicit cached-content split.
     pub fn render_gemini_cached_split(
         &mut self,
         cached_content_name: &str,
@@ -563,13 +624,26 @@ impl<O: MeasureOracle> Session<O> {
 }
 
 impl Session<FramingAwareOracle> {
+    /// Restores a session from a [`SessionSnapshot`] and immediately applies its stored
+    /// [`Calibration`] (clamped to `>= 1000` permille so short turns never under-scale).
+    pub fn from_snapshot_calibrated(
+        snapshot: SessionSnapshot,
+        oracle: FramingAwareOracle,
+    ) -> Result<Self, CompilePipelineError> {
+        let mut session = Self::from_snapshot(snapshot, oracle)?;
+        session.apply_calibration();
+        Ok(session)
+    }
+
     /// Applies the accumulated usage [`Calibration`] to this session's oracle without
-    /// compound scaling across repeated calls.
+    /// compound scaling across repeated calls. Clamped to a floor of `1000` permille so
+    /// an optimistic single sample cannot under-scale budgets below the conservative baseline.
     pub fn apply_calibration(&mut self) {
         let base = self
             .base_oracle
             .get_or_insert_with(|| self.oracle.clone())
             .clone();
-        self.oracle = base.scaled(self.calibration.permille());
+        let scale = self.calibration.permille().max(1_000);
+        self.oracle = base.scaled(scale);
     }
 }

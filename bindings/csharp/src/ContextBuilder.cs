@@ -54,6 +54,8 @@ public sealed record Settings
     public string? ReasoningSummary { get; init; }
     public bool IncludeThoughts { get; init; }
     public bool MultimodalToolResponses { get; init; }
+    /// <summary>Portable streaming toggle (ignored in body on Gemini; use <c>:streamGenerateContent?alt=sse</c>).</summary>
+    public bool Stream { get; init; }
     public object? Capabilities { get; init; }
     public IReadOnlyList<object>? ServerTools { get; init; }
     public IReadOnlyDictionary<string, Disclosure>? MaxDisclosure { get; init; }
@@ -149,6 +151,7 @@ public sealed class ContextBuilder(Provider provider, string model, Settings? se
             ["reasoning_summary"] = settings.ReasoningSummary,
             ["include_thoughts"] = settings.IncludeThoughts ? true : null,
             ["multimodal_tool_responses"] = settings.MultimodalToolResponses ? true : null,
+            ["stream"] = settings.Stream ? true : null,
             ["capabilities"] = settings.Capabilities,
             ["server_tools"] = settings.ServerTools,
             ["max_disclosure"] = settings.MaxDisclosure?.ToDictionary(

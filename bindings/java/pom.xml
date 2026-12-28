@@ -11,9 +11,26 @@
   <description>Context compiler for LLM agents: labelled inputs in, a budgeted, cache-stable provider request out</description>
   <url>https://github.com/100latent/ctx-ir</url>
   <licenses>
-    <license><name>MIT</name></license>
-    <license><name>Apache-2.0</name></license>
+    <license>
+      <name>MIT</name>
+      <url>https://opensource.org/license/mit</url>
+    </license>
+    <license>
+      <name>Apache-2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+    </license>
   </licenses>
+  <scm>
+    <url>https://github.com/100latent/ctx-ir</url>
+    <connection>scm:git:https://github.com/100latent/ctx-ir.git</connection>
+    <developerConnection>scm:git:ssh://git@github.com/100latent/ctx-ir.git</developerConnection>
+  </scm>
+  <developers>
+    <developer>
+      <name>ctx-ir contributors</name>
+      <url>https://github.com/100latent/ctx-ir</url>
+    </developer>
+  </developers>
 
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
@@ -80,7 +97,10 @@
             <goals><goal>test-compile</goal></goals>
             <configuration>
               <jvmTarget>17</jvmTarget>
-              <sourceDirs><sourceDir>src/test/kotlin</sourceDir></sourceDirs>
+              <sourceDirs>
+                <sourceDir>src/test/kotlin</sourceDir>
+                <sourceDir>examples/kotlin</sourceDir>
+              </sourceDirs>
             </configuration>
           </execution>
         </executions>
@@ -95,6 +115,29 @@
       <plugin>
         <artifactId>maven-surefire-plugin</artifactId>
         <version>3.5.4</version>
+      </plugin>
+      <plugin>
+        <artifactId>maven-source-plugin</artifactId>
+        <version>3.3.1</version>
+        <executions>
+          <execution>
+            <id>attach-sources</id>
+            <goals><goal>jar-no-fork</goal></goals>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <artifactId>maven-javadoc-plugin</artifactId>
+        <version>3.11.2</version>
+        <configuration>
+          <doclint>none</doclint>
+        </configuration>
+        <executions>
+          <execution>
+            <id>attach-javadocs</id>
+            <goals><goal>jar</goal></goals>
+          </execution>
+        </executions>
       </plugin>
     </plugins>
   </build>

@@ -1,3 +1,4 @@
+#![cfg_attr(docsrs, feature(doc_cfg))]
 //! `ctx-ir`: Pure, zero-I/O multi-level Context Compiler IR
 //! (`L0 -> IFC -> L1 -> L2 -> L3`) with invertible wire envelope verification.
 //!
@@ -62,11 +63,28 @@ pub use l3::{
 };
 pub use session::Session;
 
+/// Commonly used stable types for building and running agent loops.
+pub mod prelude {
+    pub use crate::builder::{ContextBuilder, TurnBuilder};
+    pub use crate::compaction::CompactionSettings;
+    pub use crate::l0::{
+        DisclosureScope, FactStatus, PriorityTier, ProvenanceOrigin, ProviderTarget, SecurityLabel,
+    };
+    pub use crate::lineage::Lineage;
+    pub use crate::permissions::{MixedToolRule, ToolPermissions};
+    pub use crate::reasoning::{Reasoning, ReasoningEffort};
+    pub use crate::response::{ResponseContext, StopReason, StreamDelta, ToolOutput};
+    pub use crate::session::Session;
+    pub use crate::stored::SessionSnapshot;
+    pub use crate::{CompilePipelineError, FramingAwareOracle, WireRequest};
+}
+
 /// Declares the compiler stages: public with the `unstable-internals` feature, private
 /// without it.
 macro_rules! internals {
     ($($name:ident),* $(,)?) => {$(
         #[cfg(feature = "unstable-internals")]
+        #[cfg_attr(docsrs, doc(cfg(feature = "unstable-internals")))]
         pub mod $name;
         #[cfg(not(feature = "unstable-internals"))]
         #[allow(dead_code, unused_imports)] // Reached only through the feature.

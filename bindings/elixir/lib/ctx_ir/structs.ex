@@ -20,9 +20,14 @@ defmodule CtxIr.Error do
 
   New kinds can be added, so give a `case` a default.
   """
-  defexception [:kind, :message, :detail]
+  defexception [:kind, :message, :detail, :budget_shortfall]
 
-  @type t :: %__MODULE__{kind: atom, message: String.t(), detail: String.t() | nil}
+  @type t :: %__MODULE__{
+          kind: atom,
+          message: String.t(),
+          detail: String.t() | nil,
+          budget_shortfall: {non_neg_integer, non_neg_integer} | nil
+        }
 end
 
 defmodule CtxIr.Image do
@@ -107,7 +112,7 @@ defmodule CtxIr.Reply do
     :label,
     :json
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [citations: [], server_tool_exchanges: []]
 
   @type t :: %__MODULE__{
           id: String.t() | nil,
@@ -120,6 +125,8 @@ defmodule CtxIr.Reply do
           usage: %{atom => non_neg_integer} | nil,
           discarded_tool_calls: non_neg_integer,
           label: CtxIr.label(),
+          citations: [map],
+          server_tool_exchanges: [map],
           json: String.t()
         }
 end

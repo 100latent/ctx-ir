@@ -60,8 +60,10 @@ pub struct SessionSnapshot {
     pub calibration: crate::response::Calibration,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l0_digest: Option<String>,
+    /// Layout from the last rendered request, used for TOCTOU-free `authorize_tool_call`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered_layout: Option<L2Layout>,
+    /// True if `layout` was mutated after the last render.
     #[serde(default)]
     pub changed_since_request: bool,
 }
@@ -99,8 +101,91 @@ struct SessionBody {
 #[derive(Serialize, Deserialize)]
 struct SignedEnvelope {
     layout_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kid: Option<String>,
     payload: String,
     signature: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SignedSessionEnvelope {
+    session_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kid: Option<String>,
+    payload: String,
+    signature: String,
+}
+
+fn hmac_signing_input(alg: &str, kid: Option<&str>, version: u32, payload: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(alg.len() + payload.len() + 48);
+    out.extend_from_slice(b"ctx-ir-hmac-v1\0");
+    out.extend_from_slice(alg.as_bytes());
+    out.push(0);
+    if let Some(k) = kid {
+        out.extend_from_slice(k.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(version.to_string().as_bytes());
+    out.push(0);
+    out.extend_from_slice(payload.as_bytes());
+    out
+}
+
+/// Computes lowercase hex HMAC-SHA256 using the existing `sha2` dependency (RFC 2104).
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        key_block[..hashed.len()].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0u8; BLOCK_SIZE];
+    let mut opad = [0u8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] = key_block[i] ^ 0x36;
+        opad[i] = key_block[i] ^ 0x5c;
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let mac = outer.finalize();
+
+    let mut hex = String::with_capacity(mac.len() * 2);
+    for b in mac {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Constant-time verification of a hex-encoded HMAC-SHA256 tag.
+pub fn verify_hmac_sha256_hex(key: &[u8], data: &[u8], expected_hex: &str) -> bool {
+    let actual = hmac_sha256_hex(key, data);
+    let a = actual.as_bytes();
+    let b = expected_hex.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y.to_ascii_lowercase();
+    }
+    diff == 0
 }
 
 /// Why a saved layout could not be used.
@@ -227,6 +312,8 @@ pub fn to_signed_json(
     let signature = sign(payload.as_bytes());
     serde_json::to_string(&SignedEnvelope {
         layout_version: LAYOUT_VERSION,
+        alg: None,
+        kid: None,
         payload,
         signature,
     })
@@ -264,4 +351,179 @@ pub fn from_signed_json(
         });
     }
     from_json(&env.payload)
+}
+
+/// Writes `layout` inside an HMAC-SHA256 authenticated envelope covering `alg`, optional
+/// `kid`, `layout_version`, and payload bytes.
+pub fn to_hmac_signed_json(
+    layout: &L2Layout,
+    key: &[u8],
+    key_id: Option<&str>,
+) -> Result<String, StoredLayoutError> {
+    let payload = to_json(layout)?;
+    let alg = "HS256";
+    let signing_input = hmac_signing_input(alg, key_id, LAYOUT_VERSION, &payload);
+    let signature = hmac_sha256_hex(key, &signing_input);
+    serde_json::to_string(&SignedEnvelope {
+        layout_version: LAYOUT_VERSION,
+        alg: Some(alg.to_owned()),
+        kid: key_id.map(str::to_owned),
+        payload,
+        signature,
+    })
+    .map_err(|e| StoredLayoutError::Malformed(e.to_string()))
+}
+
+/// Verifies an HMAC-SHA256 authenticated layout envelope using `resolve_key(kid)`.
+pub fn from_hmac_signed_json(
+    json: &str,
+    resolve_key: impl FnOnce(Option<&str>) -> Option<Vec<u8>>,
+) -> Result<L2Layout, StoredLayoutError> {
+    let malformed = |e: serde_json::Error| StoredLayoutError::Malformed(e.to_string());
+    let header: Header = serde_json::from_str(json).map_err(malformed)?;
+    match header.layout_version {
+        Some(OLDEST_LAYOUT_VERSION..=LAYOUT_VERSION) => {}
+        found => {
+            return Err(StoredLayoutError::UnsupportedVersion {
+                found,
+                oldest: OLDEST_LAYOUT_VERSION,
+                newest: LAYOUT_VERSION,
+            })
+        }
+    }
+    let env: SignedEnvelope = serde_json::from_str(json).map_err(malformed)?;
+    if env.alg.as_deref() != Some("HS256") {
+        return Err(StoredLayoutError::InvalidSignature);
+    }
+    let key = resolve_key(env.kid.as_deref()).ok_or(StoredLayoutError::InvalidSignature)?;
+    let signing_input = hmac_signing_input(
+        "HS256",
+        env.kid.as_deref(),
+        env.layout_version,
+        &env.payload,
+    );
+    if !verify_hmac_sha256_hex(&key, &signing_input, &env.signature) {
+        return Err(StoredLayoutError::InvalidSignature);
+    }
+    let inner_header: Header = serde_json::from_str(&env.payload).map_err(malformed)?;
+    if inner_header.layout_version != Some(env.layout_version) {
+        return Err(StoredLayoutError::UnsupportedVersion {
+            found: inner_header.layout_version,
+            oldest: env.layout_version,
+            newest: env.layout_version,
+        });
+    }
+    from_json(&env.payload)
+}
+
+/// Zero-I/O signed session snapshot serialization.
+pub fn to_signed_session_json(
+    snapshot: &SessionSnapshot,
+    sign: impl FnOnce(&[u8]) -> String,
+) -> Result<String, StoredLayoutError> {
+    let payload = to_session_json(snapshot)?;
+    let signature = sign(payload.as_bytes());
+    serde_json::to_string(&SignedSessionEnvelope {
+        session_version: SESSION_VERSION,
+        alg: None,
+        kid: None,
+        payload,
+        signature,
+    })
+    .map_err(|e| StoredLayoutError::Malformed(e.to_string()))
+}
+
+/// Verifies a signed session snapshot envelope before parsing and verifying the snapshot.
+pub fn from_signed_session_json(
+    json: &str,
+    verify: impl FnOnce(&[u8], &str) -> bool,
+) -> Result<SessionSnapshot, StoredLayoutError> {
+    let malformed = |e: serde_json::Error| StoredLayoutError::Malformed(e.to_string());
+    let header: SessionHeader = serde_json::from_str(json).map_err(malformed)?;
+    match header.session_version {
+        Some(SESSION_VERSION) => {}
+        found => {
+            return Err(StoredLayoutError::UnsupportedVersion {
+                found,
+                oldest: SESSION_VERSION,
+                newest: SESSION_VERSION,
+            })
+        }
+    }
+    let env: SignedSessionEnvelope = serde_json::from_str(json).map_err(malformed)?;
+    if !verify(env.payload.as_bytes(), &env.signature) {
+        return Err(StoredLayoutError::InvalidSignature);
+    }
+    let inner_header: SessionHeader = serde_json::from_str(&env.payload).map_err(malformed)?;
+    if inner_header.session_version != Some(env.session_version) {
+        return Err(StoredLayoutError::UnsupportedVersion {
+            found: inner_header.session_version,
+            oldest: env.session_version,
+            newest: env.session_version,
+        });
+    }
+    from_session_json(&env.payload)
+}
+
+/// Writes `snapshot` inside an HMAC-SHA256 authenticated envelope covering `alg`, optional
+/// `kid`, `session_version`, and payload bytes.
+pub fn to_hmac_signed_session_json(
+    snapshot: &SessionSnapshot,
+    key: &[u8],
+    key_id: Option<&str>,
+) -> Result<String, StoredLayoutError> {
+    let payload = to_session_json(snapshot)?;
+    let alg = "HS256";
+    let signing_input = hmac_signing_input(alg, key_id, SESSION_VERSION, &payload);
+    let signature = hmac_sha256_hex(key, &signing_input);
+    serde_json::to_string(&SignedSessionEnvelope {
+        session_version: SESSION_VERSION,
+        alg: Some(alg.to_owned()),
+        kid: key_id.map(str::to_owned),
+        payload,
+        signature,
+    })
+    .map_err(|e| StoredLayoutError::Malformed(e.to_string()))
+}
+
+/// Verifies an HMAC-SHA256 authenticated session snapshot envelope using `resolve_key(kid)`.
+pub fn from_hmac_signed_session_json(
+    json: &str,
+    resolve_key: impl FnOnce(Option<&str>) -> Option<Vec<u8>>,
+) -> Result<SessionSnapshot, StoredLayoutError> {
+    let malformed = |e: serde_json::Error| StoredLayoutError::Malformed(e.to_string());
+    let header: SessionHeader = serde_json::from_str(json).map_err(malformed)?;
+    match header.session_version {
+        Some(SESSION_VERSION) => {}
+        found => {
+            return Err(StoredLayoutError::UnsupportedVersion {
+                found,
+                oldest: SESSION_VERSION,
+                newest: SESSION_VERSION,
+            })
+        }
+    }
+    let env: SignedSessionEnvelope = serde_json::from_str(json).map_err(malformed)?;
+    if env.alg.as_deref() != Some("HS256") {
+        return Err(StoredLayoutError::InvalidSignature);
+    }
+    let key = resolve_key(env.kid.as_deref()).ok_or(StoredLayoutError::InvalidSignature)?;
+    let signing_input = hmac_signing_input(
+        "HS256",
+        env.kid.as_deref(),
+        env.session_version,
+        &env.payload,
+    );
+    if !verify_hmac_sha256_hex(&key, &signing_input, &env.signature) {
+        return Err(StoredLayoutError::InvalidSignature);
+    }
+    let inner_header: SessionHeader = serde_json::from_str(&env.payload).map_err(malformed)?;
+    if inner_header.session_version != Some(env.session_version) {
+        return Err(StoredLayoutError::UnsupportedVersion {
+            found: inner_header.session_version,
+            oldest: env.session_version,
+            newest: env.session_version,
+        });
+    }
+    from_session_json(&env.payload)
 }

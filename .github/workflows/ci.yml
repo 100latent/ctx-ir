@@ -47,7 +47,10 @@ jobs:
           cargo test --doc
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
-      - name: Run examples
+      - name: Check manifest versions are in sync
+        run: python3 scripts/check_versions.py
+
+      - name: Run Rust examples
         run: |
           cargo run --example compile_demo --features unstable-internals
           cargo run --example agent_loop
@@ -124,7 +127,9 @@ jobs:
           maturin build --locked --out dist
           pip install dist/*.whl
           pytest
-          mypy python
+          mypy python examples
+          python examples/compile_demo.py
+          python examples/agent_loop.py
 
       - name: Build and test the TypeScript package
         working-directory: bindings/js
@@ -132,6 +137,9 @@ jobs:
           npm ci
           npm run build
           npm test
+          npx tsc --noEmit -p examples
+          node examples/compile_demo.ts
+          node examples/agent_loop.ts
           npm pack --dry-run
 
   compatibility:
@@ -185,19 +193,34 @@ jobs:
         working-directory: bindings/go
         run: |
           go generate
+          gofmt -d .
           test -z "$(gofmt -l .)"
           go vet ./...
           go test -race ./...
+          go run ./examples/compile_demo
+          go run ./examples/agent_loop
 
       - name: Test Java and Kotlin
         working-directory: bindings/java
-        run: mvn -B -q package
+        run: |
+          mvn -B -q package
+          JAR="$(ls target/ctx-ir-*.jar | grep -vE 'sources|javadoc' | head -n 1)"
+          mvn -B -q dependency:build-classpath -DincludeScope=test -Dmdep.outputFile=target/test-classpath.txt
+          javac --release 17 -Xlint:all -Werror \
+            -cp "${JAR}:$(cat target/test-classpath.txt)" \
+            -d target/examples examples/java/CompileDemo.java examples/java/AgentLoop.java
+          java -cp "target/examples:${JAR}:$(cat target/test-classpath.txt)" CompileDemo
+          java -cp "target/examples:${JAR}:$(cat target/test-classpath.txt)" AgentLoop
+          java -cp "target/test-classes:${JAR}:$(cat target/test-classpath.txt)" CompileDemoKt
+          java -cp "target/test-classes:${JAR}:$(cat target/test-classpath.txt)" AgentLoopKt
 
       - name: Test C#
         working-directory: bindings/csharp
         run: |
           dotnet format --verify-no-changes src/CtxIr.csproj
           dotnet test tests
+          dotnet run --project examples/CompileDemo
+          dotnet run --project examples/AgentLoop
 
   elixir-bindings:
     name: Elixir bindings
@@ -219,6 +242,8 @@ jobs:
         run: |
           mix format --check-formatted
           mix test --warnings-as-errors
+          mix run examples/compile_demo.exs
+          mix run examples/agent_loop.exs
 
   fuzz-check:
     name: Fuzz targets (check)
@@ -232,3 +257,15 @@ jobs:
 
       - name: Check fuzz target binaries compile
         run: cargo check --manifest-path fuzz/Cargo.toml --bins
+
+  security:
+    name: Dependency & License Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --all-features
+          command: check
+          command-arguments: advisories licenses bans

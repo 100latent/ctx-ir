@@ -6,7 +6,7 @@
 
 import { call } from "./core.js";
 
-export { CtxIrError, type ErrorKind } from "./core.js";
+export { CtxIrError, type BudgetShortfall, type ErrorKind } from "./core.js";
 
 export type Provider = "Anthropic" | "OpenAI" | "OpenAiResponses" | "Gemini";
 export type Priority = "P0Critical" | "P1High" | "P2Normal" | "P3Low";
@@ -341,6 +341,8 @@ export interface Settings {
   reasoningSummary?: "Auto" | "Concise" | "Detailed";
   includeThoughts?: boolean;
   multimodalToolResponses?: boolean;
+  /** Portable streaming toggle (ignored in body on Gemini; use `:streamGenerateContent?alt=sse`). */
+  stream?: boolean;
   capabilities?: Record<string, unknown>;
   serverTools?: readonly (string | Record<string, unknown>)[];
   maxDisclosure?: Readonly<Record<string, Disclosure>>;
@@ -479,6 +481,8 @@ interface WireReply {
   usage: Record<string, number> | null;
   discarded_tool_calls: number;
   label: Label;
+  citations?: Record<string, unknown>[];
+  server_tool_exchanges?: Record<string, unknown>[];
   reply: string;
 }
 
@@ -497,6 +501,8 @@ export class Reply {
   readonly discardedToolCalls: number;
   /** How tainted the reply is, for moving it into another request. */
   readonly label: Label;
+  readonly citations: readonly Record<string, unknown>[];
+  readonly serverToolExchanges: readonly Record<string, unknown>[];
   readonly id: string | null;
   readonly model: string | null;
   readonly #json: string;
@@ -521,6 +527,8 @@ export class Reply {
     };
     this.discardedToolCalls = wire.discarded_tool_calls;
     this.label = wire.label;
+    this.citations = wire.citations ?? [];
+    this.serverToolExchanges = wire.server_tool_exchanges ?? [];
     this.id = wire.id;
     this.model = wire.model;
     this.#json = wire.reply;
@@ -740,6 +748,11 @@ export class Layout {
     });
   }
 
+  /** Monotonically tightens this layout's `AttemptPolicy` and re-renders. */
+  tightenPolicy(policy: Record<string, unknown>): Compiled {
+    return this.#next("tighten_policy", { policy });
+  }
+
   /** Spawns a privilege-attenuated child L0 input JSON object from this layout. */
   forkSubagent(
     childExecutionId: string,
@@ -891,6 +904,13 @@ export interface Receipt {
   kept_turns?: number;
   /** Turns in the request. Only from a later step. */
   turns?: number;
+  usable_input_budget?: number;
+  budget?: { usable_input_budget: number; total_used: number; [field: string]: unknown };
+  cache_plan?: Record<string, unknown>;
+  cache_change?: Record<string, unknown> | null;
+  attempt_taint?: Label;
+  visible_label?: Label | null;
+  l0_digest?: string | null;
   [field: string]: unknown;
 }
 
@@ -952,4 +972,43 @@ export function explainCache(previous: CacheFingerprint, next: CacheFingerprint)
  */
 export function calibrationPermille(estimated: number, actual: number): number {
   return call("calibration_permille", { estimated, actual });
+}
+
+/** Compiles a raw `L0ContextInput` JSON object (e.g. returned by `Layout.forkSubagent`). */
+export function compileL0(
+  input: Record<string, unknown>,
+  options: { tokenScale?: number } = {},
+): Compiled {
+  return toCompiled(call("compile_l0", { input, token_scale: options.tokenScale }));
+}
+
+function bytesToBase64(data: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < data.length; i += 0x8000) {
+    binary += String.fromCharCode(...data.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+/** Authenticates a layout string using HMAC-SHA256 (HS256). */
+export function signLayout(
+  layout: Layout,
+  key: Uint8Array,
+  options: { keyId?: string } = {},
+): string {
+  const envelope = call<Record<string, unknown>>("sign_layout", {
+    layout: layout.toJson(),
+    key_b64: bytesToBase64(key),
+    key_id: options.keyId,
+  });
+  return JSON.stringify(envelope);
+}
+
+/** Verifies an HMAC-SHA256 signed layout envelope returned by `signLayout`. */
+export function verifySignedLayout(envelope: string, key: Uint8Array): Layout {
+  const payload = call<string>("verify_signed_layout", {
+    envelope,
+    key_b64: bytesToBase64(key),
+  });
+  return Layout.fromJson(payload);
 }

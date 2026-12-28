@@ -114,12 +114,19 @@ const (
 	KindProvider ErrorKind = "provider"
 )
 
+// BudgetShortfall reports how far a request exceeded its usable input budget.
+type BudgetShortfall struct {
+	RequiredTokens uint32 `json:"required_tokens"`
+	UsableBudget   uint32 `json:"usable_budget"`
+}
+
 // Error is a context that ctx-ir refused. Get it with [errors.As], or test its kind with
 // [IsKind].
 type Error struct {
-	Kind    ErrorKind `json:"kind"`
-	Message string    `json:"message"`
-	Detail  string    `json:"detail,omitempty"`
+	Kind            ErrorKind        `json:"kind"`
+	Message         string           `json:"message"`
+	Detail          string           `json:"detail,omitempty"`
+	BudgetShortfall *BudgetShortfall `json:"budget_shortfall,omitempty"`
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("ctxir: %s: %s", e.Kind, e.Message) }
@@ -381,6 +388,7 @@ type Settings struct {
 	ReasoningSummary          string                `json:"reasoning_summary,omitempty"`
 	IncludeThoughts           bool                  `json:"include_thoughts,omitempty"`
 	MultimodalToolResponses   bool                  `json:"multimodal_tool_responses,omitempty"`
+	Stream                    bool                  `json:"stream,omitempty"`
 	Capabilities              any                   `json:"capabilities,omitempty"`
 	ServerTools               []any                 `json:"server_tools,omitempty"`
 	MaxDisclosure             map[string]Disclosure `json:"max_disclosure,omitempty"`
@@ -654,7 +662,9 @@ type ForkSubagentSpec struct {
 	AllowedToolNames         []string
 	ForceIrreversibleActions bool
 	ForceBlindEvaluation     bool
-	ExtraCaveats             []any
+	// ExtraCaveats holds Caveat strings ("NoExternalContent", "DisclosableOnly") or
+	// structured objects (e.g. map[string]any{"MaxDisclosure": "Public"}).
+	ExtraCaveats []any
 }
 
 // GeminiCachedSplit is the result of [Layout.GeminiCachedSplit].
@@ -764,6 +774,46 @@ func (l Layout) Erase(keyIDs, subjects []string) (*EraseResult, error) {
 		return nil, err
 	}
 	return &EraseResult{Layout: Layout{r.Layout}, Report: r.Report}, nil
+}
+
+// TightenPolicy monotonically tightens this layout's AttemptPolicy and re-renders.
+func (l Layout) TightenPolicy(policy map[string]any) (*Compiled, error) {
+	return compiled("tighten_policy", map[string]any{"layout": l.text, "policy": policy})
+}
+
+// CompileL0 compiles a raw L0ContextInput JSON object (e.g. returned by [Layout.ForkSubagent]).
+func CompileL0(input json.RawMessage, tokenScale uint32) (*Compiled, error) {
+	args := map[string]any{"input": input}
+	if tokenScale != 0 {
+		args["token_scale"] = tokenScale
+	}
+	return compiled("compile_l0", args)
+}
+
+// SignLayout authenticates a stored layout string using HMAC-SHA256 (HS256).
+func SignLayout(layout Layout, key []byte, keyID string) (string, error) {
+	args := map[string]any{
+		"layout":  layout.text,
+		"key_b64": base64.StdEncoding.EncodeToString(key),
+	}
+	if keyID != "" {
+		args["key_id"] = keyID
+	}
+	var envelope json.RawMessage
+	if err := call("sign_layout", args, &envelope); err != nil {
+		return "", err
+	}
+	return string(envelope), nil
+}
+
+// VerifySignedLayout verifies an HMAC-SHA256 envelope returned by [SignLayout].
+func VerifySignedLayout(envelope string, key []byte) (Layout, error) {
+	var text string
+	err := call("verify_signed_layout", map[string]any{
+		"envelope": envelope,
+		"key_b64":  base64.StdEncoding.EncodeToString(key),
+	}, &text)
+	return Layout{text}, err
 }
 
 // CacheExplanation says what a prompt cache can still reuse.

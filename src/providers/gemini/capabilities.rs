@@ -20,11 +20,17 @@ pub(crate) fn capabilities(model: &str) -> TargetCapabilities {
         replays_reasoning: true,
         thinking: ThinkingMode::GenerationConfig,
         effort_levels: effort_levels(model),
-        // Gemini 3 and later always think, and so does 2.5 Pro.
+        // Gemini 3 and later always think, and so does 2.5 Pro. Strip any Vertex resource
+        // path (`projects/.../models/...`) so "projects" does not falsely match "pro".
         can_disable_reasoning: takes_budget_only(model) && !has_token(model, "pro"),
+        use_max_tokens_field: false,
+        omit_false_tool_strict: false,
+        omit_model_field: false,
+        anthropic_version_body: None,
     }
 }
 
+/// Strips any Vertex AI resource path prefix (`projects/.../locations/.../models/`).
 fn base_name(model: &str) -> &str {
     model.rsplit('/').next().unwrap_or(model)
 }
@@ -61,6 +67,7 @@ fn takes_budget_only(model: &str) -> bool {
 /// Thinking levels by model (checked 2026-12-23).
 fn effort_levels(model: &str) -> Vec<ReasoningEffort> {
     use ReasoningEffort::{High, Low, Medium, Minimal};
+    let model = base_name(model);
     if takes_budget_only(model) {
         vec![]
     } else if gemini_version(model) == Some((3, 0)) && has_token(model, "pro") {

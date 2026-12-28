@@ -55,7 +55,16 @@ defmodule CtxIr.MixProject do
       description:
         "Context compiler for LLM agents: labelled inputs in, a budgeted, cache-stable provider request out",
       source_url: "https://github.com/100latent/ctx-ir",
+      package: package(),
       deps: []
+    ]
+  end
+
+  defp package do
+    [
+      licenses: ["MIT", "Apache-2.0"],
+      links: %{"GitHub" => "https://github.com/100latent/ctx-ir"},
+      files: ~w(lib native/src native/Cargo.toml native/build.rs mix.exs README.md .formatter.exs)
     ]
   end
 

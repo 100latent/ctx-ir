@@ -134,6 +134,11 @@ public final class ContextBuilder extends History<ContextBuilder> {
         return set("multimodal_tool_responses", enabled);
     }
 
+    /** Portable streaming toggle (ignored in body on Gemini; use {@code :streamGenerateContent?alt=sse}). */
+    public ContextBuilder stream(boolean enabled) {
+        return set("stream", enabled);
+    }
+
     public ContextBuilder capabilities(Object capabilities) {
         return set("capabilities", capabilities);
     }

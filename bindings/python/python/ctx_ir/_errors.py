@@ -41,12 +41,20 @@ class CtxIrError(Exception):
     kind: ErrorKind
     message: str
     detail: str | None
+    budget_shortfall: tuple[int, int] | None
 
-    def __init__(self, kind: ErrorKind, message: str, detail: str | None = None) -> None:
+    def __init__(
+        self,
+        kind: ErrorKind,
+        message: str,
+        detail: str | None = None,
+        budget_shortfall: tuple[int, int] | None = None,
+    ) -> None:
         super().__init__(kind, message)
         self.kind = kind
         self.message = message
         self.detail = detail
+        self.budget_shortfall = budget_shortfall
 
     def __str__(self) -> str:
         return f"{self.kind}: {self.message}"

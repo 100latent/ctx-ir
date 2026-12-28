@@ -6,8 +6,13 @@
 
 - Finite-lattice information-flow control (`evaluate_ifc`) and deterministic redaction (`project_atom`).
 - Strict `ProvenanceOrigin::TrustedDeterministic` restriction for Zones 0–3 (`ToolCatalog`, `TenantPolicy`, `RolePlaybook`, `FrozenFacts`), keeping `SenderSupplied`, `ToolSupplied`, and `ExternalWeb` content out of provider `system`, `developer`, and `systemInstruction` slots (with `InstructionRole::System`, out of the single OpenAI `system` message). The optional opening turn is caller-configured trusted text sent in the user role, never in an instruction slot.
-- Per-tool action permissions (`AttemptPolicy::tool_permissions`). Under `MixedToolRule::RedactContent` the compiler enforces them. Under `RefuseCalls` they hold only if the application calls `L2Layout::authorize_tool_call`, on the layout that produced the response, before running each tool.
+- Per-tool action permissions (`AttemptPolicy::tool_permissions`). Under `MixedToolRule::RedactContent` the compiler enforces them. Under `RefuseCalls` they hold only if the application calls `Session::authorized_tool_calls` (or `authorize_tool_call` on the exact rendered snapshot) before running each tool.
+- Authenticated persistence: use `stored::to_hmac_signed_session_json` / `from_hmac_signed_session_json` (Rust) or `sign_layout` / `verify_signed_layout` (bindings) to authenticate stored layouts and sessions (`alg`, `kid`, version, and payload) in constant time.
+- Complete live erasure: `L2Layout::erase` expands `content_key_ids` transitively across all zones (0–5), matches both `Subjects` and `ExecutionAndSubjects`, fails closed on required Zones 0–2, drops matching Zone 3 facts, and replaces erased tool-call arguments with opaque tombstones without payload digests.
+- Streaming IFC taint preservation: Gemini `groundingMetadata` / `urlContextMetadata` and Anthropic `citations_delta` are preserved through streaming so web-grounded replies carry `ExternalWeb` taint.
 - Cryptographic slot-digest and structural envelope verification (`materialize`, `lift_envelope`, `validate_wire_artifact`).
+
+See [docs/THREAT_MODEL.md](./docs/THREAT_MODEL.md) for concrete attack walkthroughs and residual risks.
 
 Out of scope for this library:
 
@@ -18,10 +23,10 @@ Out of scope for this library:
 
 ## Supported Versions
 
-| Version | Supported |
-|---|---|
-| `0.2.x` | Yes |
-| `0.1.x` | Yes |
+| Version | Supported | Notes |
+|---|---|---|
+| `0.2.x` | Yes | Current minor release |
+| `0.1.x` | Security fixes (60-day EOL window after next minor) | Upgrade to latest minor |
 
 ## Reporting a Vulnerability
 

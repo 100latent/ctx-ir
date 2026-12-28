@@ -51,8 +51,15 @@ func (m *module) acquire(ctx context.Context) (api.Module, error) {
 	return m.runtime.InstantiateModule(ctx, m.compiled, wazero.NewModuleConfig().WithName(""))
 }
 
+const maxIdleInstances = 32
+
 func (m *module) release(instance api.Module) {
 	m.mu.Lock()
+	if len(m.idle) >= maxIdleInstances {
+		m.mu.Unlock()
+		_ = instance.Close(context.Background())
+		return
+	}
 	m.idle = append(m.idle, instance)
 	m.mu.Unlock()
 }

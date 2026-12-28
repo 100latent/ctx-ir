@@ -1,6 +1,8 @@
 package ctxir;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /** Prompt-cache diagnostics and token calibration. */
@@ -39,5 +41,35 @@ public final class CtxIr {
      */
     public static int calibrationPermille(long estimated, long actual) {
         return Core.call("calibration_permille", Map.of("estimated", estimated, "actual", actual)).intValue();
+    }
+
+    /** Compiles a raw {@code L0ContextInput} JSON object (e.g. returned by {@link Layout#forkSubagent}). */
+    public static Compiled compileL0(Object input, Integer tokenScale) {
+        Map<String, Object> args = new LinkedHashMap<>();
+        args.put("input", input);
+        if (tokenScale != null) {
+            args.put("token_scale", tokenScale);
+        }
+        return Compiled.from(Core.call("compile_l0", args));
+    }
+
+    /** Authenticates a layout string using HMAC-SHA256 (HS256). */
+    public static String signLayout(Layout layout, byte[] key, String keyId) {
+        Map<String, Object> args = new LinkedHashMap<>();
+        args.put("layout", layout.json());
+        args.put("key_b64", Base64.getEncoder().encodeToString(key));
+        if (keyId != null) {
+            args.put("key_id", keyId);
+        }
+        return Core.call("sign_layout", args).toString();
+    }
+
+    /** Verifies an HMAC-SHA256 signed layout envelope returned by {@link #signLayout}. */
+    public static Layout verifySignedLayout(String envelope, byte[] key) {
+        String text = Core.call(
+                        "verify_signed_layout",
+                        Map.of("envelope", envelope, "key_b64", Base64.getEncoder().encodeToString(key)))
+                .textValue();
+        return new Layout(text);
     }
 }

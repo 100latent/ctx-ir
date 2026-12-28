@@ -21,6 +21,10 @@ pub(crate) fn capabilities(model: &str) -> TargetCapabilities {
         },
         effort_levels: effort_levels(model),
         can_disable_reasoning: !always_thinks(model),
+        use_max_tokens_field: false,
+        omit_false_tool_strict: false,
+        omit_model_field: false,
+        anthropic_version_body: None,
     }
 }
 

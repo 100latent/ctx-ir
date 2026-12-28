@@ -32,6 +32,7 @@ internal sealed class Core : IDisposable
 
     // An instance runs one call at a time and keeps no state between calls, so concurrent
     // callers each get their own and idle ones are reused.
+    private const int MaxIdleInstances = 32;
     private static readonly ConcurrentBag<Core> Idle = [];
 
     private readonly Store store = new(Engine);
@@ -68,18 +69,26 @@ internal sealed class Core : IDisposable
             core.Dispose();
             throw;
         }
-        Idle.Add(core);
+        if (Idle.Count < MaxIdleInstances) Idle.Add(core);
+        else core.Dispose();
 
         var envelope = JsonSerializer.Deserialize<JsonElement>(response);
         if (envelope.TryGetProperty("error", out var error))
         {
-            var detail = error.TryGetProperty("detail", out var detailProp) && detailProp.ValueKind == JsonValueKind.String
-                ? detailProp.GetString()
+            string? detail = error.TryGetProperty("detail", out var d) && d.ValueKind == JsonValueKind.String
+                ? d.GetString()
+                : null;
+            BudgetShortfall? shortfall = error.TryGetProperty("budget_shortfall", out var sf)
+                && sf.ValueKind == JsonValueKind.Object
+                ? new BudgetShortfall(
+                    sf.GetProperty("required_tokens").GetUInt32(),
+                    sf.GetProperty("usable_budget").GetUInt32())
                 : null;
             throw new CtxIrException(
                 error.GetProperty("kind").GetString()!,
                 error.GetProperty("message").GetString()!,
-                detail);
+                detail,
+                shortfall);
         }
         return envelope.GetProperty("ok");
     }

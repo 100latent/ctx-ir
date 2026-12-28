@@ -1,13 +1,14 @@
 //! A multi-turn agent loop with `Session`: compile the prefix once, then append each new
 //! turn so Zones 0-4 stay byte-identical and the provider's prompt cache keeps hitting.
 //!
+//! Uses only the stable public API (no `unstable-internals` required).
+//!
 //! Run with `cargo run --example agent_loop`.
 
-use ctx_ir::{
-    builder::ContextBuilder,
-    l0::{ProviderTarget, SecurityLabel, TurnGroup},
-    CompilePipelineError, FramingAwareOracle, MeasureOracle, Session,
-};
+use ctx_ir::compaction::CompactionSettings;
+use ctx_ir::l0::{ProviderTarget, SecurityLabel, TurnGroup};
+use ctx_ir::prelude::*;
+use ctx_ir::MeasureOracle;
 use serde_json::json;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -55,17 +56,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Appends `turn`, first replacing all but the newest turn with a summary when it does not
-/// fit. A real agent would have a model write the summary.
+/// fit. Uses `Session::turn_count()` and `Session::turns_to_compact()` on the stable API.
 fn append_or_compact<O: MeasureOracle>(
     session: &mut Session<O>,
     turn: TurnGroup,
 ) -> Result<(), CompilePipelineError> {
+    let incoming = session.oracle().measure_turn(&turn);
+    let _advice = session.compaction_advice(&CompactionSettings::default(), incoming)?;
     match session.append(turn.clone(), vec![]) {
         Err(e) if e.budget_shortfall().is_some() => {
-            let turns = session.layout().zone5_history_and_deltas().turn_count();
-            println!("compacting {} turns: {e}", turns - 1);
+            let to_compact = session.turn_count().saturating_sub(1);
+            let _old_turns = session.turns_to_compact(to_compact);
+            println!("compacting {to_compact} turns: {e}");
             session.compact(
-                turns - 1,
+                to_compact,
                 format!("summary-{}", turn.turn_index),
                 "The user asked where their orders are. Every order so far has shipped.",
                 &SecurityLabel::bottom(),

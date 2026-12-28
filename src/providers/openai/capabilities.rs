@@ -19,6 +19,10 @@ pub(crate) fn capabilities(provider: ProviderTarget, model: &str) -> TargetCapab
         thinking: ThinkingMode::Effort,
         effort_levels: effort_levels(provider, model),
         can_disable_reasoning: !always_reasons(model),
+        use_max_tokens_field: false,
+        omit_false_tool_strict: false,
+        omit_model_field: false,
+        anthropic_version_body: None,
     }
 }
 

@@ -76,6 +76,21 @@ var second = first.Layout.AppendReply(reply, outputs);
 The [adoption guide](https://github.com/100latent/ctx-ir/blob/main/docs/ADOPTING.md) covers
 labels, budgets and persistence.
 
+## Examples
+
+Runnable examples live in [`examples/`](./examples) (build the WebAssembly module first):
+
+- [`examples/CompileDemo/Program.cs`](./examples/CompileDemo/Program.cs) — compiles across
+  all four provider targets, checks web redaction under `IrreversibleActions`, appends a
+  delta, explains cache preservation, and compacts a turn.
+- [`examples/AgentLoop/Program.cs`](./examples/AgentLoop/Program.cs) — runs a 12-step agent
+  loop that preserves the cached prefix and compacts automatically on budget exhaustion.
+
+```bash
+dotnet run --project examples/CompileDemo
+dotnet run --project examples/AgentLoop
+```
+
 ## Development
 
 Build the WebAssembly file as above, then run `dotnet test csharp/tests`.

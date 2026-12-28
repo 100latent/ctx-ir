@@ -527,6 +527,86 @@ def test_new_wrappers_and_importers():
     assert b"hi" in resp.body
 
 
+def test_adoption_readiness_upgrades():
+    from ctx_ir import compile_l0, sign_layout, verify_signed_layout
+
+    first = (
+        ContextBuilder("Anthropic", "claude-sonnet-5-5", stream=True)
+        .system("sys", "Be concise.")
+        .user("Hello")
+        .compile()
+    )
+    assert json.loads(first.body)["stream"] is True
+
+    # cache_change is now populated on subsequent steps.
+    second = first.layout.append(Turn().user("Follow up"))
+    assert second.receipt["cache_change"] is not None
+
+    # HMAC sign/verify round-trip.
+    key = b"secret-signing-key"
+    env = sign_layout(first.layout, key, key_id="k1")
+    restored = verify_signed_layout(env, key)
+    assert restored.to_json() == first.layout.to_json()
+    with pytest.raises(CtxIrError) as err_info:
+        verify_signed_layout(env, b"wrong")
+    assert err_info.value.kind == "state"
+
+    # TightenPolicy + ForkSubagent + compile_l0.
+    tightened = first.layout.tighten_policy({"irreversible_actions": True})
+    assert tightened.layout.to_json() != first.layout.to_json()
+    child_l0 = first.layout.fork_subagent(
+        "child-1", extra_caveats=["NoExternalContent", {"MaxDisclosure": "Internal"}]
+    )
+    label = {
+        "authority": "UserInput",
+        "disclosure": "Internal",
+        "provenance": "SenderSupplied",
+        "content_key_ids": [],
+        "encryption_scope": "Tenant",
+    }
+    child_l0["history"] = [
+        {
+            "turn_index": 0,
+            "aggregated_label": label,
+            "parts": [
+                {"id": "u0", "role": "UserText", "label": label, "atom": {"Text": "Child task"}}
+            ],
+        }
+    ]
+    child = compile_l0(child_l0)
+    assert b"Child task" in child.body
+
+    # budget_shortfall on budget errors.
+    with pytest.raises(CtxIrError) as b_err:
+        ContextBuilder("Anthropic", "claude-sonnet-5-5", context_window=5_000, max_output_tokens=4_900).user("Hi").compile()
+    assert b_err.value.kind == "budget"
+    assert b_err.value.budget_shortfall is not None
+
+    # Reply citations.
+    reply = first.layout.parse_reply(
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "Fact.",
+                    "citations": [
+                        {
+                            "type": "web_search_result_location",
+                            "url": "https://example.com",
+                            "title": "Ex",
+                            "cited_text": "Fact.",
+                        }
+                    ],
+                }
+            ],
+            "stop_reason": "end_turn",
+        }
+    )
+    assert len(reply.citations) == 1
+
+
 def test_public_type_aliases_in_all():
     import ctx_ir
 

@@ -282,7 +282,6 @@ fn should_cache_zone4(layout: &L2Layout) -> bool {
             .all(crate::lineage::is_notice)
             && layout.opening_turn.is_some())
 }
-
 pub(crate) fn lower_cached_split(
     layout: &L2Layout,
     cached_content_name: &str,
@@ -316,9 +315,14 @@ pub(crate) fn lower_cached_split(
     let cache_zone4 = should_cache_zone4(layout);
 
     let mut b = WireJsonBuilder::new(ProviderTarget::Gemini, layout.target_model.model_id.clone());
+    let cache_model = if layout.target_model.model_id.contains('/') {
+        layout.target_model.model_id.clone()
+    } else {
+        format!("models/{}", layout.target_model.model_id)
+    };
     b.push_literal("{\"model\":");
     b.push_json_string_slot(
-        &layout.target_model.model_id,
+        &cache_model,
         SlotMeta {
             origin: ProvenanceOrigin::TrustedDeterministic,
             producer_ref: "target_model:model_id".into(),
@@ -350,8 +354,8 @@ pub(crate) fn lower_cached_split(
         b.push_literal("],\"role\":\"user\"}]");
     }
     emit_system_instruction(&mut b, layout)?;
-    emit_tool_config(&mut b, layout)?;
     emit_tools(&mut b, layout)?;
+    emit_tool_config(&mut b, layout)?;
     if let Some(secs) = ttl_seconds {
         b.push_literal(&format!(",\"ttl\":\"{secs}s\""));
     }

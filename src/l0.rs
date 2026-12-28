@@ -1054,6 +1054,12 @@ pub struct RequestParams {
     /// Opt-in Gemini 3 native `functionResponse.parts` for tool-result media.
     #[serde(default, skip_serializing_if = "is_false")]
     pub multimodal_tool_responses: bool,
+    /// Portable streaming flag. Emits `"stream": true` for Anthropic and OpenAI (plus
+    /// `"stream_options": {"include_usage": true}` on OpenAI Chat Completions unless
+    /// overridden via `extra`). Ignored in the body on Gemini, where streaming is selected
+    /// via the `:streamGenerateContent?alt=sse` URL.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stream: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -1071,6 +1077,7 @@ impl RequestParams {
             && self.reasoning_summary.is_none()
             && !self.include_thoughts
             && !self.multimodal_tool_responses
+            && !self.stream
             && self.extra.is_empty()
     }
 }
