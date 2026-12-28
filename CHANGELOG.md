@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Minimum Rust version
+- Raised the minimum supported Rust version from 1.75 to 1.85, which current dependencies (`sha2` 0.11) need.
+
 ### Waves 0–3: Security hardening, provider controls, multimodal, server tools, caching, session/erasure, BPE, bindings, fuzzing & CI
 - **Security & soundness hardening**: tightened `is_redacted_json` key allowlist & digit-only length check; checked `compute_usable_budget`, Zone 3 `blind_evaluation`, Zone 4 `escaped_xml` + IFC redaction, cross-turn `call_id` uniqueness, and delta media validation in `L1Plan::verify` / `L2Layout::verify`; computed `attempt_taint` after `leading_trim`; omitted reasoning-only empty turns and mapped `HiredDelegationPrivateWithOutside` -> `OmissionReason::HiredDelegationMixBlocked`; updated `HistoryEditor` to match `opaque_handle` and re-redact stale parts; checked policy/taint, duplicate top-level `"role"` keys, and top-level `"tools"` in `audit::verify_independent_audit`; added `"cachedContent"` to Gemini reserved keys; propagated parent lineage in `fork_subagent`; auto-labeled imported assistant output in `ContextBuilder::import` (with `import_unlabeled` opt-out).
 - **Provider controls & importers**: added `StructuredOutput`, `ToolChoice`, `ReasoningSummary`, `parallel_tool_calls`, `include_encrypted_reasoning`, `include_thoughts`, `multimodal_tool_responses`, `tool_strict` across all 4 providers (Anthropic rejects thinking + forced `tool_choice`). Added Anthropic `tool_result` image/document import, OpenAI Chat `reasoning_content`/`refusal`/PDF/audio import, `import_openai_responses`, and `import_gemini_contents` (with FIFO call/response pairing).
