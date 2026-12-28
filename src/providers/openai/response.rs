@@ -470,7 +470,7 @@ impl ResponsesAccumulator {
 
     pub fn finish(self) -> Option<Value> {
         let mut response = self.response.filter(Value::is_object)?;
-        if response["output"].as_array().map_or(true, Vec::is_empty) {
+        if response["output"].as_array().is_none_or(Vec::is_empty) {
             response["output"] = self.items.into_values().collect();
         }
         Some(response)

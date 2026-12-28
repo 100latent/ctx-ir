@@ -861,7 +861,7 @@ pub(crate) fn validate_server_tools(
                 || server_url
                     .strip_prefix("https://")
                     .and_then(|r| r.split(['/', '?', '#']).next())
-                    .map_or(true, |a| a.is_empty() || a.contains('@'))
+                    .is_none_or(|a| a.is_empty() || a.contains('@'))
             {
                 return Err(CompileError::InconsistentState(
                     "RemoteMcp server_url must be a credential-free https:// URL".into(),

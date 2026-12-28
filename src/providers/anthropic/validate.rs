@@ -28,7 +28,7 @@ fn validate_anthropic_image(block: &serde_json::Value) -> Result<(), L3Error> {
                     "Anthropic image"
                 },
             )?;
-            if src["data"].as_str().map_or(true, str::is_empty) {
+            if src["data"].as_str().is_none_or(str::is_empty) {
                 return Err(L3Error::ValidationFailed(
                     "Anthropic base64 media block has no data".into(),
                 ));
@@ -100,7 +100,7 @@ pub(crate) fn validate(
     if obj
         .get("messages")
         .and_then(|v| v.as_array())
-        .map_or(true, Vec::is_empty)
+        .is_none_or(Vec::is_empty)
     {
         return Err(L3Error::EmptyConversation);
     }
@@ -287,7 +287,7 @@ pub(crate) fn validate(
                 && block
                     .get("text")
                     .and_then(|v| v.as_str())
-                    .map_or(true, |t| t.trim().is_empty())
+                    .is_none_or(|t| t.trim().is_empty())
             {
                 return Err(L3Error::ValidationFailed(
                     "Anthropic text content blocks must contain non-whitespace text".into(),
