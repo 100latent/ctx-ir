@@ -47,7 +47,7 @@ fn validate_openai_content<'a>(
                     if item
                         .get("name")
                         .and_then(|v| v.as_str())
-                        .map_or(true, |s| s.trim().is_empty())
+                        .is_none_or(|s| s.trim().is_empty())
                     {
                         return Err(L3Error::ValidationFailed(
                             "OpenAI Responses function_call requires non-empty `name`".into(),
@@ -119,7 +119,7 @@ fn validate_openai_content<'a>(
                     if func
                         .get("name")
                         .and_then(|v| v.as_str())
-                        .map_or(true, |s| s.trim().is_empty())
+                        .is_none_or(|s| s.trim().is_empty())
                     {
                         return Err(L3Error::ValidationFailed(
                             "OpenAI Chat Completions tool_call function requires non-empty `name`"
@@ -240,7 +240,7 @@ fn validate_openai_content<'a>(
                 if !matches!(fmt, "wav" | "mp3")
                     || part["input_audio"]["data"]
                         .as_str()
-                        .map_or(true, str::is_empty)
+                        .is_none_or(str::is_empty)
                 {
                     return Err(L3Error::ValidationFailed(
                         "OpenAI input_audio requires non-empty data and format wav or mp3".into(),
@@ -284,7 +284,7 @@ pub(crate) fn validate(
     if obj
         .get(items_key)
         .and_then(|v| v.as_array())
-        .map_or(true, Vec::is_empty)
+        .is_none_or(Vec::is_empty)
     {
         return Err(L3Error::EmptyConversation);
     }
@@ -351,7 +351,7 @@ pub(crate) fn validate(
             if fn_obj
                 .get("name")
                 .and_then(|v| v.as_str())
-                .map_or(true, |s| s.trim().is_empty())
+                .is_none_or(|s| s.trim().is_empty())
             {
                 return Err(L3Error::ValidationFailed(
                     "OpenAI function tool must have non-empty `name`".into(),
