@@ -12,7 +12,7 @@ use ctx_ir::{compile_to_l2, compile_to_l3, FramingAwareOracle};
 use serde_json::json;
 use std::collections::BTreeSet;
 
-/// Pure zero-dependency deterministic SplitMix64 PRNG for MSRV-1.75-safe property tests.
+/// Pure zero-dependency deterministic SplitMix64 PRNG for MSRV-1.85-safe property tests.
 struct Rng(u64);
 
 impl Rng {

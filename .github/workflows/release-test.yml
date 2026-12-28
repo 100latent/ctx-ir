@@ -28,7 +28,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Check manifest and lockfile versions are in sync
@@ -76,12 +76,12 @@ jobs:
           command-arguments: advisories licenses bans
 
   msrv-gate:
-    name: MSRV 1.75 gate
+    name: MSRV 1.85 gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.75.0
-      - name: Check MSRV 1.75 (no-default-features lib + all targets)
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: Check MSRV 1.85 (no-default-features lib + all targets)
         run: |
           cargo check --no-default-features --lib
           cargo check --all-targets
@@ -94,7 +94,7 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Chat template checks
@@ -115,23 +115,23 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.10"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: bindings/go/go.mod
           cache-dependency-path: bindings/go/go.sum
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
           cache: maven
           cache-dependency-path: bindings/java/pom.xml
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
       - uses: erlef/setup-beam@v1

@@ -1,5 +1,5 @@
 # A separate workspace, so binding toolchains never touch the ctx-ir crate's own
-# dependency tree or its Rust 1.75 MSRV.
+# dependency tree or its Rust 1.85 MSRV.
 [workspace]
 resolver = "2"
 members = ["core", "elixir/native", "python", "js/wasm"]

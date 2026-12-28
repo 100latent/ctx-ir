@@ -15,6 +15,9 @@ Prompt caches are reset once for requests that use these features:
 - OpenAI Responses: `ServerTool::RemoteMcp` emits `require_approval` when set (`Some(...)`) and `parse_responses` parses `"mcp_approval_request"` as a `ServerToolExchange` (tainting `ExternalWeb`).
 - All providers: `server_tools` participate in `compute_frozen_prefix_digest` when non-empty and are canonically sorted by JCS JSON when `sort_tools` is enabled.
 
+### Minimum Rust version
+- Raised the minimum supported Rust version from 1.75 to 1.85, which current dependencies (`sha2` 0.11) need.
+
 ### Pre-release SemVer, schema, security & release-gate fixes (v0.3.0)
 - **Public API & SemVer lock-in freeze (breaking)**:
   - Bumped `L0_SCHEMA_VERSION = 2` (reads `1..=2`) and `LAYOUT_VERSION = 2` (reads `1..=2`).

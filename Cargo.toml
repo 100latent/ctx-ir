@@ -2,7 +2,7 @@
 name = "ctx-ir"
 version = "0.3.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.85"
 description = "Pure, zero-I/O multi-level Context Compiler IR (L0 -> IFC -> L1 -> L2 -> L3) with invertible wire envelope lens for LLM agents"
 repository = "https://github.com/100latent/ctx-ir"
 homepage = "https://github.com/100latent/ctx-ir"
@@ -31,7 +31,7 @@ serde = { version = "1", features = ["derive"] }
 # Digests cover floats inside tool schemas and facts, so a saved layout must parse back to
 # exactly the same numbers.
 serde_json = { version = "1", features = ["float_roundtrip"] }
-sha2 = "0.10"
+sha2 = "0.11"
 
 [dev-dependencies]
 # Tests and examples may reach the compiler stages. `bindings/core` builds without the

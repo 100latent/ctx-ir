@@ -93,7 +93,7 @@ jobs:
         with:
           name: ctx-ir-wasm
           path: bindings/target/wasm32-unknown-unknown/wasm
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - name: Build and pack package
@@ -120,7 +120,7 @@ jobs:
         with:
           name: ctx-ir-wasm
           path: bindings/go
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: bindings/go/go.mod
       - name: Test Go module
@@ -137,7 +137,7 @@ jobs:
         with:
           name: ctx-ir-wasm
           path: bindings/target/wasm32-unknown-unknown/wasm
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
@@ -159,7 +159,7 @@ jobs:
         with:
           name: ctx-ir-wasm
           path: bindings/target/wasm32-unknown-unknown/wasm
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
       - name: Test and pack C#
@@ -298,7 +298,7 @@ jobs:
         with:
           name: npm-package
           path: npm-dist
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
@@ -326,7 +326,7 @@ jobs:
         with:
           name: nuget-package
           path: nuget-dist
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
       - name: Publish to NuGet (when NUGET_API_KEY configured)
