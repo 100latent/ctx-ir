@@ -5,7 +5,7 @@ use crate::{
     to_json, BindingError,
 };
 use ctx_ir::{
-    l0::{ContentAtom, SecurityLabel, TurnGroup, TurnPartRole},
+    l0::{ContentAtom, DisclosureScope, SecurityLabel, TurnGroup, TurnPartRole},
     lineage::Lineage,
     receipt::CacheFingerprint,
     replay::needs_unchanged_history,
@@ -169,6 +169,7 @@ pub(crate) fn into_turn(
     layout: &L2Layout,
     outputs: Vec<OutputSpec>,
     derived_from: Vec<String>,
+    default_disclosure: Option<DisclosureScope>,
 ) -> Result<(TurnGroup, Lineage), BindingError> {
     let StoredReply {
         request,
@@ -196,6 +197,8 @@ pub(crate) fn into_turn(
         output.is_error = spec.is_error;
         if let Some(label) = spec.label {
             output = output.with_label(spec::label(label)?);
+        } else if let Some(disclosure) = default_disclosure {
+            output = output.with_label(SecurityLabel::tool_output().with_disclosure(disclosure));
         }
         tool_outputs.push(output);
         sources.insert(spec.call_id, spec.sources);

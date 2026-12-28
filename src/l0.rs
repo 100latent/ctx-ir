@@ -221,6 +221,15 @@ impl EncryptionScope {
         }
     }
 
+    /// Collapses empty subject sets to their canonical scope (`Tenant` / `Execution`).
+    pub fn normalized(&self) -> Self {
+        match self {
+            Self::Subjects(s) if s.is_empty() => Self::Tenant,
+            Self::ExecutionAndSubjects(s) if s.is_empty() => Self::Execution,
+            other => other.clone(),
+        }
+    }
+
     fn decompose(&self) -> (bool, BTreeSet<String>) {
         match self {
             Self::Tenant => (false, BTreeSet::new()),
@@ -356,7 +365,7 @@ impl SecurityLabel {
             disclosure: self.disclosure,
             provenance: self.provenance,
             content_key_ids: keys.into_iter().collect(),
-            encryption_scope: self.encryption_scope.clone(),
+            encryption_scope: self.encryption_scope.normalized(),
         }
     }
 
@@ -460,6 +469,13 @@ pub fn validate_policy(policy: &AttemptPolicy) -> Result<(), L0Error> {
         && policy.provenance_ceiling().is_outside()
     {
         return Err(L0Error::HiredDelegationSideUnchosen);
+    }
+    if let Some(ref perms) = policy.tool_permissions {
+        for tool in perms.max_disclosure.keys() {
+            if !perms.max_provenance.contains_key(tool) {
+                return Err(L0Error::ToolWithoutPermission(tool.clone()));
+            }
+        }
     }
     Ok(())
 }

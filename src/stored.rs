@@ -329,6 +329,7 @@ pub fn to_signed_json(
     layout: &L2Layout,
     sign: impl FnOnce(&[u8]) -> String,
 ) -> Result<String, StoredLayoutError> {
+    layout.verify().map_err(StoredLayoutError::Inconsistent)?;
     let payload = to_json(layout)?;
     let signature = sign(payload.as_bytes());
     serde_json::to_string(&SignedEnvelope {
@@ -377,6 +378,7 @@ pub fn to_hmac_signed_json(
     key: &[u8],
     key_id: Option<&str>,
 ) -> Result<String, StoredLayoutError> {
+    layout.verify().map_err(StoredLayoutError::Inconsistent)?;
     let payload = to_json(layout)?;
     let alg = "HS256";
     let signing_input = hmac_signing_input("layout", alg, key_id, LAYOUT_VERSION, &payload);

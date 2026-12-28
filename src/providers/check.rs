@@ -19,35 +19,12 @@ pub(crate) fn check_image_mime(
 }
 
 /// Validates a strict credential-free printable ASCII `https://` URL without spaces,
-/// CRLF, or backslashes, matching `crate::media::validate_image_url` rules plus backslash
-/// rejection.
+/// CRLF, backslashes, empty hosts, or malformed ports.
 pub(crate) fn check_https_url(url: Option<&str>, what: &str) -> Result<(), L3Error> {
     let u =
         url.ok_or_else(|| L3Error::ValidationFailed(format!("{what} must be an https:// URL")))?;
-    if u.len() > crate::media::MAX_IMAGE_URL_LEN {
-        return Err(L3Error::ValidationFailed(format!(
-            "{what} exceeds maximum length of {} bytes",
-            crate::media::MAX_IMAGE_URL_LEN
-        )));
-    }
-    let rest = u
-        .strip_prefix("https://")
-        .ok_or_else(|| L3Error::ValidationFailed(format!("{what} must start with `https://`")))?;
-    if !u.bytes().all(|b| (0x21..0x7f).contains(&b) && b != b'\\') {
-        return Err(L3Error::ValidationFailed(format!(
-            "{what} must be printable ASCII without spaces, control characters, or backslashes"
-        )));
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        return Err(L3Error::ValidationFailed(format!("{what} has no host")));
-    }
-    if authority.contains('@') {
-        return Err(L3Error::ValidationFailed(format!(
-            "{what} must not carry credentials (user:pass@)"
-        )));
-    }
-    Ok(())
+    crate::media::validate_https_url(u)
+        .map_err(|detail| L3Error::ValidationFailed(format!("{what}: {detail}")))
 }
 
 pub(crate) fn check_image_url(

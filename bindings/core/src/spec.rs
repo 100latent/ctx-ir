@@ -10,9 +10,9 @@ use ctx_ir::{
     },
     l0::{
         AttemptPolicy, AuthorityTier, ContentAtom, DisclosureScope, FactBlock, FactStatus,
-        InstructionRole, L0ContextInput, PriorityTier, ProvenanceOrigin, ProviderTarget,
-        ReasoningSummary, SecurityLabel, ServerTool, StructuredOutput, TargetModelSpec, ToolChoice,
-        TurnGroup,
+        InstructionRole, L0ContextInput, L0Error, OptionalZone, PriorityTier, ProvenanceOrigin,
+        ProviderTarget, ReasoningSummary, Retention, SecurityLabel, ServerTool, SourceUnit,
+        StructuredOutput, TargetModelSpec, ToolChoice, TurnGroup,
     },
     lineage::{Lineage, StaleAction},
     permissions::{MixedToolRule, ToolPermissions},
@@ -386,12 +386,16 @@ pub(crate) enum UnitOp {
         id: String,
         content: Content,
         priority: PriorityTier,
+        #[serde(default)]
+        label: Option<Value>,
     },
     Retrieved {
         id: String,
         content: Content,
         provenance: ProvenanceOrigin,
         priority: PriorityTier,
+        #[serde(default)]
+        label: Option<Value>,
     },
     /// Where the unit before it was read from.
     ReadFrom {
@@ -689,13 +693,46 @@ impl UnitOp {
                 id,
                 content,
                 priority,
+                label: None,
             } => b.memory(id, content.into_atom()?, priority),
+            Self::Memory {
+                id,
+                content,
+                priority,
+                label: Some(l),
+            } => {
+                let score_bp = priority_score_bp(priority);
+                let label = label(l)?;
+                let retention = Retention::Optional {
+                    tier: priority,
+                    score_bp,
+                    zone_hint: OptionalZone::MissionMemory,
+                };
+                b.unit(SourceUnit::new(id, label, retention, content.into_atom()?))
+            }
             Self::Retrieved {
                 id,
                 content,
                 provenance,
                 priority,
+                label: None,
             } => b.retrieved(id, content.into_atom()?, provenance, priority),
+            Self::Retrieved {
+                id,
+                content,
+                provenance: _,
+                priority,
+                label: Some(l),
+            } => {
+                let score_bp = priority_score_bp(priority);
+                let label = label(l)?;
+                let retention = Retention::Optional {
+                    tier: priority,
+                    score_bp,
+                    zone_hint: OptionalZone::MissionMemory,
+                };
+                b.unit(SourceUnit::new(id, label, retention, content.into_atom()?))
+            }
             Self::ReadFrom { source, version } => b.read_from(source, version),
             Self::DerivedFrom { parents } => b.derived_from(parents),
         })
@@ -872,10 +909,32 @@ impl ContextSpec {
         for op in self.units {
             b = op.apply(b)?;
         }
+        let mut saw_history_item = false;
         for op in self.history {
+            match &op {
+                HistoryOp::ReadFrom { .. } | HistoryOp::DerivedFrom { .. } => {
+                    if !saw_history_item {
+                        return Err(L0Error::UnattachedLineage.into());
+                    }
+                }
+                HistoryOp::AssistantLabel { .. } => {}
+                _ => {
+                    saw_history_item = true;
+                }
+            }
             b = op.apply(b)?;
         }
         Ok(b.build()?)
+    }
+}
+
+fn priority_score_bp(priority: PriorityTier) -> u16 {
+    match priority {
+        PriorityTier::P0Critical => 9_000,
+        PriorityTier::P1High => 7_000,
+        PriorityTier::P2Normal => 5_000,
+        PriorityTier::P3Low => 2_000,
+        _ => 5_000,
     }
 }
 
@@ -891,7 +950,19 @@ pub(crate) fn turns(
     if let Some(scope) = disclosure {
         b = b.disclosure(scope);
     }
+    let mut saw_history_item = false;
     for op in ops {
+        match &op {
+            HistoryOp::ReadFrom { .. } | HistoryOp::DerivedFrom { .. } => {
+                if !saw_history_item {
+                    return Err(L0Error::UnattachedLineage.into());
+                }
+            }
+            HistoryOp::AssistantLabel { .. } => {}
+            _ => {
+                saw_history_item = true;
+            }
+        }
         b = op.apply(b)?;
     }
     let input = b.build()?;

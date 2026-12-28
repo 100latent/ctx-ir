@@ -32,6 +32,9 @@ public final class Image {
 
     /** An https image that the provider fetches. */
     public static Image ofUrl(String url, String mimeType) {
+        if (mimeType == null) {
+            return ofUrl(url);
+        }
         return new Image("url", Map.of("url", url, "mime_type", mimeType));
     }
 
@@ -39,7 +42,9 @@ public final class Image {
     public static Image ofUrl(String url, String mimeType, int width, int height) {
         Map<String, Object> fields = new LinkedHashMap<>();
         fields.put("url", url);
-        fields.put("mime_type", mimeType);
+        if (mimeType != null) {
+            fields.put("mime_type", mimeType);
+        }
         fields.put("dimensions", List.of(width, height));
         return new Image("url", fields);
     }

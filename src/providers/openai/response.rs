@@ -448,6 +448,15 @@ impl ResponsesAccumulator {
                                 .and_then(|item| item["call_id"].as_str())
                                 .filter(|s| !s.is_empty())
                         })
+                        .or_else(|| {
+                            e["item_id"].as_str().and_then(|iid| {
+                                self.items
+                                    .values()
+                                    .find(|item| item["id"].as_str() == Some(iid))
+                                    .and_then(|item| item["call_id"].as_str())
+                                    .filter(|s| !s.is_empty())
+                            })
+                        })
                         .or_else(|| e["item_id"].as_str().filter(|s| !s.is_empty()))
                         .unwrap_or("")
                         .to_string();

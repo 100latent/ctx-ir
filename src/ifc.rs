@@ -484,54 +484,61 @@ fn summarize_json_shape(val: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 /// True when a JSON value holds no free text: every string is a redaction marker, an
 /// opaque handle, a hex digest, an allowlisted MIME type or a shape summary. Used to
 /// check that stored redacted content really is redacted.
 pub fn is_redacted_json(val: &serde_json::Value) -> bool {
-    const ALLOWED_KEYS: &[&str] = &[
-        "array_len",
-        "byte_len",
-        "d",
-        "digest_sha256",
-        "display_name",
-        "field_count",
-        "h",
-        "id",
-        "metadata_sha256",
-        "mime_type",
-        "payload_sha256",
-        "redacted",
-        "redaction_reason",
-        "shape",
-        "unit_id",
-    ];
-    fn safe_string(s: &str) -> bool {
-        let hex = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit());
-        let len_summary = s
-            .strip_prefix("string(len=")
-            .and_then(|r| r.strip_suffix(')'))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        s == RedactionReason::IrreversibleWebTaint.marker()
-            || s == RedactionReason::ToolPermission.marker()
-            || s == "non-canonical"
-            || matches!(s, "null" | "bool" | "number")
-            || len_summary
-            || (s.len() == 34 && s.starts_with("h-") && hex(&s[2..]))
-            || (s.len() == 64 && hex(s))
-            || REDACTION_SAFE_MIME_TYPES.contains(&s)
-            || s == "application/octet-stream"
-    }
-    fn walk(v: &serde_json::Value) -> bool {
+    fn is_shape_value(v: &serde_json::Value) -> bool {
         match v {
-            serde_json::Value::String(s) => safe_string(s),
-            serde_json::Value::Array(a) => a.iter().all(walk),
-            serde_json::Value::Object(m) => m
-                .iter()
-                .all(|(k, v)| ALLOWED_KEYS.contains(&k.as_str()) && walk(v)),
-            _ => true,
+            serde_json::Value::String(s) => {
+                matches!(s.as_str(), "null" | "bool" | "number")
+                    || s.strip_prefix("string(len=")
+                        .and_then(|r| r.strip_suffix(')'))
+                        .is_some_and(|n| {
+                            !n.is_empty()
+                                && n.bytes().all(|b| b.is_ascii_digit())
+                                && n.parse::<u64>().is_ok()
+                        })
+            }
+            serde_json::Value::Object(m) if m.len() == 1 => {
+                let (k, inner) = m.iter().next().unwrap();
+                matches!(k.as_str(), "array_len" | "field_count")
+                    && inner.as_u64().is_some()
+            }
+            _ => false,
         }
     }
-    val.get("redacted") == Some(&serde_json::Value::Bool(true)) && walk(val)
+    fn walk_key(key: &str, v: &serde_json::Value) -> bool {
+        match key {
+            "redacted" => v == &serde_json::Value::Bool(true),
+            "redaction_reason" => v.as_str().is_some_and(|s| {
+                s == RedactionReason::IrreversibleWebTaint.marker()
+                    || s == RedactionReason::ToolPermission.marker()
+            }),
+            "unit_id" | "display_name" => v.as_str().is_some_and(is_opaque_handle),
+            "digest_sha256" => v.as_str().is_some_and(is_sha256_hex),
+            "payload_sha256" | "metadata_sha256" => v
+                .as_str()
+                .is_some_and(|s| s == "non-canonical" || is_sha256_hex(s)),
+            "mime_type" => v
+                .as_str()
+                .is_some_and(|s| REDACTION_SAFE_MIME_TYPES.contains(&s)),
+            "byte_len" | "field_count" | "array_len" => v.as_u64().is_some(),
+            "shape" => is_shape_value(v),
+            _ => false,
+        }
+    }
+    let Some(map) = val.as_object() else {
+        return false;
+    };
+    map.get("redacted") == Some(&serde_json::Value::Bool(true))
+        && map.iter().all(|(k, v)| walk_key(k.as_str(), v))
 }
 
 /// True when `atom` has the form [`project_atom`] gives redacted content.
@@ -543,16 +550,13 @@ pub fn is_redacted_atom(atom: &ContentAtom) -> bool {
             digest_sha256,
             summary_hint,
             ..
-        } => {
-            summary_hint.is_none()
-                && is_redacted_json(&json!({"redacted": true, "d": digest_sha256}))
-        }
+        } => summary_hint.is_none() && is_sha256_hex(digest_sha256),
         ContentAtom::Fact(f) => {
-            is_redacted_json(&json!({"redacted": true, "id": f.fact_id}))
+            is_opaque_handle(&f.fact_id)
                 && f.statement
                     .strip_prefix("[REDACTED: ")
                     .and_then(|r| r.strip_suffix(']'))
-                    .is_some_and(|h| is_redacted_json(&json!({"redacted": true, "h": h})))
+                    .is_some_and(is_opaque_handle)
                 && is_redacted_json(&f.metadata)
         }
     }

@@ -470,9 +470,23 @@ class ContextBuilder(Turn):
             fields["strict"] = True
         return self._unit("tool", **fields)
 
-    def memory(self, id: str, content: Content, priority: Priority = "P2Normal") -> Self:
+    def memory(
+        self,
+        id: str,
+        content: Content,
+        priority: Priority = "P2Normal",
+        *,
+        label: Label | None = None,
+    ) -> Self:
         """Memory your application wrote. Dropped by priority when the budget is tight."""
-        return self._unit("memory", id=id, content=_content(content), priority=priority)
+        fields: dict[str, Any] = {
+            "id": id,
+            "content": _content(content),
+            "priority": priority,
+        }
+        if label is not None:
+            fields["label"] = label
+        return self._unit("memory", **fields)
 
     def retrieved(
         self,
@@ -480,16 +494,20 @@ class ContextBuilder(Turn):
         content: Content,
         provenance: Provenance,
         priority: Priority = "P2Normal",
+        *,
+        label: Label | None = None,
     ) -> Self:
         """Search results, pages or documents. Use ``"ExternalWeb"`` for anything from the
         web."""
-        return self._unit(
-            "retrieved",
-            id=id,
-            content=_content(content),
-            provenance=provenance,
-            priority=priority,
-        )
+        fields: dict[str, Any] = {
+            "id": id,
+            "content": _content(content),
+            "provenance": provenance,
+            "priority": priority,
+        }
+        if label is not None:
+            fields["label"] = label
+        return self._unit("retrieved", **fields)
 
     def compile(self, *, token_scale: int | None = None) -> Compiled:
         """Compiles the request. ``token_scale`` corrects the token estimate, in
@@ -844,6 +862,32 @@ class Layout:
             extra_caveats=list(extra_caveats),
         )
         return result
+
+    def fork_and_compile(
+        self,
+        child_execution_id: str,
+        *,
+        allow_narrowed_tools: bool = False,
+        allowed_tool_names: Sequence[str] = (),
+        force_irreversible_actions: bool = False,
+        force_blind_evaluation: bool = False,
+        extra_caveats: Sequence[str | Mapping[str, Any]] = (),
+        turn: Turn | None = None,
+        deltas: Sequence[Delta] = (),
+    ) -> Compiled:
+        """Forks a privilege-attenuated child session, optionally appends ``turn``/``deltas``,
+        and compiles it while preserving this layout's ``token_scale`` and ``disclosure``."""
+        return self._next(
+            "fork_and_compile",
+            child_execution_id=child_execution_id,
+            allow_narrowed_tools=allow_narrowed_tools,
+            allowed_tool_names=list(allowed_tool_names),
+            force_irreversible_actions=force_irreversible_actions,
+            force_blind_evaluation=force_blind_evaluation,
+            extra_caveats=list(extra_caveats),
+            ops=_ops(turn),
+            deltas=_deltas(deltas),
+        )
 
     def tighten_policy(self, policy: Mapping[str, Any]) -> Compiled:
         """Monotonically tightens this layout's ``AttemptPolicy`` and re-renders."""

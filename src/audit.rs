@@ -426,6 +426,11 @@ fn scope_matches(scope: &EncryptionScope, selector: &ErasureSelector) -> bool {
 pub fn plan_erasure(manifest: &AuditManifest, selector: &ErasureSelector) -> ErasurePlan {
     let mut affected_slots = BTreeSet::new();
     let mut affected_key_ids = BTreeSet::new();
+    let by_slot: BTreeMap<usize, &SegmentSpan> = manifest
+        .segment_map
+        .iter()
+        .map(|s| (s.slot_index, s))
+        .collect();
 
     for key in &selector.key_ids {
         affected_key_ids.insert(key.clone());
@@ -434,6 +439,7 @@ pub fn plan_erasure(manifest: &AuditManifest, selector: &ErasureSelector) -> Era
         if scope_matches(&span.security_label.encryption_scope, selector) {
             affected_slots.insert(span.slot_index);
             affected_key_ids.extend(span.content_key_ids.iter().cloned());
+            affected_key_ids.extend(span.security_label.content_key_ids.iter().cloned());
         }
     }
 
@@ -442,14 +448,27 @@ pub fn plan_erasure(manifest: &AuditManifest, selector: &ErasureSelector) -> Era
         let prev_slots = affected_slots.len();
         let prev_keys = affected_key_ids.len();
         let keys_snapshot: Vec<String> = affected_key_ids.iter().cloned().collect();
-        for key in keys_snapshot {
-            if let Some(indices) = manifest.key_slot_index.get(&key) {
+        for key in &keys_snapshot {
+            if let Some(indices) = manifest.key_slot_index.get(key) {
                 for &idx in indices {
                     affected_slots.insert(idx);
-                    if let Some(span) = manifest.segment_map.get(idx) {
+                    if let Some(span) = by_slot.get(&idx) {
                         affected_key_ids.extend(span.content_key_ids.iter().cloned());
+                        affected_key_ids.extend(span.security_label.content_key_ids.iter().cloned());
                     }
                 }
+            }
+        }
+        for span in &manifest.segment_map {
+            if span
+                .content_key_ids
+                .iter()
+                .chain(span.security_label.content_key_ids.iter())
+                .any(|k| affected_key_ids.contains(k))
+            {
+                affected_slots.insert(span.slot_index);
+                affected_key_ids.extend(span.content_key_ids.iter().cloned());
+                affected_key_ids.extend(span.security_label.content_key_ids.iter().cloned());
             }
         }
         if affected_slots.len() == prev_slots && affected_key_ids.len() == prev_keys {
@@ -541,6 +560,12 @@ pub fn shred_bundle(
     let mut slots = Vec::with_capacity(decoded_segments.len());
     for (idx, payload) in decoded_segments.iter().enumerate() {
         let env_slot = &manifest.envelope.slots[idx];
+        if env_slot.slot_index != idx {
+            return Err(AuditError::Lens(L3Error::SlotIndexMismatch {
+                expected: idx,
+                actual: env_slot.slot_index,
+            }));
+        }
         let actual_digest = sha256_hex(payload);
         if actual_digest != env_slot.expected_decoded_digest {
             return Err(AuditError::SlotDigestMismatch {
@@ -565,6 +590,15 @@ pub fn shred_bundle(
                 reason: plan.reason.clone(),
             });
         } else {
+            if env_slot
+                .content_key_ids
+                .iter()
+                .any(|k| plan.affected_key_ids.contains(k))
+            {
+                return Err(AuditError::InvalidErasurePlan(format!(
+                    "non-transitive erasure plan leaves slot {idx} intact with an erased key"
+                )));
+            }
             slots.push(SlotState::Intact(payload.clone()));
         }
     }
@@ -666,6 +700,9 @@ fn verify_shredded_audit_internal(
     } else {
         None
     };
+    let mut all_erased_keys: BTreeSet<String> = authorized_plan
+        .map(|p| p.affected_key_ids.clone())
+        .unwrap_or_default();
     let mut intact_slots = 0usize;
     let mut tombstoned_slots = 0usize;
 
@@ -751,7 +788,26 @@ fn verify_shredded_audit_internal(
                     }
                     prev_k = Some(k.as_str());
                 }
+                all_erased_keys.extend(erased_key_ids.iter().cloned());
                 tombstoned_slots += 1;
+            }
+        }
+    }
+
+    if !all_erased_keys.is_empty() {
+        for (idx, state) in store.slots.iter().enumerate() {
+            if matches!(state, SlotState::Intact(_)) {
+                let env_slot = &manifest.envelope.slots[idx];
+                if env_slot
+                    .content_key_ids
+                    .iter()
+                    .chain(env_slot.security_label.content_key_ids.iter())
+                    .any(|k| all_erased_keys.contains(k))
+                {
+                    return Err(AuditError::InvalidErasurePlan(format!(
+                        "intact slot {idx} still references an erased key"
+                    )));
+                }
             }
         }
     }

@@ -942,14 +942,7 @@ pub(crate) fn validate_server_tools(
                         "RemoteMcp require_approval must be None, \"never\", or \"always\"".into(),
                     ));
                 }
-                if !server_url.starts_with("https://")
-                    || server_url.len() > crate::media::MAX_IMAGE_URL_LEN
-                    || !server_url.bytes().all(|b| (0x21..0x7f).contains(&b))
-                    || server_url
-                        .strip_prefix("https://")
-                        .and_then(|r| r.split(['/', '?', '#']).next())
-                        .map_or(true, |a| a.is_empty() || a.contains('@'))
-                {
+                if crate::media::validate_https_url(server_url).is_err() {
                     return Err(CompileError::InconsistentState(
                         "RemoteMcp server_url must be a credential-free https:// URL".into(),
                     ));

@@ -556,31 +556,68 @@ pub fn validate_media_atom(atom: &ContentAtom) -> Result<(), MediaError> {
     Ok(())
 }
 
-fn validate_image_url(url: &str) -> Result<(), MediaError> {
+/// Validates a strict credential-free printable ASCII `https://` URL with a non-empty host
+/// (supporting bracketed IPv6 literals and optional numeric `:port`), rejecting spaces,
+/// control characters, and backslashes.
+pub(crate) fn validate_https_url(url: &str) -> Result<(), String> {
     if url.len() > MAX_IMAGE_URL_LEN {
-        return Err(MediaError::InvalidUrl(format!(
+        return Err(format!(
             "{} bytes; the limit is {MAX_IMAGE_URL_LEN}",
             url.len()
-        )));
+        ));
     }
     let rest = url
         .strip_prefix("https://")
-        .ok_or_else(|| MediaError::InvalidUrl("only https:// URLs are accepted".into()))?;
-    if !url.bytes().all(|b| (0x21..0x7f).contains(&b)) {
-        return Err(MediaError::InvalidUrl(
-            "URL must be printable ASCII without spaces (percent-encode the rest)".into(),
-        ));
+        .ok_or_else(|| "only https:// URLs are accepted".to_string())?;
+    if !url.bytes().all(|b| (0x21..0x7f).contains(&b) && b != b'\\') {
+        return Err(
+            "URL must be printable ASCII without spaces, control characters, or backslashes"
+                .to_string(),
+        );
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() {
-        return Err(MediaError::InvalidUrl("URL has no host".into()));
+        return Err("URL has no host".to_string());
     }
     if authority.contains('@') {
-        return Err(MediaError::InvalidUrl(
-            "URL must not carry credentials (user:pass@)".into(),
-        ));
+        return Err("URL must not carry credentials (user:pass@)".to_string());
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("URL has malformed IPv6 host".to_string());
+        };
+        if ipv6.is_empty() {
+            return Err("URL has no host".to_string());
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err("URL has malformed host".to_string());
+        };
+        (ipv6, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        if p.contains(':') {
+            return Err("URL has malformed host".to_string());
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() {
+        return Err("URL has no host".to_string());
+    }
+    if let Some(p) = port {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("URL has invalid port".to_string());
+        }
     }
     Ok(())
+}
+
+fn validate_image_url(url: &str) -> Result<(), MediaError> {
+    validate_https_url(url).map_err(MediaError::InvalidUrl)
 }
 
 /// Input tokens an image is budgeted at: the caller's `media_tokens_estimate`, raised to

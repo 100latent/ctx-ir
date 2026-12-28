@@ -321,6 +321,19 @@ impl L2Layout {
         {
             return bad("Zones 0-3 hold content that is not TrustedDeterministic");
         }
+        let expected_tenant_hash = sha256_hex(self.tenant_id.as_bytes());
+        let expected_scope_digest = sha256_hex(
+            format!(
+                "tenant:{expected_tenant_hash}:model:{}",
+                self.target_model.model_id
+            )
+            .as_bytes(),
+        );
+        if self.zone1_tenant_header.tenant_hash != expected_tenant_hash
+            || self.zone1_tenant_header.scope_digest != expected_scope_digest
+        {
+            return bad("zone1_tenant_header does not match tenant_id / target_model");
+        }
         let max_usable = crate::l1::compute_usable_budget(&self.target_model)?;
         if self.usable_input_budget > max_usable {
             return bad("usable_input_budget exceeds model maximum");
@@ -672,6 +685,7 @@ impl L2Layout {
                 &next.zone3_frozen_facts,
                 &next.zone4_mission_memory,
                 &next.server_tools,
+                next.opening_turn.as_deref(),
                 oracle,
             )?;
             next.frozen_prefix_digest = compute_frozen_prefix_digest(
@@ -1127,6 +1141,7 @@ impl L2Layout {
             &next.zone3_frozen_facts,
             &next.zone4_mission_memory,
             &next.server_tools,
+            next.opening_turn.as_deref(),
             oracle,
         )?;
         next.frozen_prefix_digest = compute_frozen_prefix_digest(
@@ -1363,10 +1378,21 @@ fn measure_prefix_tokens(
     z3: &[FactSegment],
     z4: &[DataSegment],
     server_tools: &[crate::l0::ServerTool],
+    opening_turn: Option<&str>,
     oracle: &dyn MeasureOracle,
 ) -> Result<u32, CompileError> {
     let mut total = u64::from(oracle.measure_fixed_overhead(target))
         + u64::from(oracle.measure_tool_catalog(target, z0.len().saturating_add(server_tools.len())));
+    if let Some(text) = opening_turn {
+        total = total
+            .checked_add(u64::from(oracle.measure_unit(
+                &ContentAtom::Text(text.to_string()),
+                "opening_turn",
+                None,
+                ProvenanceOrigin::TrustedDeterministic,
+            )))
+            .ok_or_else(|| CompileError::CompactionError("prefix token overflow".into()))?;
+    }
     for st in server_tools {
         let val = serde_json::to_value(st).map_err(|e| {
             CompileError::InconsistentState(format!("server_tools serialize: {e}"))
@@ -2125,6 +2151,7 @@ pub fn compact_turns_with_sources(
         &next.zone3_frozen_facts,
         &next.zone4_mission_memory,
         &next.server_tools,
+        next.opening_turn.as_deref(),
         oracle,
     )?;
     let tail_tokens = measure_tail_tokens(&next.zone5_history_and_deltas.entries, oracle)?;

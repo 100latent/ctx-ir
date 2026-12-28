@@ -302,6 +302,26 @@ enum Request {
         #[serde(default)]
         extra_caveats: Vec<Value>,
     },
+    /// Fork a privilege-attenuated child session, optionally append history/deltas, and
+    /// compile it while preserving the parent's `token_scale` and `disclosure`.
+    ForkAndCompile {
+        layout: String,
+        child_execution_id: String,
+        #[serde(default)]
+        allow_narrowed_tools: bool,
+        #[serde(default)]
+        allowed_tool_names: Vec<String>,
+        #[serde(default)]
+        force_irreversible_actions: bool,
+        #[serde(default)]
+        force_blind_evaluation: bool,
+        #[serde(default)]
+        extra_caveats: Vec<Value>,
+        #[serde(default)]
+        ops: Vec<HistoryOp>,
+        #[serde(default)]
+        deltas: Vec<DeltaSpec>,
+    },
     /// Monotonically tighten a layout's `AttemptPolicy` and re-render.
     TightenPolicy {
         layout: String,
@@ -664,8 +684,25 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
                 return Err(BindingError::request("nothing to append"));
             }
             let mut stored = Stored::parse(&layout)?;
+            let first_index = stored.session.next_turn().build().turn_index;
+            let (turns, sources) = spec::turns(ops, first_index, stored.disclosure)?;
+            if turns.is_empty() && deltas.is_empty() {
+                return Err(BindingError::request("nothing to append"));
+            }
             let mut step = Step::default();
-            stored.append(ops, deltas, Lineage::new(), &mut step)?;
+            for turn in turns {
+                stored.append_turn(turn, &mut step)?;
+            }
+            if !deltas.is_empty() {
+                let deltas = deltas
+                    .into_iter()
+                    .map(DeltaSpec::into_input)
+                    .collect::<Result<Vec<_>, _>>()?;
+                step.omitted_deltas = stored.session.append(None, deltas)?.omitted_deltas;
+            }
+            if !sources.is_empty() {
+                step.stale = stored.session.refresh_sources(&sources)?;
+            }
             stored.render(step)
         }
         Request::Compact {
@@ -751,8 +788,13 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
         } => {
             let mut stored = Stored::parse(&layout)?;
             let mut step = Step::default();
-            let (turn, lineage) =
-                reply::into_turn(&reply, stored.session.layout(), outputs, derived_from)?;
+            let (turn, lineage) = reply::into_turn(
+                &reply,
+                stored.session.layout(),
+                outputs,
+                derived_from,
+                stored.disclosure,
+            )?;
             stored.append_turn(turn, &mut step)?;
             stored.append(ops, deltas, lineage, &mut step)?;
             stored.render(step)
@@ -829,19 +871,80 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             extra_caveats,
         } => {
             let stored = Stored::parse(&layout)?;
-            let mut spec = SubagentForkSpec::new(child_execution_id);
-            spec.allow_narrowed_tools = allow_narrowed_tools;
-            spec.allowed_tool_names = allowed_tool_names;
-            spec.force_irreversible_actions = force_irreversible_actions;
-            spec.force_blind_evaluation = force_blind_evaluation;
-            spec.extra_caveats = extra_caveats
-                .into_iter()
-                .map(|v| {
-                    serde_json::from_value::<ctx_ir::l0::Caveat>(v).map_err(BindingError::request)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let spec = build_fork_spec(
+                child_execution_id,
+                allow_narrowed_tools,
+                allowed_tool_names,
+                force_irreversible_actions,
+                force_blind_evaluation,
+                extra_caveats,
+            )?;
             let child = stored.session.fork(&spec)?;
             to_json(&child)
+        }
+        Request::ForkAndCompile {
+            layout,
+            child_execution_id,
+            allow_narrowed_tools,
+            allowed_tool_names,
+            force_irreversible_actions,
+            force_blind_evaluation,
+            extra_caveats,
+            ops,
+            deltas,
+        } => {
+            let parent = Stored::parse(&layout)?;
+            let spec = build_fork_spec(
+                child_execution_id,
+                allow_narrowed_tools,
+                allowed_tool_names,
+                force_irreversible_actions,
+                force_blind_evaluation,
+                extra_caveats,
+            )?;
+            let mut child_input = parent.session.fork(&spec)?;
+            if !ops.is_empty() {
+                let first_index = child_input
+                    .history
+                    .iter()
+                    .map(|t| t.turn_index + 1)
+                    .max()
+                    .unwrap_or(0);
+                let (turns, sources) = spec::turns(ops, first_index, parent.disclosure)?;
+                child_input.history.extend(turns);
+                if !sources.is_empty() {
+                    child_input.lineage = child_input.lineage.merge(sources);
+                }
+            }
+            let child_oracle = oracle(&child_input.target_model, parent.token_scale)?;
+            let (child_session, artifact, receipt) = Session::start(&child_input, child_oracle)?;
+            let mut step = Step {
+                part_ids: child_input
+                    .history
+                    .iter()
+                    .flat_map(|t| t.parts.iter().map(|p| p.id.clone()))
+                    .collect(),
+                stale: receipt.stale.clone(),
+                ..Step::default()
+            };
+            let mut child = Stored {
+                session: child_session,
+                token_scale: parent.token_scale,
+                disclosure: parent.disclosure,
+                last_request: Some(receipt.cache.clone()),
+            };
+            if deltas.is_empty() {
+                child.compiled(
+                    artifact.into_request(),
+                    receipt.measured_wire_tokens,
+                    &receipt.cache,
+                    &receipt,
+                    step,
+                )
+            } else {
+                child.append(Vec::new(), deltas, Lineage::new(), &mut step)?;
+                child.render(step)
+            }
         }
         Request::TightenPolicy { layout, policy } => {
             let mut stored = Stored::parse(&layout)?;
@@ -948,6 +1051,26 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             }))
         }
     }
+}
+
+fn build_fork_spec(
+    child_execution_id: String,
+    allow_narrowed_tools: bool,
+    allowed_tool_names: Vec<String>,
+    force_irreversible_actions: bool,
+    force_blind_evaluation: bool,
+    extra_caveats: Vec<Value>,
+) -> Result<SubagentForkSpec, BindingError> {
+    let mut spec = SubagentForkSpec::new(child_execution_id);
+    spec.allow_narrowed_tools = allow_narrowed_tools;
+    spec.allowed_tool_names = allowed_tool_names;
+    spec.force_irreversible_actions = force_irreversible_actions;
+    spec.force_blind_evaluation = force_blind_evaluation;
+    spec.extra_caveats = extra_caveats
+        .into_iter()
+        .map(|v| serde_json::from_value::<ctx_ir::l0::Caveat>(v).map_err(BindingError::request))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(spec)
 }
 
 /// Serializes a [`BindingError`] as JSON for hosts that cannot pass structured tuples directly.

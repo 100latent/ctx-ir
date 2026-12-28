@@ -888,3 +888,159 @@ fn redact_content_max_disclosure_and_server_tool_confidential_refusal() {
     }));
     assert_eq!(ws_err.kind, "policy");
 }
+
+#[test]
+fn f40_append_reply_inherits_stored_disclosure_for_unlabeled_tool_output() {
+    let compiled = base_compile(json!({
+        "provider": "Anthropic",
+        "model": "claude-sonnet-5-5",
+        "disclosure": "Confidential",
+        "units": [
+            {"op": "system", "id": "sys", "text": "Use tools."},
+            {"op": "tool", "name": "lookup", "description": "Look up.", "input_schema": {"type": "object"}}
+        ],
+        "history": [{"op": "user", "text": "Check order 1."}]
+    }));
+    let layout = compiled["layout"].as_str().unwrap();
+    let reply = call(json!({
+        "call": "parse_reply",
+        "layout": layout,
+        "body": serde_json::to_string(&json!({
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [{"type": "tool_use", "id": "c1", "name": "lookup", "input": {"id": "1"}}],
+            "stop_reason": "tool_use"
+        })).unwrap()
+    }));
+    let next = call(json!({
+        "call": "append_reply",
+        "layout": layout,
+        "reply": reply["reply"].as_str().unwrap(),
+        "outputs": [{"call_id": "c1", "content": {"text": "secret result"}}]
+    }));
+    let label = call(json!({
+        "call": "reply_label",
+        "layout": next["layout"].as_str().unwrap()
+    }));
+    assert_eq!(label["disclosure"], "Confidential");
+}
+
+#[test]
+fn f41_fork_and_compile_preserves_token_scale_and_disclosure() {
+    let compiled = call(json!({
+        "call": "compile",
+        "token_scale": 1250,
+        "context": {
+            "provider": "Anthropic",
+            "model": "claude-sonnet-5-5",
+            "disclosure": "TenantRestricted",
+            "units": [
+                {"op": "system", "id": "sys", "text": "You are an agent."},
+                {"op": "tool", "name": "read", "description": "Read.", "input_schema": {"type": "object"}}
+            ],
+            "history": [{"op": "user", "text": "Delegate this."}]
+        }
+    }));
+    let child = call(json!({
+        "call": "fork_and_compile",
+        "layout": compiled["layout"].as_str().unwrap(),
+        "child_execution_id": "child-exec-1",
+        "extra_caveats": ["NoExternalContent"],
+        "ops": [{"op": "user", "text": "Child task."}]
+    }));
+    let child_layout_raw = child["layout"].as_str().unwrap();
+    let child_layout: Value = serde_json::from_str(child_layout_raw).unwrap();
+    assert_eq!(child_layout["token_scale"], 1250);
+    assert_eq!(child_layout["disclosure"], "TenantRestricted");
+    assert_eq!(child["receipt"]["execution_id"], "child-exec-1");
+}
+
+#[test]
+fn f44_leading_history_lineage_rejected_even_after_unit_or_assistant_label() {
+    let err_after_unit = call_err(json!({
+        "call": "compile",
+        "context": {
+            "provider": "Anthropic",
+            "model": "claude-sonnet-5-5",
+            "units": [{"op": "system", "id": "sys", "text": "Sys."}],
+            "history": [{"op": "read_from", "source": "doc", "version": "v1"}]
+        }
+    }));
+    assert_eq!(err_after_unit.kind, "input");
+
+    let compiled = base_compile(json!({
+        "provider": "Anthropic",
+        "model": "claude-sonnet-5-5",
+        "units": [{"op": "system", "id": "sys", "text": "Sys."}],
+        "history": [{"op": "user", "text": "Hello."}]
+    }));
+    let err_after_label = call_err(json!({
+        "call": "append",
+        "layout": compiled["layout"].as_str().unwrap(),
+        "ops": [
+            {"op": "assistant_label", "label": {"authority": "UserInput", "disclosure": "Public", "provenance": "SenderSupplied", "content_key_ids": [], "encryption_scope": "Tenant"}},
+            {"op": "derived_from", "parents": ["t1-p1"]}
+        ]
+    }));
+    assert_eq!(err_after_label.kind, "input");
+}
+
+#[test]
+fn f45_zone4_memory_and_retrieved_accept_label_for_erasure() {
+    let label = json!({
+        "authority": "MemoryItem",
+        "disclosure": "TenantRestricted",
+        "provenance": "SenderSupplied",
+        "content_key_ids": ["k-mem"],
+        "encryption_scope": "Tenant"
+    });
+    let compiled = base_compile(json!({
+        "provider": "Anthropic",
+        "model": "claude-sonnet-5-5",
+        "units": [
+            {"op": "system", "id": "sys", "text": "Sys."},
+            {"op": "memory", "id": "m1", "content": {"text": "sensitive memory"}, "priority": "P1High", "label": label},
+            {"op": "retrieved", "id": "r1", "content": {"text": "sensitive doc"}, "provenance": "ExternalWeb", "priority": "P1High", "label": {
+                "authority": "ExternalObservation",
+                "disclosure": "TenantRestricted",
+                "provenance": "ExternalWeb",
+                "content_key_ids": ["k-ret"],
+                "encryption_scope": "Tenant"
+            }}
+        ],
+        "history": [{"op": "user", "text": "Hi."}]
+    }));
+    let erased = call(json!({
+        "call": "erase",
+        "layout": compiled["layout"].as_str().unwrap(),
+        "key_ids": ["k-mem", "k-ret"]
+    }));
+    let removed = erased["report"]["removed_zone4_units"].as_array().unwrap();
+    assert_eq!(removed.len(), 2);
+}
+
+#[test]
+fn f46c_label_only_append_is_rejected() {
+    let compiled = base_compile(json!({
+        "provider": "Anthropic",
+        "model": "claude-sonnet-5-5",
+        "units": [{"op": "system", "id": "sys", "text": "Sys."}],
+        "history": [{"op": "user", "text": "Hi."}]
+    }));
+    let err = call_err(json!({
+        "call": "append",
+        "layout": compiled["layout"].as_str().unwrap(),
+        "ops": [{
+            "op": "assistant_label",
+            "label": {
+                "authority": "UserInput",
+                "disclosure": "Public",
+                "provenance": "SenderSupplied",
+                "content_key_ids": [],
+                "encryption_scope": "Tenant"
+            }
+        }]
+    }));
+    assert_eq!(err.kind, "request");
+}

@@ -427,6 +427,16 @@ pub(crate) fn validate(
             }
         }
     }
+    let has_tools = obj
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .is_some_and(|t| !t.is_empty());
+    if (obj.get("tool_choice").is_some() || obj.get("parallel_tool_calls").is_some()) && !has_tools
+    {
+        return Err(L3Error::ValidationFailed(
+            "OpenAI tool_choice/parallel_tool_calls require non-empty `tools`".into(),
+        ));
+    }
     if let Some(tc) = obj.get("tool_choice") {
         match tc {
             serde_json::Value::String(s) => {

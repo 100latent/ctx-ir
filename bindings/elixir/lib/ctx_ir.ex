@@ -118,6 +118,8 @@ defmodule CtxIr do
     end)
   end
 
+  defp setting(:tool_choice, {:tool, name}), do: %{"Tool" => name}
+
   defp setting(name, value)
        when name in [
               :reasoning,
@@ -360,7 +362,9 @@ defmodule CtxIr do
   """
   @spec parse_reply(layout, String.t() | map) :: {:ok, Reply.t()} | {:error, Error.t()}
   def parse_reply(layout, body) when is_map(body), do: parse_reply(layout, JSON.encode!(body))
-  def parse_reply(layout, body), do: call_reply(:parse_reply, %{layout: layout, body: body})
+
+  def parse_reply(layout, body) when is_binary(body),
+    do: call_reply(:parse_reply, %{layout: layout, body: String.replace_invalid(body)})
 
   @doc "Loads a reply from its `json`."
   @spec load_reply(String.t()) :: {:ok, Reply.t()} | {:error, Error.t()}
