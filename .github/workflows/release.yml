@@ -164,7 +164,7 @@ jobs:
         with:
           name: ctx-ir-wasm
           path: bindings/go
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: bindings/go/go.mod
       - name: Test Go module
