@@ -103,12 +103,17 @@ public sealed class ToolLimit : ISpec
 /// <summary>A context that ctx-ir refused.</summary>
 public sealed class CtxIrException : Exception
 {
-    internal CtxIrException(string kind, string message) : base($"{kind}: {message}") =>
+    internal CtxIrException(string kind, string message, string? detail = null) : base($"{kind}: {message}")
+    {
         Kind = Enum.TryParse<ErrorKind>(kind.Replace("_", ""), ignoreCase: true, out var parsed)
             ? parsed
             : ErrorKind.Unknown;
+        Detail = detail;
+    }
 
     public ErrorKind Kind { get; }
+
+    public string? Detail { get; }
 }
 
 /// <summary>Says where content came from. The presets are all Internal.</summary>

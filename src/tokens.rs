@@ -359,7 +359,8 @@ impl TokenCounter for HeuristicCounter {
             };
         }
         total += word.finish(p);
-        (total * u64::from(p.margin_milli)).div_ceil(1_000)
+        let num = u128::from(total) * u128::from(p.margin_milli);
+        u64::try_from(num.div_ceil(1_000)).unwrap_or(u64::MAX)
     }
 
     fn name(&self) -> &str {
@@ -421,7 +422,8 @@ impl fmt::Debug for ScaledCounter {
 
 impl TokenCounter for ScaledCounter {
     fn count_text(&self, text: &str) -> u64 {
-        (self.inner.count_text(text) * u64::from(self.permille)).div_ceil(1_000)
+        let num = u128::from(self.inner.count_text(text)) * u128::from(self.permille);
+        u64::try_from(num.div_ceil(1_000)).unwrap_or(u64::MAX)
     }
     fn name(&self) -> &str {
         self.inner.name()
@@ -433,8 +435,9 @@ impl TokenCounter for ScaledCounter {
 /// `measure_wire` count for a request and the input tokens the provider billed for it;
 /// over several requests, use the largest ratio seen so the budget stays an upper bound.
 pub fn calibration_permille(estimated: u64, actual: u64) -> u32 {
-    let est = estimated.max(1);
-    u32::try_from((actual * 1_000).div_ceil(est)).unwrap_or(u32::MAX)
+    let est = u128::from(estimated.max(1));
+    let num = u128::from(actual) * 1_000;
+    u32::try_from(num.div_ceil(est)).unwrap_or(u32::MAX)
 }
 
 /// What a provider adds around content, in tokens, beyond the text itself.
@@ -518,8 +521,6 @@ const UNBILLED_TOP_LEVEL: &[&str] = &[
     "thinking",
     "reasoning",
     "reasoning_effort",
-    "output_config",
-    "generationConfig",
     "safetySettings",
     "cachedContent",
     "store",
@@ -537,6 +538,18 @@ const UNBILLED_NESTED: &[&str] = &["cache_control", "signature"];
 /// and Gemini's thought signatures. Anthropic's `signature` adds nothing to the bill.
 const BILLED_STATE: &[&str] = &["encrypted_content", "thoughtSignature"];
 
+/// Unbilled subfields inside `output_config` (Anthropic) and `generationConfig` (Gemini).
+/// Structured-output schemas inside those objects remain billed.
+const UNBILLED_CONFIG_FIELDS: &[&str] = &[
+    "effort",
+    "maxOutputTokens",
+    "temperature",
+    "topP",
+    "stopSequences",
+    "thinkingConfig",
+    "responseMimeType",
+];
+
 /// Fields whose value is JSON the caller or model wrote (tool arguments, results and
 /// schemas). Inside them a key such as `signature` is ordinary, billed content.
 const CALLER_JSON: &[&str] = &[
@@ -545,6 +558,7 @@ const CALLER_JSON: &[&str] = &[
     "input_schema",
     "parameters",
     "response",
+    "responseJsonSchema",
     "schema",
 ];
 
@@ -566,6 +580,21 @@ pub fn count_wire_body(counter: &dyn TokenCounter, framing: &WireFraming, body: 
             continue;
         }
         match (key.as_str(), v) {
+            ("output_config" | "generationConfig", serde_json::Value::Object(map)) => {
+                let inner: u64 = map
+                    .iter()
+                    .filter(|(k, _)| !UNBILLED_CONFIG_FIELDS.contains(&k.as_str()))
+                    .map(|(k, v)| {
+                        counter.count_text(k)
+                            + u64::from(framing.per_key)
+                            + count_value(counter, framing, v, CALLER_JSON.contains(&k.as_str()))
+                    })
+                    .sum();
+                if inner > 0 {
+                    total += counter.count_text(key) + u64::from(framing.per_key) + inner;
+                }
+                continue;
+            }
             ("messages" | "input" | "contents", serde_json::Value::Array(items)) => {
                 total += u64::from(framing.per_message) * items.len() as u64;
             }

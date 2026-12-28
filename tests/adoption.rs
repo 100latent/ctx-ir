@@ -229,11 +229,37 @@ fn request_params_reach_each_provider() {
             .top_p(0.9)
             .extra_param("metadata", json!({"user_id": "u-1"}))
     };
-    let a = wire(with_params(ProviderTarget::Anthropic).stop_sequences(["END"])).unwrap();
-    assert_eq!(a["temperature"], json!(0.25));
-    assert_eq!(a["top_p"], json!(0.9));
-    assert_eq!(a["stop_sequences"], json!(["END"]));
-    assert_eq!(a["metadata"]["user_id"], "u-1");
+    let a_temp = wire(
+        ContextBuilder::new(
+            ProviderTarget::Anthropic,
+            model_for(ProviderTarget::Anthropic),
+        )
+        .system("sys", "Be brief.")
+        .user("Hi")
+        .temperature(0.25)
+        .stop_sequences(["END"])
+        .extra_param("metadata", json!({"user_id": "u-1"})),
+    )
+    .unwrap();
+    assert_eq!(a_temp["temperature"], json!(0.25));
+    assert_eq!(a_temp["stop_sequences"], json!(["END"]));
+    assert_eq!(a_temp["metadata"]["user_id"], "u-1");
+    let a_top_p = wire(
+        ContextBuilder::new(
+            ProviderTarget::Anthropic,
+            model_for(ProviderTarget::Anthropic),
+        )
+        .system("sys", "Be brief.")
+        .user("Hi")
+        .top_p(0.9),
+    )
+    .unwrap();
+    assert_eq!(a_top_p["top_p"], json!(0.9));
+    // Anthropic rejects temperature and top_p together.
+    assert!(matches!(
+        wire(with_params(ProviderTarget::Anthropic).stop_sequences(["END"])),
+        Err(CompilePipelineError::Lower(L3Error::ValidationFailed(_)))
+    ));
 
     let o = wire(with_params(ProviderTarget::OpenAI).stop_sequences(["END"])).unwrap();
     assert_eq!(o["stop"], json!(["END"]));

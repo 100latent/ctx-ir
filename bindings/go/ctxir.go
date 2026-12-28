@@ -119,6 +119,7 @@ const (
 type Error struct {
 	Kind    ErrorKind `json:"kind"`
 	Message string    `json:"message"`
+	Detail  string    `json:"detail,omitempty"`
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("ctxir: %s: %s", e.Kind, e.Message) }
@@ -602,9 +603,16 @@ type Compaction struct {
 // Compact replaces the oldest turns with a summary. The summary inherits the taint of what
 // it replaces.
 func (l Layout) Compact(c Compaction) (*Compiled, error) {
+	facts := make([]Fact, len(c.Facts))
+	for i, f := range c.Facts {
+		if f.Status == "" {
+			f.Status = Verified
+		}
+		facts[i] = f
+	}
 	return compiled("compact", map[string]any{
 		"layout": l.text, "turns": c.Turns, "summary_id": c.SummaryID, "summary": c.Summary,
-		"facts": append([]Fact{}, c.Facts...), "sources": append([]Label{}, c.Sources...),
+		"facts": facts, "sources": append([]Label{}, c.Sources...),
 	})
 }
 
@@ -646,7 +654,7 @@ type ForkSubagentSpec struct {
 	AllowedToolNames         []string
 	ForceIrreversibleActions bool
 	ForceBlindEvaluation     bool
-	ExtraCaveats             []string
+	ExtraCaveats             []any
 }
 
 // GeminiCachedSplit is the result of [Layout.GeminiCachedSplit].
@@ -684,7 +692,7 @@ func (l Layout) ForkSubagent(spec ForkSubagentSpec) (json.RawMessage, error) {
 	}
 	caveats := spec.ExtraCaveats
 	if caveats == nil {
-		caveats = []string{}
+		caveats = []any{}
 	}
 	var out json.RawMessage
 	err := call("fork_subagent", map[string]any{

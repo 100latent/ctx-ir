@@ -262,7 +262,7 @@ public sealed record ForkSubagentOptions
     public IReadOnlyList<string>? AllowedToolNames { get; init; }
     public bool ForceIrreversibleActions { get; init; }
     public bool ForceBlindEvaluation { get; init; }
-    public IReadOnlyList<string>? ExtraCaveats { get; init; }
+    public IReadOnlyList<object>? ExtraCaveats { get; init; }
 }
 
 /// <summary>Result of <see cref="Layout.GeminiCachedSplit"/>.</summary>

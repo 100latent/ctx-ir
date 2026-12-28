@@ -36,11 +36,13 @@ export type ErrorKind =
  */
 export class CtxIrError extends Error {
   readonly kind: ErrorKind;
+  readonly detail?: string;
 
-  constructor(kind: ErrorKind, message: string) {
+  constructor(kind: ErrorKind, message: string, detail?: string) {
     super(message);
     this.name = "CtxIrError";
     this.kind = kind;
+    if (detail !== undefined) this.detail = detail;
   }
 }
 
@@ -93,7 +95,11 @@ export function call<T>(name: string, args: object): T {
     instance = undefined;
     throw error;
   }
-  const response = JSON.parse(text) as { ok: T } | { error: { kind: ErrorKind; message: string } };
-  if ("error" in response) throw new CtxIrError(response.error.kind, response.error.message);
+  const response = JSON.parse(text) as
+    | { ok: T }
+    | { error: { kind: ErrorKind; message: string; detail?: string } };
+  if ("error" in response) {
+    throw new CtxIrError(response.error.kind, response.error.message, response.error.detail);
+  }
   return response.ok;
 }

@@ -114,6 +114,24 @@ func TestStreamGivesTheSameReplyHoweverItIsCut(t *testing.T) {
 	}
 }
 
+func TestStreamLengthCancellingInvalidUTF8(t *testing.T) {
+	layout := must[*Compiled](t)(agent(Settings{}).Compile()).Layout
+	stream := must[*ReplyStream](t)(layout.StreamReply())
+	// In strings.ToValidUTF8, "\xff" expands +2 bytes (1 -> 3) and "\xff\xff\xff\xff\xff"
+	// shrinks -2 bytes (5 -> 3), so len(lines) == len(raw) even though byte offsets differ.
+	first := []byte(": \xff\n\n")
+	second := []byte("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\xff\xff\xff\xff\xff\"}}\n")
+	chunk := append(append([]byte(nil), first...), second...)
+	if got := must[[]StreamDelta](t)(stream.Push(chunk)); len(got) != 0 {
+		t.Fatalf("expected no deltas from incomplete second event, got %v", got)
+	}
+	got := must[[]StreamDelta](t)(stream.Push([]byte("\n")))
+	want := []StreamDelta{{Kind: "text", Text: "\uFFFD"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
 func TestContentFromAChangedSourceIsDroppedOrFlagged(t *testing.T) {
 	ok, parsed := must[*Compiled](t), must[*Reply](t)
 	var now Lineage

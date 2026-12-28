@@ -73,7 +73,13 @@ internal sealed class Core : IDisposable
         var envelope = JsonSerializer.Deserialize<JsonElement>(response);
         if (envelope.TryGetProperty("error", out var error))
         {
-            throw new CtxIrException(error.GetProperty("kind").GetString()!, error.GetProperty("message").GetString()!);
+            var detail = error.TryGetProperty("detail", out var detailProp) && detailProp.ValueKind == JsonValueKind.String
+                ? detailProp.GetString()
+                : null;
+            throw new CtxIrException(
+                error.GetProperty("kind").GetString()!,
+                error.GetProperty("message").GetString()!,
+                detail);
         }
         return envelope.GetProperty("ok");
     }

@@ -517,7 +517,6 @@ impl ContextBuilder {
         zone: OptionalZone,
     ) -> Self {
         let id = id.into();
-        let label = self.labelled(label);
         let score_bp = match priority {
             PriorityTier::P0Critical => 9_000,
             PriorityTier::P1High => 7_000,
@@ -688,10 +687,8 @@ impl ContextBuilder {
     /// far holds only user parts, otherwise to a new turn. The image is sent as the target
     /// provider's native image block.
     pub fn user_image(self, image: ContentAtom) -> Self {
-        self.user_image_with_label(
-            image,
-            SecurityLabel::sender_supplied(AuthorityTier::UserInput),
-        )
+        let label = self.labelled(SecurityLabel::sender_supplied(AuthorityTier::UserInput));
+        self.user_image_with_label(image, label)
     }
 
     /// Adds an image with an explicit [`crate::media::ImageDetail`] tier.
@@ -908,6 +905,7 @@ impl TurnBuilder {
     /// Disclosure tier for later user text and tool results that are not given a label.
     pub fn disclosure(mut self, scope: DisclosureScope) -> Self {
         self.disclosure = scope;
+        self.assistant_label.disclosure = scope;
         self
     }
 

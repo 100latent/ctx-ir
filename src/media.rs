@@ -185,11 +185,22 @@ impl fmt::Display for MediaError {
 
 impl std::error::Error for MediaError {}
 
+fn check_raw_len_for_base64(len: usize, max_b64_len: usize) -> Result<(), MediaError> {
+    let b64_len = len.div_ceil(3).saturating_mul(4);
+    if b64_len > max_b64_len {
+        return Err(MediaError::TooLarge(format!(
+            "{b64_len} base64 bytes; the limit is {max_b64_len}"
+        )));
+    }
+    Ok(())
+}
+
 impl ContentAtom {
     /// An image from its raw bytes. Checks the format, reads the dimensions, and sets
     /// the digest, size and token estimate from them.
     pub fn image_bytes(mime_type: &str, bytes: &[u8]) -> Result<Self, MediaError> {
         let mime = normalize_wire_mime(mime_type)?;
+        check_raw_len_for_base64(bytes.len(), MAX_IMAGE_BASE64_LEN)?;
         let dims = sniff_image_dims(&mime, bytes)?;
         let data = base64_encode(bytes);
         let atom = ContentAtom::MediaRef {
@@ -206,6 +217,12 @@ impl ContentAtom {
 
     /// An image from base64 text (standard alphabet, padded; no `data:` prefix).
     pub fn image_base64(mime_type: &str, data: &str) -> Result<Self, MediaError> {
+        if data.len() > MAX_IMAGE_BASE64_LEN {
+            return Err(MediaError::TooLarge(format!(
+                "{} base64 bytes; the limit is {MAX_IMAGE_BASE64_LEN}",
+                data.len()
+            )));
+        }
         let bytes = base64_decode(data)?;
         Self::image_bytes(mime_type, &bytes)
     }
@@ -240,6 +257,7 @@ impl ContentAtom {
     /// A PDF document from raw bytes. Checks the `%PDF-` signature and computes a
     /// conservative token floor from `page_count` (or byte size when omitted).
     pub fn pdf_bytes(bytes: &[u8], page_count: Option<u32>) -> Result<Self, MediaError> {
+        check_raw_len_for_base64(bytes.len(), MAX_PDF_BASE64_LEN)?;
         sniff_pdf(bytes)?;
         let data = base64_encode(bytes);
         let floor = pdf_token_floor(bytes.len() as u64, page_count);
@@ -262,7 +280,7 @@ impl ContentAtom {
     /// A PDF document the provider fetches from an `https://` URL.
     pub fn pdf_url(url: &str, page_count: Option<u32>) -> Result<Self, MediaError> {
         let floor = page_count
-            .map(|p| p.saturating_mul(1_500))
+            .map(|p| p.saturating_mul(1_500).max(1_500))
             .unwrap_or(15_000);
         let atom = ContentAtom::MediaRef {
             mime_type: "application/pdf".to_string(),
@@ -284,6 +302,7 @@ impl ContentAtom {
     /// token floor.
     pub fn audio_bytes(mime_type: &str, bytes: &[u8]) -> Result<Self, MediaError> {
         let mime = normalize_audio_mime(mime_type)?;
+        check_raw_len_for_base64(bytes.len(), MAX_AUDIO_BASE64_LEN)?;
         sniff_audio(&mime, bytes)?;
         let data = base64_encode(bytes);
         let floor = audio_token_floor(bytes.len() as u64);
@@ -327,8 +346,11 @@ impl ContentAtom {
                         }
                     }
                 };
-                let next_est = if detail == ImageDetail::Low {
-                    LOW_DETAIL_IMAGE_TOKENS
+                let next_est = if mime_type.starts_with("image/") {
+                    match detail {
+                        ImageDetail::Low => LOW_DETAIL_IMAGE_TOKENS,
+                        ImageDetail::Auto | ImageDetail::High => image_token_floor(image_dims),
+                    }
                 } else {
                     media_tokens_estimate
                 };
@@ -393,7 +415,11 @@ fn sniff_audio(mime_type: &str, bytes: &[u8]) -> Result<(), MediaError> {
         "audio/flac" => bytes.len() >= 4 && &bytes[0..4] == b"fLaC",
         "audio/mpeg" => {
             (bytes.len() >= 3 && &bytes[0..3] == b"ID3")
-                || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+                || (bytes.len() >= 4
+                    && bytes[0] == 0xFF
+                    && (bytes[1] & 0xE0) == 0xE0
+                    && (bytes[1] & 0x18) != 0x08
+                    && (bytes[1] & 0x06) != 0x00)
         }
         "audio/mp4" => bytes.len() >= 8 && &bytes[4..8] == b"ftyp",
         "audio/webm" => bytes.len() >= 4 && &bytes[0..4] == b"\x1A\x45\xDF\xA3",
@@ -576,6 +602,49 @@ pub fn billed_media_tokens(atom: &ContentAtom) -> u32 {
     }
 }
 
+/// Input tokens a media atom is budgeted at for a specific provider. Applies
+/// [`LOW_DETAIL_IMAGE_TOKENS`] only for OpenAI targets, which honor `detail: "low"`;
+/// Anthropic and Gemini ignore that hint and are floored at [`image_token_floor`].
+pub fn billed_media_tokens_for(atom: &ContentAtom, provider: crate::l0::ProviderTarget) -> u32 {
+    match atom {
+        ContentAtom::MediaRef {
+            mime_type,
+            byte_len,
+            media_tokens_estimate,
+            image_dims,
+            source,
+            ..
+        } => match source {
+            Some(src) => {
+                let floor = if WIRE_DOCUMENT_MIME_TYPES.contains(&mime_type.as_str()) {
+                    if *byte_len == 0 {
+                        src.page_count()
+                            .map(|p| p.saturating_mul(1_500).max(1_500))
+                            .unwrap_or(15_000)
+                    } else {
+                        pdf_token_floor(*byte_len, src.page_count())
+                    }
+                } else if WIRE_AUDIO_MIME_TYPES.contains(&mime_type.as_str()) {
+                    audio_token_floor(*byte_len)
+                } else if src.detail() == Some(ImageDetail::Low)
+                    && matches!(
+                        provider,
+                        crate::l0::ProviderTarget::OpenAI
+                            | crate::l0::ProviderTarget::OpenAiResponses
+                    )
+                {
+                    LOW_DETAIL_IMAGE_TOKENS
+                } else {
+                    image_token_floor(*image_dims)
+                };
+                (*media_tokens_estimate).max(floor)
+            }
+            None => *media_tokens_estimate,
+        },
+        _ => 0,
+    }
+}
+
 /// The most any supported provider bills for an image of this size at the detail ctx-ir
 /// requests, or [`IMAGE_TOKEN_CEILING`] when the size is unknown.
 ///
@@ -690,7 +759,7 @@ pub fn sniff_image_dims(mime_type: &str, bytes: &[u8]) -> Result<(u32, u32), Med
                     && marker != 0xC8
                     && marker != 0xCC;
                 if is_sof {
-                    if i + 9 > bytes.len() {
+                    if len < 8 || i + 9 > bytes.len() {
                         return Err(mismatch("truncated frame header"));
                     }
                     break (be16(i + 7), be16(i + 5));
@@ -702,17 +771,23 @@ pub fn sniff_image_dims(mime_type: &str, bytes: &[u8]) -> Result<(u32, u32), Med
             }
         }
         "image/webp" => {
-            if bytes.len() < 30 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+            if bytes.len() < 20 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
                 return Err(mismatch("missing RIFF/WEBP header"));
             }
             match &bytes[12..16] {
                 b"VP8 " => {
+                    if bytes.len() < 30 {
+                        return Err(mismatch("truncated VP8 header"));
+                    }
                     if bytes[23..26] != [0x9d, 0x01, 0x2a] {
                         return Err(mismatch("bad VP8 start code"));
                     }
                     (le16(26) & 0x3fff, le16(28) & 0x3fff)
                 }
                 b"VP8L" => {
+                    if bytes.len() < 25 {
+                        return Err(mismatch("truncated VP8L header"));
+                    }
                     if bytes[20] != 0x2f {
                         return Err(mismatch("bad VP8L signature"));
                     }
@@ -724,7 +799,12 @@ pub fn sniff_image_dims(mime_type: &str, bytes: &[u8]) -> Result<(u32, u32), Med
                             | (u32::from(b[3]) & 0x0f) << 10);
                     (w, h)
                 }
-                b"VP8X" => (1 + le24(24), 1 + le24(27)),
+                b"VP8X" => {
+                    if bytes.len() < 30 {
+                        return Err(mismatch("truncated VP8X header"));
+                    }
+                    (1 + le24(24), 1 + le24(27))
+                }
                 _ => return Err(mismatch("unknown WebP chunk")),
             }
         }

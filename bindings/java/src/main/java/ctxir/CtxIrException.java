@@ -42,8 +42,13 @@ public final class CtxIrException extends RuntimeException {
     }
 
     private final Kind kind;
+    private final String detail;
 
     CtxIrException(String kind, String message) {
+        this(kind, message, null);
+    }
+
+    CtxIrException(String kind, String message, String detail) {
         super(kind + ": " + message);
         Kind parsed;
         try {
@@ -52,9 +57,14 @@ public final class CtxIrException extends RuntimeException {
             parsed = Kind.UNKNOWN;
         }
         this.kind = parsed;
+        this.detail = detail;
     }
 
     public Kind kind() {
         return kind;
+    }
+
+    public String detail() {
+        return detail;
     }
 }

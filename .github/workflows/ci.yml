@@ -47,13 +47,15 @@ jobs:
           cargo test --doc
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
-      - name: Run compile_demo example
-        run: cargo run --example compile_demo
+      - name: Run examples
+        run: |
+          cargo run --example compile_demo --features unstable-internals
+          cargo run --example agent_loop
 
       - name: Check Cargo packaging
         run: |
           cargo package --list --allow-dirty
-          cargo package --no-verify --allow-dirty
+          cargo package --allow-dirty
 
   chat-templates:
     name: Chat templates
@@ -118,7 +120,7 @@ jobs:
       - name: Build and test the Python wheel
         working-directory: bindings/python
         run: |
-          pip install maturin pytest mypy
+          pip install "maturin>=1.9,<2" pytest mypy
           maturin build --locked --out dist
           pip install dist/*.whl
           pytest

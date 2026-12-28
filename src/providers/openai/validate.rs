@@ -17,21 +17,142 @@ fn validate_openai_content<'a>(
     } else {
         ("input_text", "input_image")
     };
+    let mut call_ids = std::collections::HashSet::new();
+    let mut output_ids = std::collections::HashSet::new();
     for item in items {
         // Goes back exactly as OpenAI sent it, and OpenAI sends `"content": []`.
         if provider == ProviderTarget::OpenAiResponses && is_encrypted_reasoning_item(item) {
             continue;
         }
-        let is_output = item["type"] == "function_call_output";
-        let field = if is_output { "output" } else { "content" };
-        let Some(parts) = item.get(field).and_then(|c| c.as_array()) else {
-            continue;
-        };
+        let item_type = item.get("type").and_then(|v| v.as_str());
+        let is_output = item_type == Some("function_call_output");
         if is_output && provider == ProviderTarget::OpenAI {
             return Err(L3Error::ValidationFailed(
                 "Chat Completions has no function_call_output items".into(),
             ));
         }
+        if provider == ProviderTarget::OpenAiResponses {
+            match item_type {
+                Some("function_call") => {
+                    let call_id = item
+                        .get("call_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            L3Error::ValidationFailed(
+                                "OpenAI Responses function_call requires non-empty `call_id`"
+                                    .into(),
+                            )
+                        })?;
+                    if item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map_or(true, |s| s.trim().is_empty())
+                    {
+                        return Err(L3Error::ValidationFailed(
+                            "OpenAI Responses function_call requires non-empty `name`".into(),
+                        ));
+                    }
+                    if !item.get("arguments").is_some_and(|v| v.is_string()) {
+                        return Err(L3Error::ValidationFailed(
+                            "OpenAI Responses function_call requires string `arguments`".into(),
+                        ));
+                    }
+                    call_ids.insert(call_id);
+                    continue;
+                }
+                Some("function_call_output") => {
+                    let call_id = item
+                        .get("call_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            L3Error::ValidationFailed(
+                                "OpenAI Responses function_call_output requires non-empty `call_id`"
+                                    .into(),
+                            )
+                        })?;
+                    if !item
+                        .get("output")
+                        .is_some_and(|v| v.is_string() || v.is_array())
+                    {
+                        return Err(L3Error::ValidationFailed(
+                            "OpenAI Responses function_call_output requires string or array `output`".into(),
+                        ));
+                    }
+                    output_ids.insert(call_id);
+                }
+                _ => {}
+            }
+        } else {
+            if let Some(tool_calls) = item.get("tool_calls") {
+                let calls = tool_calls.as_array().ok_or_else(|| {
+                    L3Error::ValidationFailed(
+                        "OpenAI Chat Completions `tool_calls` must be an array".into(),
+                    )
+                })?;
+                for call in calls {
+                    let id = call
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            L3Error::ValidationFailed(
+                                "OpenAI Chat Completions tool_call requires non-empty `id`".into(),
+                            )
+                        })?;
+                    if call.get("type").and_then(|v| v.as_str()) != Some("function") {
+                        return Err(L3Error::ValidationFailed(
+                            "OpenAI Chat Completions tool_call must have `type: \"function\"`"
+                                .into(),
+                        ));
+                    }
+                    let func = call
+                        .get("function")
+                        .and_then(|v| v.as_object())
+                        .ok_or_else(|| {
+                            L3Error::ValidationFailed(
+                                "OpenAI Chat Completions tool_call requires `function` object"
+                                    .into(),
+                            )
+                        })?;
+                    if func
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map_or(true, |s| s.trim().is_empty())
+                    {
+                        return Err(L3Error::ValidationFailed(
+                            "OpenAI Chat Completions tool_call function requires non-empty `name`"
+                                .into(),
+                        ));
+                    }
+                    if !func.get("arguments").is_some_and(|v| v.is_string()) {
+                        return Err(L3Error::ValidationFailed(
+                            "OpenAI Chat Completions tool_call function requires string `arguments`"
+                                .into(),
+                        ));
+                    }
+                    call_ids.insert(id);
+                }
+            }
+            if item.get("role").and_then(|v| v.as_str()) == Some("tool") {
+                let id = item
+                    .get("tool_call_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        L3Error::ValidationFailed(
+                            "OpenAI Chat Completions tool message requires non-empty `tool_call_id`"
+                                .into(),
+                        )
+                    })?;
+                output_ids.insert(id);
+            }
+        }
+        let field = if is_output { "output" } else { "content" };
+        let Some(parts) = item.get(field).and_then(|c| c.as_array()) else {
+            continue;
+        };
         if parts.is_empty() {
             return Err(L3Error::ValidationFailed(
                 "OpenAI content arrays must not be empty".into(),
@@ -65,12 +186,48 @@ fn validate_openai_content<'a>(
                         "OpenAI image detail {detail} is not low, high, auto or original"
                     )));
                 }
-            } else if (provider == ProviderTarget::OpenAI && ty == "file")
-                || (provider == ProviderTarget::OpenAiResponses && ty == "input_file")
-            {
+            } else if provider == ProviderTarget::OpenAI && ty == "file" {
+                if item["role"] != "user" {
+                    return Err(L3Error::ValidationFailed(
+                        "OpenAI file parts may only appear in user messages".into(),
+                    ));
+                }
+                let file_obj = part.get("file").and_then(|v| v.as_object());
+                let ok = file_obj.is_some_and(|f| {
+                    f.get("file_data")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty())
+                        || f.get("file_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.is_empty())
+                });
+                if !ok {
+                    return Err(L3Error::ValidationFailed(
+                        "OpenAI file part requires non-empty `file.file_data` or `file.file_id`"
+                            .into(),
+                    ));
+                }
+            } else if provider == ProviderTarget::OpenAiResponses && ty == "input_file" {
                 if item["role"] != "user" && !is_output {
                     return Err(L3Error::ValidationFailed(
                         "OpenAI file parts may only appear in user messages and function call outputs".into(),
+                    ));
+                }
+                let has_data = part
+                    .get("file_data")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty());
+                let has_url = part
+                    .get("file_url")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.starts_with("https://"));
+                let has_id = part
+                    .get("file_id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty());
+                if !has_data && !has_url && !has_id {
+                    return Err(L3Error::ValidationFailed(
+                        "OpenAI Responses input_file requires non-empty `file_data`, https:// `file_url`, or `file_id`".into(),
                     ));
                 }
             } else if provider == ProviderTarget::OpenAI && ty == "input_audio" {
@@ -95,6 +252,11 @@ fn validate_openai_content<'a>(
                 )));
             }
         }
+    }
+    if call_ids != output_ids {
+        return Err(L3Error::ValidationFailed(
+            "OpenAI tool call IDs and tool output IDs do not match".into(),
+        ));
     }
     Ok(())
 }
@@ -126,6 +288,14 @@ pub(crate) fn validate(
     {
         return Err(L3Error::EmptyConversation);
     }
+    let has_conversation = obj[items_key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|item| !matches!(item["role"].as_str(), Some("system" | "developer")));
+    if !has_conversation {
+        return Err(L3Error::EmptyConversation);
+    }
     validate_openai_content(provider, obj[items_key].as_array().into_iter().flatten())?;
     if let Some(tools_val) = obj.get("tools") {
         let tools = tools_val
@@ -143,6 +313,22 @@ pub(crate) fn validate(
                     Some("web_search" | "code_interpreter" | "file_search" | "mcp")
                 )
             {
+                if ty == Some("file_search") {
+                    let valid = tool_obj
+                        .get("vector_store_ids")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| {
+                            !arr.is_empty()
+                                && arr
+                                    .iter()
+                                    .all(|id| id.as_str().is_some_and(|s| !s.trim().is_empty()))
+                        });
+                    if !valid {
+                        return Err(L3Error::ValidationFailed(
+                            "OpenAI Responses file_search requires a non-empty `vector_store_ids` array".into(),
+                        ));
+                    }
+                }
                 continue;
             }
             if ty != Some("function") {

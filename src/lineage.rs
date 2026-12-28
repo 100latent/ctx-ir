@@ -396,6 +396,27 @@ impl LineageState {
         }
     }
 
+    /// Maps `opaque_handle(id)` back to every known logical ID in this lineage state so
+    /// redacted history parts and compaction summaries stay traceable.
+    fn known_id_handles(&self) -> BTreeMap<String, Vec<String>> {
+        let mut by_handle: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for id in self
+            .declared
+            .items
+            .keys()
+            .chain(self.declared.items.values().flat_map(|l| &l.derived_from))
+            .chain(&self.declared.invalidated)
+            .chain(&self.flagged)
+            .chain(&self.dropped)
+        {
+            let ids = by_handle.entry(opaque_handle(id)).or_default();
+            if !ids.iter().any(|existing| existing == id) {
+                ids.push(id.clone());
+            }
+        }
+        by_handle
+    }
+
     /// Updates lineage for a compaction that replaced `replaced` (units whose content a
     /// reconciled fact changed) and turned `compacted` items into the summary `summary_id`.
     ///
@@ -410,6 +431,23 @@ impl LineageState {
         summary_id: &str,
         notice_compacted: bool,
     ) {
+        let by_handle = self.known_id_handles();
+        let mut resolved_compacted = BTreeSet::new();
+        for id in compacted {
+            let is_direct = self.declared.items.contains_key(id)
+                || self.declared.invalidated.contains(id)
+                || self.flagged.contains(id)
+                || self.dropped.contains(id);
+            if !is_direct {
+                if let Some(origs) = by_handle.get(id) {
+                    resolved_compacted.extend(origs.iter().cloned());
+                    continue;
+                }
+            }
+            resolved_compacted.insert(id.clone());
+        }
+        let compacted = &resolved_compacted;
+
         let summary_was_stale = compacted.contains(summary_id)
             && self.declared.invalidated.contains(summary_id)
             && !self.dropped.contains(summary_id);
@@ -493,7 +531,8 @@ pub(crate) fn prepare_input<'a>(
         notice_reserve: 0,
     };
     let stale = input.lineage.stale_items();
-    let is_stale = |id: &str| stale.contains(id);
+    let stale_handles: BTreeSet<String> = stale.iter().map(|s| opaque_handle(s)).collect();
+    let is_stale = |id: &str| stale.contains(id) || stale_handles.contains(id);
     let any = input.units.iter().any(|u| is_stale(&u.id))
         || input
             .history
@@ -506,11 +545,28 @@ pub(crate) fn prepare_input<'a>(
     if input.lineage.action() == StaleAction::Flag {
         // Room for every stale item, though budgeting may leave some out. Which ones are
         // kept is not known yet, and a fixed reserve keeps admission monotone in the budget.
-        let units = input
-            .units
-            .iter()
-            .filter(|u| is_stale(&u.id))
-            .map(|u| json!({ "id": longest_name(&u.id) }));
+        let units = input.units.iter().filter(|u| is_stale(&u.id)).map(|u| {
+            if let Some(ref tool) = u.tool_definition {
+                json!({ "tool": tool.name })
+            } else if let ContentAtom::Fact(ref fact) = u.atom {
+                if u.label.provenance == ProvenanceOrigin::TrustedDeterministic
+                    && matches!(
+                        u.retention,
+                        Retention::Required(_)
+                            | Retention::Optional {
+                                zone_hint: OptionalZone::DurableFacts,
+                                ..
+                            }
+                    )
+                {
+                    json!({ "fact": fact.fact_id })
+                } else {
+                    json!({ "id": longest_name(&u.id) })
+                }
+            } else {
+                json!({ "id": longest_name(&u.id) })
+            }
+        });
         let parts = input.history.iter().flat_map(|t| {
             t.parts
                 .iter()
@@ -538,13 +594,13 @@ pub(crate) fn prepare_input<'a>(
         out.state.dropped.insert(unit.id);
     }
     fresh.units = kept;
-    let mut editor = HistoryEditor {
-        stale: &stale,
-        policy: &input.policy,
-        binds_reasoning: crate::replay::needs_unchanged_history(&input.target_model),
+    let mut editor = HistoryEditor::new(
+        &stale,
+        &input.policy,
+        crate::replay::needs_unchanged_history(&input.target_model),
         // Units come before all history.
-        changed: !out.omissions.is_empty(),
-    };
+        !out.omissions.is_empty(),
+    );
     fresh.history.retain_mut(|turn| {
         let edited = editor.edit(turn);
         out.state.dropped.extend(edited.found);
@@ -598,6 +654,7 @@ fn omit_stale_unit(unit: &SourceUnit) -> Result<OmissionRecord, CompileError> {
 /// Removes stale content from history, oldest turn first.
 struct HistoryEditor<'a> {
     stale: &'a BTreeSet<String>,
+    stale_by_handle: BTreeMap<String, Vec<&'a str>>,
     policy: &'a crate::l0::AttemptPolicy,
     /// The target refuses thinking blocks once anything before them has changed (see
     /// [`crate::replay::needs_unchanged_history`]).
@@ -613,7 +670,48 @@ struct Edited {
     modified: bool,
 }
 
-impl HistoryEditor<'_> {
+impl<'a> HistoryEditor<'a> {
+    fn new(
+        stale: &'a BTreeSet<String>,
+        policy: &'a crate::l0::AttemptPolicy,
+        binds_reasoning: bool,
+        changed: bool,
+    ) -> Self {
+        let mut stale_by_handle: BTreeMap<String, Vec<&'a str>> = BTreeMap::new();
+        for id in stale {
+            stale_by_handle
+                .entry(opaque_handle(id))
+                .or_default()
+                .push(id.as_str());
+        }
+        Self {
+            stale,
+            stale_by_handle,
+            policy,
+            binds_reasoning,
+            changed,
+        }
+    }
+
+    fn is_stale(&self, part_id: &str) -> bool {
+        self.stale.contains(part_id) || self.stale_by_handle.contains_key(part_id)
+    }
+
+    fn matching_stale(&self, part_id: &str) -> Vec<String> {
+        let mut matched = Vec::new();
+        if self.stale.contains(part_id) {
+            matched.push(part_id.to_string());
+        }
+        if let Some(origs) = self.stale_by_handle.get(part_id) {
+            for orig in origs {
+                if *orig != part_id {
+                    matched.push((*orig).to_string());
+                }
+            }
+        }
+        matched
+    }
+
     /// Replaces the content of stale parts, and removes reasoning that the target would
     /// refuse because of an earlier change.
     fn edit(&mut self, turn: &mut TurnGroup) -> Edited {
@@ -629,23 +727,20 @@ impl HistoryEditor<'_> {
         let mut orphaned: Vec<bool> = turn
             .parts
             .windows(2)
-            .map(|w| {
-                crate::replay::bound_state(&w[0].role).is_some() && self.stale.contains(&w[1].id)
-            })
+            .map(|w| crate::replay::bound_state(&w[0].role).is_some() && self.is_stale(&w[1].id))
             .collect();
         orphaned.push(false);
         let mut orphaned = orphaned.into_iter();
         turn.parts.retain_mut(|part| {
             let is_reasoning = matches!(part.role, TurnPartRole::AssistantReasoning { .. });
             let orphan = orphaned.next().unwrap_or(false);
-            let is_stale =
-                self.stale.contains(&part.id) || self.stale.contains(&opaque_handle(&part.id));
-            if !is_stale {
+            let matching_stale = self.matching_stale(&part.id);
+            if matching_stale.is_empty() {
                 let refused = orphan || (is_reasoning && self.binds_reasoning && self.changed);
                 out.modified |= refused;
                 return !refused;
             }
-            out.found.push(part.id.clone());
+            out.found.extend(matching_stale);
             out.modified = true;
             self.changed = true;
             let decision = crate::ifc::evaluate_ifc(
@@ -667,7 +762,18 @@ impl HistoryEditor<'_> {
                 TurnPartRole::AssistantToolUse { arguments, .. } => {
                     let stub_args = json!({ "removed": STALE_STUB });
                     *arguments = if needs_redaction {
-                        crate::ifc::redact_json_value(&stub_args)
+                        let mut redacted = crate::ifc::redact_json_value(&stub_args);
+                        if let (
+                            crate::ifc::IfcDecision::AdmitRedactedProjection { reason, .. },
+                            Some(map),
+                        ) = (decision, redacted.as_object_mut())
+                        {
+                            map.insert(
+                                "redaction_reason".into(),
+                                serde_json::Value::String(reason.marker().into()),
+                            );
+                        }
+                        redacted
                     } else {
                         stub_args
                     };
@@ -788,6 +894,7 @@ pub(crate) fn entry_ids(entries: &[TailEntry]) -> BTreeSet<String> {
 /// goes through the same reduction as in the `<retrieved-data id=...>` attribute, so the
 /// notice cannot carry text that IFC keeps off the wire.
 fn present(layout: &L2Layout) -> BTreeMap<String, Vec<(serde_json::Value, &SecurityLabel)>> {
+    let by_handle = layout.lineage.known_id_handles();
     let mut out: BTreeMap<String, Vec<(serde_json::Value, &SecurityLabel)>> = BTreeMap::new();
     let mut add = |id: &str, name: serde_json::Value, label| {
         out.entry(id.to_string()).or_default().push((name, label));
@@ -812,11 +919,15 @@ fn present(layout: &L2Layout) -> BTreeMap<String, Vec<(serde_json::Value, &Secur
         match entry {
             TailEntry::Turn(t) => {
                 for p in &t.original_turn.parts {
-                    add(
-                        &p.id,
-                        part_name(t.turn_index, p, safe_identifier(&p.id)),
-                        &p.label,
-                    );
+                    let name = part_name(t.turn_index, p, safe_identifier(&p.id));
+                    add(&p.id, name.clone(), &p.label);
+                    if let Some(origs) = by_handle.get(&p.id) {
+                        for orig in origs {
+                            if orig != &p.id {
+                                add(orig, name.clone(), &p.label);
+                            }
+                        }
+                    }
                 }
             }
             TailEntry::Delta(d) if d.delta_id != STALE_NOTICE_ID => {
@@ -963,12 +1074,12 @@ fn drop_items(layout: &mut L2Layout, ids: &BTreeSet<String>) -> Result<bool, Com
         .retain(|d| !ids.contains(&d.unit_id));
     let after = layout.zone3_frozen_facts.len() + layout.zone4_mission_memory.len();
 
-    let mut editor = HistoryEditor {
-        stale: ids,
-        policy: &layout.policy,
-        binds_reasoning: crate::replay::needs_unchanged_history(&layout.target_model),
-        changed: before != after,
-    };
+    let mut editor = HistoryEditor::new(
+        ids,
+        &layout.policy,
+        crate::replay::needs_unchanged_history(&layout.target_model),
+        before != after,
+    );
     let old = std::mem::take(&mut layout.zone5_history_and_deltas.entries);
     let mut entries = Vec::with_capacity(old.len());
     for entry in old {

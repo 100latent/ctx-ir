@@ -136,6 +136,8 @@ defmodule CtxIrTest do
       )
 
     assert compacted.body =~ "Order 7 shipped."
+    assert second.receipt["cache_change"]["first_break"] == nil
+    assert compacted.receipt["cache_change"]["first_break"] != nil
   end
 
   test "web content is redacted before irreversible actions" do
@@ -221,7 +223,11 @@ defmodule CtxIrTest do
     {:ok, later} = CtxIr.append(before, web)
     assert later.body =~ "EVIL"
     assert CtxIr.authorize_tool_call(later.layout, "lookup") == :ok
-    assert kind(CtxIr.authorize_tool_call(later.layout, "pay")) == :tool_refused
+
+    assert {:error, %Error{kind: :tool_refused, detail: detail}} =
+             CtxIr.authorize_tool_call(later.layout, "pay")
+
+    assert is_binary(detail) and detail != ""
 
     # The label carries the taint to a request that never saw the page itself.
     {:ok, label} = CtxIr.reply_label(later.layout, [:tool_output])
@@ -239,6 +245,24 @@ defmodule CtxIrTest do
     refute redacted.body =~ "EVIL"
     assert CtxIr.authorize_tool_call(redacted.layout, "pay") == :ok
     assert kind(CtxIr.compile(agent(tool_permissions: %{}))) == :input
+    assert %Compiled{} = compile!(agent(tool_permissions: %{"lookup" => "ToolSupplied"}))
+
+    disc =
+      agent(
+        tool_permissions: %{"lookup" => :safe, "publish" => :safe},
+        mixed_tool_rule: :refuse_calls,
+        max_disclosure: %{"publish" => :public}
+      )
+      |> CtxIr.tool("publish", "Publish.", %{type: "object"})
+      |> compile!()
+      |> Map.fetch!(:layout)
+
+    assert CtxIr.authorize_tool_call(disc, "lookup") == :ok
+
+    assert {:error, %Error{kind: :tool_refused, detail: disc_detail}} =
+             CtxIr.authorize_tool_call(disc, "publish")
+
+    assert is_binary(disc_detail) and disc_detail != ""
   end
 
   test "disclosure and token scale survive storage" do
@@ -292,7 +316,12 @@ defmodule CtxIrTest do
              reply.tool_calls
 
     assert {:error, %Error{kind: :input}} = CtxIr.append_reply(layout, reply)
-    {:ok, second} = CtxIr.append_reply(layout, reply, [{"c1", %{status: "shipped"}}])
+
+    {:ok, second} =
+      CtxIr.append_reply(layout, reply, [
+        {"c1", %{status: "shipped"}, label: nil, is_error: nil, sources: nil}
+      ])
+
     assert second.body =~ "SIG" and second.body =~ "shipped"
     assert length(second.part_ids) == 4
 
@@ -340,6 +369,21 @@ defmodule CtxIrTest do
     failure = %{type: "error", error: %{type: "overloaded_error", message: "busy"}}
     assert {:error, %Error{kind: :provider}} = CtxIr.push_event(stream, failure)
     assert {:error, %Error{kind: :reply}} = CtxIr.parse_reply(layout, "<html>")
+  end
+
+  test "a stream handles invalid UTF-8 without losing the event boundary" do
+    layout = compile!(agent()).layout
+    {:ok, stream} = CtxIr.stream_reply(layout)
+
+    first = <<": ", 0xFF, "\n\n">>
+
+    second =
+      <<"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"",
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, "\"}}\n">>
+
+    assert {:ok, [], stream} = CtxIr.push(stream, first <> second)
+    assert {:ok, [{:text, text}], _stream} = CtxIr.push(stream, "\n")
+    assert text =~ "\uFFFD"
   end
 
   test "content from a changed source is dropped or flagged" do
@@ -391,6 +435,7 @@ defmodule CtxIrTest do
     compiled =
       CtxIr.new(:anthropic, "claude-sonnet-5-5",
         context_profile: "mcp_stable",
+        tool_choice: :auto,
         structured_output: %{
           "name" => "ans",
           "schema" => %{"type" => "object", "properties" => %{"ok" => %{"type" => "boolean"}}},
@@ -407,6 +452,7 @@ defmodule CtxIrTest do
     assert Enum.map(body["tools"], & &1["name"]) == ["alpha", "zeta"]
     assert Enum.at(body["tools"], 1)["strict"] == true
     assert body["output_config"]["format"]["type"] == "json_schema"
+    assert body["tool_choice"] == %{"type" => "auto"}
 
     assert {:ok, %{"urgency" => "NotNeeded"}} =
              CtxIr.compaction_advice(compiled.layout, %{}, 100)
@@ -415,10 +461,42 @@ defmodule CtxIrTest do
     assert tokens > 0
 
     assert {:ok, %{"execution_id" => "child-1"}} =
-             CtxIr.fork_subagent(compiled.layout, "child-1", extra_caveats: ["NoExternalContent"])
+             CtxIr.fork_subagent(compiled.layout, "child-1",
+               extra_caveats: ["NoExternalContent", %{"MaxDisclosure" => "Internal"}]
+             )
 
     assert {:ok, %{"report" => %{"erased_keys" => ["nonexistent"]}}} =
              CtxIr.erase(compiled.layout, key_ids: ["nonexistent"])
+
+    alice_label = %{
+      authority: "MemoryItem",
+      provenance: "TrustedDeterministic",
+      content_key_ids: ["k-alice"],
+      encryption_scope: %{"Subjects" => ["alice"]}
+    }
+
+    bob_label = %{
+      authority: "UserInput",
+      provenance: "SenderSupplied",
+      encryption_scope: %{"Subjects" => ["bob"]}
+    }
+
+    {:ok, with_secrets} =
+      CtxIr.append(compiled.layout, CtxIr.turn() |> CtxIr.user("BOB_SECRET", label: bob_label),
+        deltas: [{"alice-delta", "ALICE_SECRET", alice_label}]
+      )
+
+    {:ok, %{"layout" => after_key, "report" => %{"removed_deltas" => ["alice-delta"]}}} =
+      CtxIr.erase(with_secrets.layout, key_ids: ["k-alice"])
+
+    {:ok, lowered_key} = CtxIr.lower(after_key)
+    refute lowered_key.body =~ "ALICE_SECRET"
+
+    {:ok, %{"layout" => after_subj, "report" => %{"tombstoned_parts" => [_ | _]}}} =
+      CtxIr.erase(after_key, subjects: ["bob"])
+
+    {:ok, lowered_subj} = CtxIr.lower(after_subj)
+    refute lowered_subj.body =~ "BOB_SECRET"
 
     gem =
       CtxIr.new(:gemini, "gemini-4-neon")

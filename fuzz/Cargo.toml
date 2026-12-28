@@ -49,3 +49,15 @@ name = "import_conversations"
 path = "fuzz_targets/import_conversations.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "audit_verify"
+path = "fuzz_targets/audit_verify.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "bpe_and_wire_count"
+path = "fuzz_targets/bpe_and_wire_count.rs"
+test = false
+doc = false

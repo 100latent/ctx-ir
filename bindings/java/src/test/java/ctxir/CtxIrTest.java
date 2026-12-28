@@ -3,6 +3,7 @@ package ctxir;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -134,6 +135,9 @@ class CtxIrTest {
                         List.of(new Layout.Fact("f", "Order 7 shipped.")),
                         List.of(Label.TOOL_OUTPUT));
         assertTrue(compacted.body().contains("Order 7 shipped."));
+        assertTrue(second.receipt().at("/cache_change/first_break").isNull());
+        assertFalse(compacted.receipt().at("/cache_change/first_break").isMissingNode());
+        assertFalse(compacted.receipt().at("/cache_change/first_break").isNull());
     }
 
     @Test
@@ -207,7 +211,11 @@ class CtxIrTest {
         Compiled after = before.append(web);
         assertTrue(after.body().contains("EVIL"));
         after.layout().authorizeToolCall("lookup");
-        fails(Kind.TOOL_REFUSED, () -> after.layout().authorizeToolCall("pay"));
+        CtxIrException refused =
+                assertThrows(CtxIrException.class, () -> after.layout().authorizeToolCall("pay"));
+        assertEquals(Kind.TOOL_REFUSED, refused.kind());
+        assertNotNull(refused.detail());
+        assertFalse(refused.detail().isEmpty());
 
         // The label carries the taint to a request that never saw the page itself.
         Label label = after.layout().replyLabel(Label.TOOL_OUTPUT);
@@ -267,7 +275,10 @@ class CtxIrTest {
         assertEquals(9007199254740993L, call.arguments().get("n").longValue());
         fails(Kind.INPUT, () -> layout.appendReply(reply, List.of()));
 
-        Compiled second = layout.appendReply(reply, List.of(new ToolOutput("c1", Map.of("status", "shipped"))));
+        ToolOutput nullSources = new ToolOutput("c1", Map.of("status", "shipped"), null, false, null);
+        assertEquals(Map.of(), nullSources.sources());
+        assertEquals("v1", nullSources.readFrom("orders/7", "v1").sources().get("orders/7"));
+        Compiled second = layout.appendReply(reply, List.of(nullSources));
         assertTrue(second.body().contains("SIG") && second.body().contains("shipped"));
         assertEquals(4, second.partIds().size());
         Reply answer = second.layout().parseReply(ANSWER);
@@ -370,12 +381,51 @@ class CtxIrTest {
                 "child-1",
                 compiled.layout()
                         .forkSubagent(new Layout.ForkSpec(
-                                "child-1", false, List.of(), false, false, List.of("NoExternalContent")))
+                                "child-1",
+                                false,
+                                List.of(),
+                                false,
+                                false,
+                                List.of("NoExternalContent", Map.of("MaxDisclosure", "Internal"))))
                         .get("execution_id")
                         .textValue());
         assertEquals(
                 "nonexistent",
                 compiled.layout().erase(List.of("nonexistent"), List.of()).report().get("erased_keys").get(0).textValue());
+
+        Layout disc = agent()
+                .toolPermissions(Map.of("lookup", ToolLimit.SAFE, "publish", ToolLimit.SAFE))
+                .mixedToolRule(MixedToolRule.REFUSE_CALLS)
+                .maxDisclosure(Map.of("publish", Disclosure.PUBLIC))
+                .tool("publish", "Publish.", Map.of("type", "object"))
+                .compile()
+                .layout();
+        disc.authorizeToolCall("lookup");
+        CtxIrException discRefused =
+                assertThrows(CtxIrException.class, () -> disc.authorizeToolCall("publish"));
+        assertEquals(Kind.TOOL_REFUSED, discRefused.kind());
+        assertNotNull(discRefused.detail());
+        assertFalse(discRefused.detail().isEmpty());
+
+        Label aliceLabel = Label.custom(Map.of(
+                "authority", "MemoryItem",
+                "provenance", "TrustedDeterministic",
+                "content_key_ids", List.of("k-alice"),
+                "encryption_scope", Map.of("Subjects", List.of("alice"))));
+        Label bobLabel = Label.custom(Map.of(
+                "authority", "UserInput",
+                "provenance", "SenderSupplied",
+                "encryption_scope", Map.of("Subjects", List.of("bob"))));
+        Compiled withSecrets = compiled.layout()
+                .append(
+                        new Turn().user("BOB_SECRET", bobLabel),
+                        List.of(new Layout.Delta("alice-delta", "ALICE_SECRET", aliceLabel)));
+        Layout.EraseResult erasedKey = withSecrets.layout().erase(List.of("k-alice"), List.of());
+        assertEquals("alice-delta", erasedKey.report().get("removed_deltas").get(0).textValue());
+        assertFalse(erasedKey.layout().lower().body().contains("ALICE_SECRET"));
+        Layout.EraseResult erasedSubj = erasedKey.layout().erase(List.of(), List.of("bob"));
+        assertTrue(erasedSubj.report().get("tombstoned_parts").size() > 0);
+        assertFalse(erasedSubj.layout().lower().body().contains("BOB_SECRET"));
 
         Compiled gem = new ContextBuilder(Provider.GEMINI, "gemini-4-neon")
                 .system("sys", "Be concise.")

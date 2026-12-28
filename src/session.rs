@@ -59,7 +59,7 @@ use crate::l2::{
     L2Layout, LiveErasureReport, SubagentForkSpec, TailDeltaInput,
 };
 use crate::l3::{
-    compile_l2_to_gemini_cached_split, compile_l2_to_l3_checked, measure_artifact,
+    compile_l2_to_gemini_cached_split_checked, compile_l2_to_l3_checked, measure_artifact,
     GeminiCachedSplitArtifact, L3WireArtifact,
 };
 use crate::lineage::{Lineage, StaleReport};
@@ -192,14 +192,21 @@ impl<O: MeasureOracle> Session<O> {
         oracle: O,
     ) -> Result<Self, CompilePipelineError> {
         snapshot.layout.verify()?;
+        let rendered_layout = match snapshot.rendered_layout {
+            Some(r) => {
+                r.verify()?;
+                r
+            }
+            None => snapshot.layout.clone(),
+        };
         Ok(Self {
-            response_context: ResponseContext::from_layout(&snapshot.layout),
+            response_context: ResponseContext::from_layout(&rendered_layout),
             rendered_snapshot: RenderedSnapshot {
-                layout: snapshot.layout.clone(),
+                layout: rendered_layout,
             },
             calibration: snapshot.calibration,
             l0_digest: snapshot.l0_digest,
-            changed_since_request: false,
+            changed_since_request: snapshot.changed_since_request,
             layout: snapshot.layout,
             oracle,
             base_oracle: None,
@@ -213,6 +220,8 @@ impl<O: MeasureOracle> Session<O> {
         snap.last_request = self.last_request.clone();
         snap.calibration = self.calibration;
         snap.l0_digest = self.l0_digest.clone();
+        snap.rendered_layout = Some(self.rendered_snapshot.layout.clone());
+        snap.changed_since_request = self.changed_since_request;
         snap
     }
 
@@ -306,13 +315,45 @@ impl<O: MeasureOracle> Session<O> {
                 .into());
             }
             for (tool, old_max) in &old_tp.max_provenance {
-                if let Some(new_max) = new_tp.max_provenance.get(tool) {
-                    if new_max > old_max {
-                        return Err(CompileError::InconsistentState(format!(
-                            "tighten_policy cannot widen max_provenance for tool '{tool}'"
-                        ))
-                        .into());
+                let Some(new_max) = new_tp.max_provenance.get(tool) else {
+                    return Err(CompileError::InconsistentState(format!(
+                        "tighten_policy cannot remove max_provenance entry for tool '{tool}'"
+                    ))
+                    .into());
+                };
+                if new_max > old_max {
+                    return Err(CompileError::InconsistentState(format!(
+                        "tighten_policy cannot widen max_provenance for tool '{tool}'"
+                    ))
+                    .into());
+                }
+            }
+            if old_tp.when_mixed == crate::permissions::MixedToolRule::RedactContent {
+                if let Some(old_strictest) = old_tp.max_provenance.values().min() {
+                    match new_tp.max_provenance.values().min() {
+                        Some(new_strictest) if new_strictest <= old_strictest => {}
+                        _ => {
+                            return Err(CompileError::InconsistentState(
+                                "tighten_policy cannot loosen strictest RedactContent max_provenance"
+                                    .into(),
+                            )
+                            .into());
+                        }
                     }
+                }
+            }
+            for (tool, old_disc) in &old_tp.max_disclosure {
+                let Some(new_disc) = new_tp.max_disclosure.get(tool) else {
+                    return Err(CompileError::InconsistentState(format!(
+                        "tighten_policy cannot remove max_disclosure entry for tool '{tool}'"
+                    ))
+                    .into());
+                };
+                if new_disc > old_disc {
+                    return Err(CompileError::InconsistentState(format!(
+                        "tighten_policy cannot widen max_disclosure for tool '{tool}'"
+                    ))
+                    .into());
                 }
             }
         }
@@ -472,8 +513,12 @@ impl<O: MeasureOracle> Session<O> {
         cached_content_name: &str,
         ttl_seconds: Option<u32>,
     ) -> Result<(GeminiCachedSplitArtifact, StepReceipt), CompilePipelineError> {
-        let split =
-            compile_l2_to_gemini_cached_split(&self.layout, cached_content_name, ttl_seconds)?;
+        let split = compile_l2_to_gemini_cached_split_checked(
+            &self.layout,
+            cached_content_name,
+            ttl_seconds,
+            &self.oracle,
+        )?;
         let receipt = self.step_receipt(&split.generate_content_suffix)?;
         self.last_request = Some(receipt.cache.clone());
         self.response_context = ResponseContext::from_layout(&self.layout);

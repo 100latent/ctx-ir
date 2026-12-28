@@ -98,7 +98,9 @@ public record Layout(String json) {
                     spec.put("content", History.content(output.content()));
                     spec.put("label", output.label());
                     spec.put("is_error", output.isError());
-                    spec.put("sources", output.sources());
+                    if (output.sources() != null && !output.sources().isEmpty()) {
+                        spec.put("sources", output.sources());
+                    }
                     return spec;
                 })
                 .toList();
@@ -174,7 +176,7 @@ public record Layout(String json) {
             List<String> allowedToolNames,
             boolean forceIrreversibleActions,
             boolean forceBlindEvaluation,
-            List<String> extraCaveats) {
+            List<?> extraCaveats) {
         public ForkSpec(String childExecutionId) {
             this(childExecutionId, false, List.of(), false, false, List.of());
         }
@@ -206,7 +208,8 @@ public record Layout(String json) {
         args.put("allowed_tool_names", spec.allowedToolNames() == null ? List.of() : spec.allowedToolNames());
         args.put("force_irreversible_actions", spec.forceIrreversibleActions());
         args.put("force_blind_evaluation", spec.forceBlindEvaluation());
-        args.put("extra_caveats", spec.extraCaveats() == null ? List.of() : spec.extraCaveats());
+        List<?> caveats = spec.extraCaveats() == null ? List.of() : spec.extraCaveats();
+        args.put("extra_caveats", caveats);
         return call("fork_subagent", args);
     }
 

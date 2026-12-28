@@ -5,7 +5,7 @@ use crate::response::{
     malformed, provider_error, unsupported, Reasoning, Reply, ReplyPart, ResponseError, StopReason,
     StreamDelta, TokenUsage,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
 pub(crate) fn parse(body: &Value) -> Result<Reply, ResponseError> {
@@ -200,12 +200,24 @@ impl StreamAccumulator {
                     "input_json_delta" => {
                         let part = s("partial_json");
                         block.partial_json.push_str(part);
-                        if !part.is_empty() {
+                        let is_tool_use = block.value["type"].as_str() == Some("tool_use")
+                            || block.value.as_object().is_some_and(Map::is_empty);
+                        if is_tool_use && !part.is_empty() {
                             let id = block.value["id"].as_str().unwrap_or("").to_string();
                             out.push(StreamDelta::ToolCallArguments {
                                 id,
                                 arguments_delta: part.to_string(),
                             });
+                        }
+                    }
+                    "citations_delta" => {
+                        if let Some(citation) = delta.get("citation").filter(|c| !c.is_null()) {
+                            if !block.value["citations"].is_array() {
+                                block.value["citations"] = json!([]);
+                            }
+                            if let Some(arr) = block.value["citations"].as_array_mut() {
+                                arr.push(citation.clone());
+                            }
                         }
                     }
                     _ => {}

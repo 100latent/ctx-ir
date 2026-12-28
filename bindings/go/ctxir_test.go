@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"reflect"
@@ -132,13 +133,35 @@ func TestAgentLoopKeepsTheCachedPrefix(t *testing.T) {
 		t.Errorf("unexpected receipts: %s, %s", first.Receipt, second.Receipt)
 	}
 	third := ok(second.Layout.Append(nil, Delta{"eta", obj{"days": 2}, LabelAppState}))
+	facts := []Fact{{ID: "f", Statement: "Order 7 shipped."}}
 	compacted := ok(third.Layout.Compact(Compaction{
 		Turns: 1, SummaryID: "s1", Summary: "Asked about order 7.",
-		Facts: []Fact{{"f", "Order 7 shipped.", Verified}},
+		Facts: facts,
 	}))
+	if facts[0].Status != "" {
+		t.Errorf("Compact mutated caller's Fact slice: %+v", facts)
+	}
 	if !bytes.Contains(compacted.Body, []byte("Order 7 shipped.")) {
 		t.Error("the fact is missing")
 	}
+	checkCacheChange := func(receipt json.RawMessage, wantPreserved bool) {
+		t.Helper()
+		var r struct {
+			CacheChange *CacheExplanation `json:"cache_change"`
+		}
+		if err := json.Unmarshal(receipt, &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.CacheChange == nil {
+			t.Fatalf("missing cache_change in receipt: %s", receipt)
+		}
+		preserved := len(r.CacheChange.FirstBreak) == 0 || string(r.CacheChange.FirstBreak) == "null"
+		if preserved != wantPreserved {
+			t.Errorf("cache_change preserved = %v, want %v: %s", preserved, wantPreserved, receipt)
+		}
+	}
+	checkCacheChange(second.Receipt, true)
+	checkCacheChange(compacted.Receipt, false)
 }
 
 func TestWebContentIsRedactedBeforeIrreversibleActions(t *testing.T) {
@@ -269,8 +292,15 @@ func TestRiskyToolsAreRefusedAfterReadingTheWeb(t *testing.T) {
 	}
 	authorize := func(l Layout, tool string, allowed bool) {
 		t.Helper()
-		if err := l.AuthorizeToolCall(tool); allowed && err != nil || !allowed && !IsKind(err, KindToolRefused) {
+		err := l.AuthorizeToolCall(tool)
+		if allowed && err != nil {
 			t.Errorf("%s: %v", tool, err)
+		}
+		if !allowed {
+			var ce *Error
+			if !errors.As(err, &ce) || ce.Kind != KindToolRefused || ce.Detail == "" {
+				t.Errorf("%s: want tool_refused with detail, got %v", tool, err)
+			}
 		}
 	}
 	var web Turn
@@ -368,12 +398,68 @@ func TestNewWrappersAndImporters(t *testing.T) {
 	}
 	if _, err := compiled.Layout.ForkSubagent(ForkSubagentSpec{
 		ChildExecutionID: "child-1",
-		ExtraCaveats:     []string{"NoExternalContent"},
+		ExtraCaveats:     []any{"NoExternalContent", obj{"MaxDisclosure": "Internal"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := compiled.Layout.Erase([]string{"nonexistent"}, nil); err != nil {
 		t.Fatal(err)
+	}
+
+	disc := agent(Settings{
+		ToolPermissions: map[string]ToolLimit{"lookup": ToolSafe, "publish": ToolSafe},
+		MixedToolRule:   RefuseCalls,
+		MaxDisclosure:   map[string]Disclosure{"publish": Public},
+	})
+	disc.Tool("publish", "Publish.", obj{"type": "object"})
+	discLayout := must[*Compiled](t)(disc.Compile()).Layout
+	if err := discLayout.AuthorizeToolCall("lookup"); err != nil {
+		t.Fatalf("lookup should be allowed: %v", err)
+	}
+	var discErr *Error
+	if err := discLayout.AuthorizeToolCall("publish"); !errors.As(err, &discErr) || discErr.Kind != KindToolRefused || discErr.Detail == "" {
+		t.Fatalf("publish should be refused with detail, got %v", err)
+	}
+
+	aliceLabel := CustomLabel(obj{
+		"authority":        "MemoryItem",
+		"provenance":       "TrustedDeterministic",
+		"content_key_ids":  []string{"k-alice"},
+		"encryption_scope": obj{"Subjects": []string{"alice"}},
+	})
+	bobLabel := CustomLabel(obj{
+		"authority":        "UserInput",
+		"provenance":       "SenderSupplied",
+		"encryption_scope": obj{"Subjects": []string{"bob"}},
+	})
+	var bobTurn Turn
+	bobTurn.User("BOB_SECRET", WithLabel(bobLabel))
+	withSecrets := must[*Compiled](t)(compiled.Layout.Append(&bobTurn, Delta{"alice-delta", "ALICE_SECRET", aliceLabel}))
+	erasedKey := must[*EraseResult](t)(withSecrets.Layout.Erase([]string{"k-alice"}, nil))
+	var keyReport struct {
+		RemovedDeltas []string `json:"removed_deltas"`
+	}
+	if err := json.Unmarshal(erasedKey.Report, &keyReport); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(keyReport.RemovedDeltas, []string{"alice-delta"}) {
+		t.Fatalf("unexpected removed_deltas: %s", erasedKey.Report)
+	}
+	if bytes.Contains(must[*Compiled](t)(erasedKey.Layout.Lower()).Body, []byte("ALICE_SECRET")) {
+		t.Fatal("ALICE_SECRET survived key erasure")
+	}
+	erasedSubj := must[*EraseResult](t)(erasedKey.Layout.Erase(nil, []string{"bob"}))
+	var subjReport struct {
+		TombstonedParts []string `json:"tombstoned_parts"`
+	}
+	if err := json.Unmarshal(erasedSubj.Report, &subjReport); err != nil {
+		t.Fatal(err)
+	}
+	if len(subjReport.TombstonedParts) == 0 {
+		t.Fatalf("expected tombstoned_parts: %s", erasedSubj.Report)
+	}
+	if bytes.Contains(must[*Compiled](t)(erasedSubj.Layout.Lower()).Body, []byte("BOB_SECRET")) {
+		t.Fatal("BOB_SECRET survived subject erasure")
 	}
 
 	g := New(Gemini, "gemini-4-neon", Settings{})

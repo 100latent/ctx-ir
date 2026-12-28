@@ -20,9 +20,9 @@ defmodule CtxIr.Error do
 
   New kinds can be added, so give a `case` a default.
   """
-  defexception [:kind, :message]
+  defexception [:kind, :message, :detail]
 
-  @type t :: %__MODULE__{kind: atom, message: String.t()}
+  @type t :: %__MODULE__{kind: atom, message: String.t(), detail: String.t() | nil}
 end
 
 defmodule CtxIr.Image do
