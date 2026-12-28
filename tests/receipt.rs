@@ -219,7 +219,10 @@ fn explain_cache_names_the_first_change() {
             .user("Why was invoice 43 charged twice?"),
     );
     let e = explain_cache(&before, &rewritten);
-    assert_eq!(e.first_break, Some(CacheBreak::History { index: 0 }));
+    assert!(matches!(
+        e.first_break,
+        Some(CacheBreak::History { index: 0, .. })
+    ));
     assert_eq!(e.unchanged_prefix_zones, 5);
 
     assert!(explain_cache(&before, &before).prefix_preserved());

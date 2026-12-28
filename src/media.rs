@@ -43,21 +43,19 @@ pub enum ImageDetail {
 #[non_exhaustive]
 pub enum MediaSource {
     /// The media bytes, standard base64 with padding (RFC 4648 section 4), no data-URL prefix.
-    Base64 { data: String },
-    /// An `https://` URL the provider fetches. Gemini fetches it as `fileData`.
-    Url { url: String },
-    /// Base64 payload with optional image detail or PDF page count.
     #[non_exhaustive]
-    Base64WithOptions {
+    #[serde(alias = "Base64WithOptions")]
+    Base64 {
         data: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<ImageDetail>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page_count: Option<u32>,
     },
-    /// URL payload with optional image detail or PDF page count.
+    /// An `https://` URL the provider fetches. Gemini fetches it as `fileData`.
     #[non_exhaustive]
-    UrlWithOptions {
+    #[serde(alias = "UrlWithOptions")]
+    Url {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<ImageDetail>,
@@ -67,49 +65,82 @@ pub enum MediaSource {
 }
 
 impl MediaSource {
+    /// Constructs an inline base64 media source.
+    pub fn base64(data: impl Into<String>) -> Self {
+        Self::Base64 {
+            data: data.into(),
+            detail: None,
+            page_count: None,
+        }
+    }
+
+    /// Constructs a remote HTTPS URL media source.
+    pub fn url(url: impl Into<String>) -> Self {
+        Self::Url {
+            url: url.into(),
+            detail: None,
+            page_count: None,
+        }
+    }
+
+    /// Sets the requested [`ImageDetail`] tier.
+    pub fn with_detail(mut self, detail: ImageDetail) -> Self {
+        match &mut self {
+            Self::Base64 { detail: d, .. } | Self::Url { detail: d, .. } => *d = Some(detail),
+        }
+        self
+    }
+
+    /// Sets the declared PDF page count.
+    pub fn with_page_count(mut self, page_count: u32) -> Self {
+        match &mut self {
+            Self::Base64 { page_count: p, .. } | Self::Url { page_count: p, .. } => {
+                *p = Some(page_count)
+            }
+        }
+        self
+    }
+
     /// Returns the base64 data string when this source carries inline bytes.
     pub fn as_base64(&self) -> Option<&str> {
         match self {
-            Self::Base64 { data } | Self::Base64WithOptions { data, .. } => Some(data),
-            Self::Url { .. } | Self::UrlWithOptions { .. } => None,
+            Self::Base64 { data, .. } => Some(data),
+            Self::Url { .. } => None,
         }
     }
 
     /// Returns the URL string when this source references a remote HTTPS resource.
     pub fn as_url(&self) -> Option<&str> {
         match self {
-            Self::Url { url } | Self::UrlWithOptions { url, .. } => Some(url),
-            Self::Base64 { .. } | Self::Base64WithOptions { .. } => None,
+            Self::Url { url, .. } => Some(url),
+            Self::Base64 { .. } => None,
         }
     }
 
     /// Returns the requested [`ImageDetail`], if set.
     pub fn detail(&self) -> Option<ImageDetail> {
         match self {
-            Self::Base64WithOptions { detail, .. } | Self::UrlWithOptions { detail, .. } => *detail,
-            Self::Base64 { .. } | Self::Url { .. } => None,
+            Self::Base64 { detail, .. } | Self::Url { detail, .. } => *detail,
         }
     }
 
     /// Returns the declared PDF page count, if set.
     pub fn page_count(&self) -> Option<u32> {
         match self {
-            Self::Base64WithOptions { page_count, .. }
-            | Self::UrlWithOptions { page_count, .. } => *page_count,
-            Self::Base64 { .. } | Self::Url { .. } => None,
+            Self::Base64 { page_count, .. } | Self::Url { page_count, .. } => *page_count,
         }
     }
 }
 
 /// Image MIME types that can carry a [`MediaSource`]: the formats every provider but
 /// Gemini accepts (Gemini has no GIF; its lowering refuses one).
-pub const WIRE_IMAGE_MIME_TYPES: [&str; 4] = ["image/gif", "image/jpeg", "image/png", "image/webp"];
+pub const WIRE_IMAGE_MIME_TYPES: &[&str] = &["image/gif", "image/jpeg", "image/png", "image/webp"];
 
 /// Document MIME types that can carry a [`MediaSource`].
-pub const WIRE_DOCUMENT_MIME_TYPES: [&str; 1] = ["application/pdf"];
+pub const WIRE_DOCUMENT_MIME_TYPES: &[&str] = &["application/pdf"];
 
 /// Audio MIME types that can carry a [`MediaSource`].
-pub const WIRE_AUDIO_MIME_TYPES: [&str; 6] = [
+pub const WIRE_AUDIO_MIME_TYPES: &[&str] = &[
     "audio/mpeg",
     "audio/wav",
     "audio/ogg",
@@ -155,6 +186,7 @@ pub enum MediaError {
     /// The base64 text is not strict standard base64.
     InvalidBase64(String),
     /// The bytes are not the image format the MIME type names, or are truncated.
+    #[non_exhaustive]
     FormatMismatch { mime_type: String, detail: String },
     /// The decoded bytes do not match the descriptor.
     DescriptorMismatch(String),
@@ -209,7 +241,7 @@ impl ContentAtom {
             byte_len: bytes.len() as u64,
             image_dims: Some(dims),
             media_tokens_estimate: image_token_floor(Some(dims)),
-            source: Some(MediaSource::Base64 { data }),
+            source: Some(MediaSource::base64(data)),
         };
         validate_media_atom(&atom)?;
         Ok(atom)
@@ -248,6 +280,8 @@ impl ContentAtom {
             media_tokens_estimate: image_token_floor(image_dims),
             source: Some(MediaSource::Url {
                 url: url.to_string(),
+                detail: None,
+                page_count: None,
             }),
         };
         validate_media_atom(&atom)?;
@@ -267,7 +301,7 @@ impl ContentAtom {
             byte_len: bytes.len() as u64,
             image_dims: None,
             media_tokens_estimate: floor,
-            source: Some(MediaSource::Base64WithOptions {
+            source: Some(MediaSource::Base64 {
                 data,
                 detail: None,
                 page_count,
@@ -288,7 +322,7 @@ impl ContentAtom {
             byte_len: 0,
             image_dims: None,
             media_tokens_estimate: floor,
-            source: Some(MediaSource::UrlWithOptions {
+            source: Some(MediaSource::Url {
                 url: url.to_string(),
                 detail: None,
                 page_count,
@@ -312,7 +346,7 @@ impl ContentAtom {
             byte_len: bytes.len() as u64,
             image_dims: None,
             media_tokens_estimate: floor,
-            source: Some(MediaSource::Base64 { data }),
+            source: Some(MediaSource::base64(data)),
         };
         validate_media_atom(&atom)?;
         Ok(atom)
@@ -329,23 +363,7 @@ impl ContentAtom {
                 media_tokens_estimate,
                 source: Some(src),
             } => {
-                let page_count = src.page_count();
-                let next_source = match src {
-                    MediaSource::Base64 { data } | MediaSource::Base64WithOptions { data, .. } => {
-                        MediaSource::Base64WithOptions {
-                            data,
-                            detail: Some(detail),
-                            page_count,
-                        }
-                    }
-                    MediaSource::Url { url } | MediaSource::UrlWithOptions { url, .. } => {
-                        MediaSource::UrlWithOptions {
-                            url,
-                            detail: Some(detail),
-                            page_count,
-                        }
-                    }
-                };
+                let next_source = src.with_detail(detail);
                 let next_est = if mime_type.starts_with("image/") {
                     match detail {
                         ImageDetail::Low => LOW_DETAIL_IMAGE_TOKENS,

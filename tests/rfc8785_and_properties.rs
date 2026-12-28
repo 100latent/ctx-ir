@@ -98,13 +98,13 @@ impl Rng {
             (true, false) => EncryptionScope::ExecutionAndSubjects(subjs),
         };
 
-        SecurityLabel {
+        SecurityLabel::new(
             authority,
             disclosure,
             provenance,
             content_key_ids,
             encryption_scope,
-        }
+        )
     }
 }
 

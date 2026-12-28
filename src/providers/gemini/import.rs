@@ -13,10 +13,30 @@ use std::collections::{HashMap, VecDeque};
 /// deterministically in FIFO order by tool name.
 fn gemini_inline_media(path: &str, mime: &str, data: &str) -> Result<ContentAtom, ImportError> {
     if mime.eq_ignore_ascii_case("application/pdf") {
+        if data.len() > crate::media::MAX_PDF_BASE64_LEN {
+            return Err(malformed(
+                path,
+                format!(
+                    "{} base64 bytes; the limit is {}",
+                    data.len(),
+                    crate::media::MAX_PDF_BASE64_LEN
+                ),
+            ));
+        }
         let bytes =
             crate::media::base64_decode(data).map_err(|e| malformed(path, e.to_string()))?;
         ContentAtom::pdf_bytes(&bytes, None).map_err(|e| malformed(path, e.to_string()))
     } else if mime.to_ascii_lowercase().starts_with("audio/") {
+        if data.len() > crate::media::MAX_AUDIO_BASE64_LEN {
+            return Err(malformed(
+                path,
+                format!(
+                    "{} base64 bytes; the limit is {}",
+                    data.len(),
+                    crate::media::MAX_AUDIO_BASE64_LEN
+                ),
+            ));
+        }
         let bytes =
             crate::media::base64_decode(data).map_err(|e| malformed(path, e.to_string()))?;
         ContentAtom::audio_bytes(mime, &bytes).map_err(|e| malformed(path, e.to_string()))

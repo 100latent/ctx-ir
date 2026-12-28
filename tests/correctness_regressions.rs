@@ -5,10 +5,9 @@
 use ctx_ir::{
     compile_to_l2, compile_to_l3,
     l0::{
-        AttemptPolicy, AuthorityTier, ContentAtom, DisclosureScope, EncryptionScope,
-        L0ContextInput, OptionalZone, PriorityTier, ProvenanceOrigin, ProviderTarget,
-        RequiredReason, Retention, SecurityLabel, SourceUnit, TargetModelSpec, ToolDefinition,
-        TurnGroup, TurnPartNode, TurnPartRole,
+        AttemptPolicy, AuthorityTier, ContentAtom, L0ContextInput, OptionalZone, PriorityTier,
+        ProvenanceOrigin, ProviderTarget, RequiredReason, Retention, SecurityLabel, SourceUnit,
+        TargetModelSpec, ToolDefinition, TurnGroup, TurnPartNode, TurnPartRole,
     },
     l1::{compile_l0_to_l1, CompileError, FramingAwareOracle, MeasureOracle},
     l3::{compile_l2_to_l3, compile_l2_to_l3_checked, validate_wire_artifact, L3Error},
@@ -39,13 +38,7 @@ fn policy(irreversible_actions: bool) -> AttemptPolicy {
 }
 
 fn label(authority: AuthorityTier, provenance: ProvenanceOrigin) -> SecurityLabel {
-    SecurityLabel {
-        authority,
-        disclosure: DisclosureScope::Internal,
-        provenance,
-        content_key_ids: vec![],
-        encryption_scope: EncryptionScope::Tenant,
-    }
+    SecurityLabel::with(authority, provenance)
 }
 
 fn system_unit(text: &str) -> SourceUnit {
@@ -292,21 +285,13 @@ fn json_tool_results_are_not_inflated_by_quote_escaping() {
             vec![
                 TurnPartNode::new(
                     "call",
-                    TurnPartRole::AssistantToolUse {
-                        call_id: "call_1".into(),
-                        tool_name: "lookup".into(),
-                        arguments: json!({"q": "items"}),
-                    },
+                    TurnPartRole::assistant_tool_use("call_1", "lookup", json!({"q": "items"})),
                     call_label.clone(),
                     ContentAtom::Text(String::new()),
                 ),
                 TurnPartNode::new(
                     "res",
-                    TurnPartRole::ToolResult {
-                        call_id: "call_1".into(),
-                        tool_name: "lookup".into(),
-                        is_error: false,
-                    },
+                    TurnPartRole::tool_result("call_1", "lookup", false),
                     result_label.clone(),
                     ContentAtom::TypedJson(result),
                 ),
@@ -382,23 +367,12 @@ fn redaction_strips_attacker_text_from_every_model_visible_field() {
         web_unit(
             "web-digest",
             "doc",
-            ContentAtom::DigestOnlyRef {
-                digest_sha256: SENTINEL.into(),
-                byte_len: 10,
-                summary_hint: Some(SENTINEL.into()),
-            },
+            ContentAtom::digest_only_ref(SENTINEL, 10, Some(SENTINEL.into())),
         ),
         web_unit(
             "web-media",
             "img",
-            ContentAtom::MediaRef {
-                mime_type: SENTINEL.into(),
-                digest_sha256: SENTINEL.into(),
-                byte_len: 10,
-                image_dims: None,
-                media_tokens_estimate: 10,
-                source: None,
-            },
+            ContentAtom::media_ref(SENTINEL, SENTINEL, 10, None, 10, None),
         ),
     ];
     let history = vec![
@@ -409,21 +383,17 @@ fn redaction_strips_attacker_text_from_every_model_visible_field() {
                 vec![
                     TurnPartNode::new(
                         "call",
-                        TurnPartRole::AssistantToolUse {
-                            call_id: "call_1".into(),
-                            tool_name: "lookup".into(),
-                            arguments: json!({ "q": SENTINEL }),
-                        },
+                        TurnPartRole::assistant_tool_use(
+                            "call_1",
+                            "lookup",
+                            json!({ "q": SENTINEL }),
+                        ),
                         web.clone(),
                         ContentAtom::Text(String::new()),
                     ),
                     TurnPartNode::new(
                         "res",
-                        TurnPartRole::ToolResult {
-                            call_id: "call_1".into(),
-                            tool_name: "lookup".into(),
-                            is_error: false,
-                        },
+                        TurnPartRole::tool_result("call_1", "lookup", false),
                         web.clone(),
                         ContentAtom::Text(SENTINEL.into()),
                     ),
@@ -645,21 +615,13 @@ fn tool_pair(
     [
         TurnPartNode::new(
             format!("call-{index}-{call_id}"),
-            TurnPartRole::AssistantToolUse {
-                call_id: call_id.into(),
-                tool_name: tool.into(),
-                arguments: json!({ "q": "x" }),
-            },
+            TurnPartRole::assistant_tool_use(call_id, tool, json!({ "q": "x" })),
             call,
             ContentAtom::Text(String::new()),
         ),
         TurnPartNode::new(
             format!("result-{index}-{call_id}"),
-            TurnPartRole::ToolResult {
-                call_id: call_id.into(),
-                tool_name: tool.into(),
-                is_error: false,
-            },
+            TurnPartRole::tool_result(call_id, tool, false),
             result,
             "result body",
         ),
@@ -882,7 +844,7 @@ fn empty_turn_group_is_rejected() {
     assert!(matches!(
         compile_l0_to_l1(&l0, &oracle),
         Err(CompileError::InvalidL0(
-            ctx_ir::l0::L0Error::EmptyTurnGroup { turn_index: 1 }
+            ctx_ir::l0::L0Error::EmptyTurnGroup { turn_index: 1, .. }
         ))
     ));
 }

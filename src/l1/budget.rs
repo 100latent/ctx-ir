@@ -35,9 +35,27 @@ pub(super) fn measure_fixed(input: &L0ContextInput, oracle: &dyn MeasureOracle) 
             ProvenanceOrigin::TrustedDeterministic,
         )
     });
+    let server_tools_cost = if input.server_tools.is_empty() {
+        0
+    } else {
+        let mut cost = input.server_tools.iter().fold(0u32, |acc, st| {
+            let json = serde_json::to_string(st).unwrap_or_default();
+            acc.saturating_add(oracle.measure_unit(
+                &ContentAtom::Text(json),
+                "server_tool",
+                None,
+                ProvenanceOrigin::TrustedDeterministic,
+            ))
+        });
+        if tool_count == 0 {
+            cost = cost.saturating_add(oracle.measure_tool_catalog(&input.target_model, 1));
+        }
+        cost
+    };
     oracle
         .measure_fixed_overhead(&input.target_model)
         .saturating_add(oracle.measure_tool_catalog(&input.target_model, tool_count))
+        .saturating_add(server_tools_cost)
         .saturating_add(opening_turn_cost)
 }
 

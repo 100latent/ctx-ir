@@ -230,10 +230,8 @@ fn refused_old_turn_is_omitted_not_fatal() {
 
 #[test]
 fn old_secret_turn_is_omitted_and_reported_as_secret() {
-    let secret = SecurityLabel {
-        disclosure: DisclosureScope::Secret,
-        ..SecurityLabel::sender_supplied(AuthorityTier::UserInput)
-    };
+    let secret = SecurityLabel::sender_supplied(AuthorityTier::UserInput)
+        .with_disclosure(DisclosureScope::Secret);
     let b = claude()
         .user_with_label("API-KEY-123", secret.clone())
         .assistant("ok")

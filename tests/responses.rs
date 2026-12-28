@@ -188,22 +188,10 @@ fn anthropic_body_and_stream_agree_and_replay() {
         vec![
             StreamDelta::Text("Checking \"Os".into()),
             StreamDelta::Text("lo\" – nå.".into()),
-            StreamDelta::ToolCallStart {
-                id: "toolu_1".into(),
-                name: "weather".into(),
-            },
-            StreamDelta::ToolCallArguments {
-                id: "toolu_1".into(),
-                arguments_delta: "{\"city\": \"Os".into(),
-            },
-            StreamDelta::ToolCallArguments {
-                id: "toolu_1".into(),
-                arguments_delta: "lo\"}".into(),
-            },
-            StreamDelta::ToolCallStart {
-                id: "toolu_2".into(),
-                name: "clock".into(),
-            },
+            StreamDelta::tool_call_start("toolu_1", "weather"),
+            StreamDelta::tool_call_arguments("toolu_1", "{\"city\": \"Os"),
+            StreamDelta::tool_call_arguments("toolu_1", "lo\"}"),
+            StreamDelta::tool_call_start("toolu_2", "clock"),
         ]
     );
     let usage = whole.usage.unwrap();
@@ -644,10 +632,8 @@ fn output_carries_the_label_of_everything_the_model_read() {
                 .irreversible_actions(irreversible)
                 .user_with_label(
                     "My number is 5.",
-                    SecurityLabel {
-                        disclosure: DisclosureScope::Confidential,
-                        ..SecurityLabel::sender_supplied(AuthorityTier::UserInput)
-                    },
+                    SecurityLabel::sender_supplied(AuthorityTier::UserInput)
+                        .with_disclosure(DisclosureScope::Confidential),
                 )
                 .tool_call("p", "clock", json!({}))
                 .tool_result_with_label(
@@ -790,23 +776,22 @@ fn provider_errors_come_through() {
     ];
     for (i, kind) in kinds.iter().enumerate() {
         let ctx = ResponseContext::from_layout(&layout(ALL[i].0, ALL[i].1));
-        let want = ResponseError::Provider {
-            kind: kind.to_string(),
-            message: "busy".into(),
-        };
-        assert_eq!(ctx.parse(&whole[i]), Err(want.clone()));
-        assert_eq!(ctx.stream().push_event(&streamed[i]), Err(want));
+        assert!(matches!(
+            ctx.parse(&whole[i]),
+            Err(ResponseError::Provider { kind: ref k, ref message, .. }) if k == *kind && message == "busy"
+        ));
+        assert!(matches!(
+            ctx.stream().push_event(&streamed[i]),
+            Err(ResponseError::Provider { kind: ref k, ref message, .. }) if k == *kind && message == "busy"
+        ));
     }
     // A bare Responses `error` event has its fields at the top level.
     let ctx = ResponseContext::from_layout(&layout(ALL[2].0, ALL[2].1));
     let e = json!({"type": "error", "code": "rate_limit_exceeded", "message": "slow down"});
-    assert_eq!(
+    assert!(matches!(
         ctx.stream().push_event(&e),
-        Err(ResponseError::Provider {
-            kind: "rate_limit_exceeded".into(),
-            message: "slow down".into()
-        })
-    );
+        Err(ResponseError::Provider { ref kind, ref message, .. }) if kind == "rate_limit_exceeded" && message == "slow down"
+    ));
 }
 
 #[test]
@@ -857,20 +842,16 @@ fn tool_outputs_must_match_the_calls() {
         .parse(&anthropic_body())
         .unwrap();
     let out = |id: &str| ToolOutput::new(id, "x");
-    assert_eq!(
+    assert!(matches!(
         r.clone().into_turn(vec![out("toolu_1")]),
-        Err(ResponseError::MissingToolOutput {
-            call_id: "toolu_2".into()
-        })
-    );
+        Err(ResponseError::MissingToolOutput { ref call_id, .. }) if call_id == "toolu_2"
+    ));
     for extra in ["toolu_1", "toolu_9"] {
-        assert_eq!(
+        assert!(matches!(
             r.clone()
                 .into_turn(vec![out("toolu_1"), out("toolu_2"), out(extra)]),
-            Err(ResponseError::UnknownToolCall {
-                call_id: extra.into()
-            })
-        );
+            Err(ResponseError::UnknownToolCall { ref call_id, .. }) if call_id == extra
+        ));
     }
     // Any order in, call order out.
     let turn = r
@@ -930,11 +911,7 @@ fn malformed_opaque_state_is_dropped() {
         let mut turn = user_turn(0, "Hi");
         turn.parts.push(TurnPartNode::new(
             "r",
-            TurnPartRole::AssistantReasoning {
-                origin,
-                signature: None,
-                redacted: true,
-            },
+            TurnPartRole::assistant_reasoning(origin, None, true),
             SecurityLabel::sender_supplied(AuthorityTier::UserInput),
             item,
         ));
@@ -1045,10 +1022,8 @@ fn dropping_old_turns_drops_claude_thinking_after_them() {
         let mut b = builder(provider, model).budget(budget);
         for i in 0..4 {
             let label = if secret && i == 0 {
-                SecurityLabel {
-                    disclosure: DisclosureScope::Secret,
-                    ..SecurityLabel::sender_supplied(AuthorityTier::UserInput)
-                }
+                SecurityLabel::sender_supplied(AuthorityTier::UserInput)
+                    .with_disclosure(DisclosureScope::Secret)
             } else {
                 SecurityLabel::sender_supplied(AuthorityTier::UserInput)
             };
@@ -1334,10 +1309,7 @@ fn deltas_can_be_read_without_keeping_a_parser() {
             let normalize = |d: &StreamDelta| match d {
                 StreamDelta::ToolCallArguments {
                     arguments_delta, ..
-                } => StreamDelta::ToolCallArguments {
-                    id: String::new(),
-                    arguments_delta: arguments_delta.clone(),
-                },
+                } => StreamDelta::tool_call_arguments("", arguments_delta.clone()),
                 other => other.clone(),
             };
             let got_norm: Vec<_> = got.iter().map(normalize).collect();

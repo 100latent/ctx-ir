@@ -188,6 +188,8 @@ enum Request {
         input: Box<Value>,
         #[serde(default)]
         token_scale: Option<u32>,
+        #[serde(default)]
+        disclosure: Option<DisclosureScope>,
     },
     /// Add turns, then state deltas, to a layout.
     Append {
@@ -339,10 +341,25 @@ enum Request {
     },
 }
 
+/// Outer version of [`StoredLayoutJson`].
+const WRAPPER_VERSION: u32 = 1;
+
+fn default_wrapper_version() -> u32 {
+    WRAPPER_VERSION
+}
+
+#[derive(Deserialize)]
+struct StoredLayoutVersionHeader {
+    #[serde(default = "default_wrapper_version")]
+    version: u32,
+}
+
 /// The JSON form of [`Stored`].
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredLayoutJson {
+    #[serde(default = "default_wrapper_version")]
+    version: u32,
     /// Written and read by [`ctx_ir::stored`], which versions it.
     saved: Box<RawValue>,
     token_scale: Option<u32>,
@@ -351,8 +368,29 @@ struct StoredLayoutJson {
     last_request: Option<CacheFingerprint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rendered_layout: Option<Box<RawValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rendered_visible_floor: Option<SecurityLabel>,
     #[serde(default)]
     changed_since_request: bool,
+}
+
+fn binding_hmac_input(alg: &str, version: u32, kid: Option<&str>, payload: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + alg.len() + 48);
+    out.extend_from_slice(b"ctx-ir-binding-hmac-v2\0");
+    out.extend_from_slice(&(alg.len() as u64).to_be_bytes());
+    out.extend_from_slice(alg.as_bytes());
+    out.extend_from_slice(&version.to_be_bytes());
+    match kid {
+        Some(k) => {
+            out.push(1);
+            out.extend_from_slice(&(k.len() as u64).to_be_bytes());
+            out.extend_from_slice(k.as_bytes());
+        }
+        None => out.push(0),
+    }
+    out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    out.extend_from_slice(payload.as_bytes());
+    out
 }
 
 /// A session with the caller's settings that later calls need and `L2Layout` does not hold.
@@ -368,6 +406,16 @@ struct Stored {
 impl Stored {
     fn parse(text: &str) -> Result<Self, BindingError> {
         let state = |e: &dyn fmt::Display| BindingError::new("state", e);
+        // Check outer wrapper version BEFORE strict `deny_unknown_fields` deserialization
+        // so future wrapper versions report a clear unsupported-version error.
+        let header: StoredLayoutVersionHeader =
+            serde_json::from_str(text).map_err(|e| state(&format!("not a ctx-ir layout: {e}")))?;
+        if header.version != WRAPPER_VERSION {
+            return Err(state(&format!(
+                "unsupported layout wrapper version {} (this release reads {WRAPPER_VERSION})",
+                header.version
+            )));
+        }
         let json: StoredLayoutJson =
             serde_json::from_str(text).map_err(|e| state(&format!("not a ctx-ir layout: {e}")))?;
         let layout = stored::from_json(json.saved.get()).map_err(|e| state(&e))?;
@@ -375,6 +423,7 @@ impl Stored {
         let mut snap = stored::SessionSnapshot::new(layout);
         snap.last_request = json.last_request.clone();
         snap.changed_since_request = json.changed_since_request;
+        snap.rendered_visible_floor = json.rendered_visible_floor;
         if let Some(rendered) = json.rendered_layout {
             snap.rendered_layout = Some(stored::from_json(rendered.get()).map_err(|e| state(&e))?);
         }
@@ -398,11 +447,13 @@ impl Stored {
             None => None,
         };
         to_json(&StoredLayoutJson {
+            version: WRAPPER_VERSION,
             saved: RawValue::from_string(saved).map_err(|e| state(&e))?,
             token_scale: self.token_scale,
             disclosure: self.disclosure,
             last_request: self.last_request.clone(),
             rendered_layout,
+            rendered_visible_floor: snap.rendered_visible_floor,
             changed_since_request: snap.changed_since_request,
         })
     }
@@ -572,7 +623,11 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
                 step,
             )
         }
-        Request::CompileL0 { input, token_scale } => {
+        Request::CompileL0 {
+            input,
+            token_scale,
+            disclosure,
+        } => {
             let input: ctx_ir::l0::L0ContextInput =
                 serde_json::from_value(*input).map_err(BindingError::request)?;
             let oracle = oracle(&input.target_model, token_scale)?;
@@ -589,7 +644,7 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             let stored = Stored {
                 session,
                 token_scale,
-                disclosure: None,
+                disclosure,
                 last_request: Some(receipt.cache.clone()),
             };
             stored.compiled(
@@ -663,12 +718,13 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
                             text,
                         });
                     }
-                    StreamDelta::ToolCallStart { id, name } => {
+                    StreamDelta::ToolCallStart { id, name, .. } => {
                         tool_deltas.push(ToolDeltaJson::ToolCallStart { id, name });
                     }
                     StreamDelta::ToolCallArguments {
                         id,
                         arguments_delta,
+                        ..
                     } => {
                         tool_deltas.push(ToolDeltaJson::ToolCallArguments {
                             id,
@@ -800,12 +856,11 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             key_id,
         } => {
             let key = ctx_ir::media::base64_decode(&key_b64).map_err(BindingError::request)?;
-            let signing_input = format!(
-                "ctx-ir-binding-hmac-v1\0HS256\0{}\0{layout}",
-                key_id.as_deref().unwrap_or("")
-            );
-            let signature = stored::hmac_sha256_hex(&key, signing_input.as_bytes());
+            let version = WRAPPER_VERSION;
+            let signing_input = binding_hmac_input("HS256", version, key_id.as_deref(), &layout);
+            let signature = stored::hmac_sha256_hex(&key, &signing_input);
             to_json(&json!({
+                "version": version,
                 "alg": "HS256",
                 "kid": key_id,
                 "payload": layout,
@@ -815,6 +870,7 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
         Request::VerifySignedLayout { envelope, key_b64 } => {
             #[derive(Deserialize)]
             struct Env {
+                version: u32,
                 alg: String,
                 #[serde(default)]
                 kid: Option<String>,
@@ -830,13 +886,19 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
                 ));
             }
             let key = ctx_ir::media::base64_decode(&key_b64).map_err(BindingError::request)?;
-            let signing_input = format!(
-                "ctx-ir-binding-hmac-v1\0HS256\0{}\0{}",
-                env.kid.as_deref().unwrap_or(""),
-                env.payload
-            );
-            if !stored::verify_hmac_sha256_hex(&key, signing_input.as_bytes(), &env.signature) {
+            let signing_input =
+                binding_hmac_input(&env.alg, env.version, env.kid.as_deref(), &env.payload);
+            if !stored::verify_hmac_sha256_hex(&key, &signing_input, &env.signature) {
                 return Err(BindingError::new("state", "invalid layout signature"));
+            }
+            if env.version != WRAPPER_VERSION {
+                return Err(BindingError::new(
+                    "state",
+                    format!(
+                        "unsupported signed envelope version {} (this release reads {WRAPPER_VERSION})",
+                        env.version
+                    ),
+                ));
             }
             // Validate inner layout parses cleanly.
             let _ = Stored::parse(&env.payload)?;

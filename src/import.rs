@@ -34,10 +34,9 @@
 //! Images become [`ContentAtom::MediaRef`] atoms that keep their pixels: base64 data
 //! (including `data:` URLs) is decoded and checked, and an `https://` URL is kept for the
 //! provider to fetch, so the image reaches the target model as its native image block (see
-//! [`crate::media`]). An OpenAI `detail` setting is not kept; ctx-ir always asks for
-//! `"high"`. Other block types it does not model
-//! (documents, audio, server tool results) are refused with
-//! [`ImportError::UnsupportedContent`] rather than silently dropped.
+//! [`crate::media`]). PDFs and audio blocks supported by a provider importer are also kept
+//! as validated [`ContentAtom::MediaRef`] atoms. Other block types the importer does not
+//! model are refused with [`ImportError::UnsupportedContent`] rather than silently dropped.
 
 pub use crate::providers::anthropic::import_anthropic_messages;
 pub use crate::providers::gemini::import_gemini_contents;
@@ -106,10 +105,13 @@ pub struct ImportedConversation {
 #[non_exhaustive]
 pub enum ImportError {
     /// The JSON does not have the expected shape. `path` points at the offending value.
+    #[non_exhaustive]
     Malformed { path: String, detail: String },
     /// A content type ctx-ir does not model yet.
+    #[non_exhaustive]
     UnsupportedContent { path: String, kind: String },
     /// A tool result names a call that no earlier tool call made.
+    #[non_exhaustive]
     UnknownToolCall { path: String, call_id: String },
     /// The imported history failed L0 validation (for example an unanswered tool call).
     Invalid(L0Error),

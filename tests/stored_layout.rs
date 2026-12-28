@@ -129,5 +129,23 @@ fn an_unknown_input_schema_is_refused() {
     let mut future = input();
     future.schema_version += 1;
     let error = compile(&future, &FramingAwareOracle::default()).unwrap_err();
-    assert!(error.to_string().contains("schema_version 2"));
+    let expected = format!("schema_version {}", future.schema_version);
+    assert!(error.to_string().contains(&expected));
+}
+
+#[test]
+fn session_snapshot_round_trips_with_version_range() {
+    let oracle = FramingAwareOracle::default();
+    let (session, _, _) = ctx_ir::Session::start(&input(), oracle).unwrap();
+    let saved = stored::to_session_json(&session.snapshot()).unwrap();
+    let restored = stored::from_session_json(&saved).unwrap();
+    assert_eq!(restored.layout, session.layout().clone());
+    assert!(stored::from_session_json(
+        &serde_json::json!({
+            "session_version": stored::SESSION_VERSION + 1,
+            "snapshot": "?"
+        })
+        .to_string()
+    )
+    .is_err());
 }

@@ -78,6 +78,7 @@ impl TokenizerProfile {
 /// Rates for [`HeuristicCounter`]. "Milli" fields are in thousandths, so
 /// `letters_per_token_milli: 6_500` means 6.5 letters per token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HeuristicParams {
     /// Letters per token within one word. Words are split at lower-to-upper case changes
     /// (`camelCase`) first; every piece costs at least one token.
@@ -442,6 +443,7 @@ pub fn calibration_permille(estimated: u64, actual: u64) -> u32 {
 
 /// What a provider adds around content, in tokens, beyond the text itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WireFraming {
     /// Once per request (reply priming, the implicit system frame).
     pub per_request: u32,
@@ -659,6 +661,7 @@ fn count_value(
 
 /// Zero-dependency vocabulary-injected greedy byte-pair encoding [`TokenCounter`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct BpeCounter {
     pub vocab: std::collections::BTreeMap<String, u32>,
 }

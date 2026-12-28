@@ -2,8 +2,8 @@
 //! and render the next request.
 //!
 //! [`Session`] holds the current [`L2Layout`] and the token oracle, and wraps
-//! [`crate::compile`], [`append_delta`], [`compact_turns_with_sources`] and
-//! [`compile_l2_to_l3_checked`]. It does no I/O: you send the request and append the reply.
+//! [`crate::compile`], `l2::append_delta`, `l2::compact_turns_with_sources` and
+//! `l3::compile_l2_to_l3_checked`. It does no I/O: you send the request and append the reply.
 //!
 //! ```rust
 //! use ctx_ir::{
@@ -52,7 +52,9 @@ use crate::cache::{plan_cache, CachePlan};
 use crate::compaction::{
     compaction_advice, without_reasoning, CompactionAdvice, CompactionSettings,
 };
-use crate::l0::{AttemptPolicy, L0ContextInput, ProviderTarget, SecurityLabel, TurnGroup};
+use crate::l0::{
+    AttemptPolicy, L0ContextInput, ProvenanceOrigin, ProviderTarget, SecurityLabel, TurnGroup,
+};
 use crate::l1::{CompileError, FramingAwareOracle, MeasureOracle};
 use crate::l2::{
     append_delta, compact_turns_with_sources, fork_subagent, FactSegmentInput, KeptPrefixReport,
@@ -89,6 +91,9 @@ pub struct Session<O> {
     response_context: ResponseContext,
     /// Layout snapshot from the last render so `authorize_tool_call` is TOCTOU-free.
     rendered_snapshot: RenderedSnapshot,
+    /// Pre-erasure visible label floor from the last rendered layout so `authorize_tool_call`
+    /// never weakens after `Session::erase` scrubs plaintext from `rendered_snapshot`.
+    rendered_visible_floor: Option<SecurityLabel>,
     /// Observed provider token usage calibration.
     calibration: Calibration,
     /// SHA-256 digest of the initial L0 input, when known.
@@ -155,6 +160,7 @@ impl<O: MeasureOracle> Session<O> {
             rendered_snapshot: RenderedSnapshot {
                 layout: result.layout.clone(),
             },
+            rendered_visible_floor: None,
             calibration: Calibration::new(),
             l0_digest: result.receipt.l0_digest.clone(),
             changed_since_request: false,
@@ -176,6 +182,7 @@ impl<O: MeasureOracle> Session<O> {
             rendered_snapshot: RenderedSnapshot {
                 layout: layout.clone(),
             },
+            rendered_visible_floor: None,
             calibration: Calibration::new(),
             l0_digest: None,
             changed_since_request: false,
@@ -199,11 +206,16 @@ impl<O: MeasureOracle> Session<O> {
             }
             None => snapshot.layout.clone(),
         };
+        let mut response_context = ResponseContext::from_layout(&rendered_layout);
+        if let Some(ref floor) = snapshot.rendered_visible_floor {
+            response_context.join_label_floor(floor);
+        }
         Ok(Self {
-            response_context: ResponseContext::from_layout(&rendered_layout),
+            response_context,
             rendered_snapshot: RenderedSnapshot {
                 layout: rendered_layout,
             },
+            rendered_visible_floor: snapshot.rendered_visible_floor,
             calibration: snapshot.calibration,
             l0_digest: snapshot.l0_digest,
             changed_since_request: snapshot.changed_since_request,
@@ -221,6 +233,7 @@ impl<O: MeasureOracle> Session<O> {
         snap.calibration = self.calibration;
         snap.l0_digest = self.l0_digest.clone();
         snap.rendered_layout = Some(self.rendered_snapshot.layout.clone());
+        snap.rendered_visible_floor = self.rendered_visible_floor.clone();
         snap.changed_since_request = self.changed_since_request;
         snap
     }
@@ -281,7 +294,45 @@ impl<O: MeasureOracle> Session<O> {
     /// Authorizes a tool call against the exact layout snapshot from the last render
     /// (preventing TOCTOU drift if `self.layout` was mutated after rendering).
     pub fn authorize_tool_call(&self, tool: &str) -> Result<(), ToolCallRefusal> {
-        self.rendered_snapshot.layout.authorize_tool_call(tool)
+        self.rendered_snapshot.layout.authorize_tool_call(tool)?;
+        if let Some(floor) = &self.rendered_visible_floor {
+            let policy = &self.rendered_snapshot.layout.policy;
+            if let Some(tp) = &policy.tool_permissions {
+                if let Some(&listed_max) = tp.max_provenance.get(tool) {
+                    let max = if policy.irreversible_actions {
+                        listed_max.min(ProvenanceOrigin::OutsideSupplied)
+                    } else {
+                        listed_max
+                    };
+                    if floor.provenance > max {
+                        return Err(ToolCallRefusal::ContentAboveLimit {
+                            tool: tool.into(),
+                            max,
+                            visible: floor.provenance,
+                        });
+                    }
+                }
+                if let Some(&max_disc) = tp.max_disclosure.get(tool) {
+                    if floor.disclosure > max_disc {
+                        return Err(ToolCallRefusal::DisclosureAboveLimit {
+                            tool: tool.into(),
+                            max: max_disc,
+                            visible: floor.disclosure,
+                        });
+                    }
+                }
+            } else if policy.irreversible_actions {
+                let max = ProvenanceOrigin::OutsideSupplied;
+                if floor.provenance > max {
+                    return Err(ToolCallRefusal::ContentAboveLimit {
+                        tool: tool.into(),
+                        max,
+                        visible: floor.provenance,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Partitions all tool calls in `response` into `(authorized, refused)` against the
@@ -316,7 +367,41 @@ impl<O: MeasureOracle> Session<O> {
         subjects: &BTreeSet<String>,
     ) -> Result<LiveErasureReport, CompilePipelineError> {
         let (next, report) = self.layout.erase(key_ids, subjects, &self.oracle)?;
+        let pre_floor = self.rendered_snapshot.layout.visible_label();
+        let (erased_rendered, _) =
+            self.rendered_snapshot
+                .layout
+                .erase(key_ids, subjects, &self.oracle)?;
+        let mut merged_floor = match &self.rendered_visible_floor {
+            Some(existing) => existing.join(&pre_floor).normalized(),
+            None => pre_floor.normalized(),
+        };
+        // Strip erased key IDs and subjects from the floor label so erased identifiers
+        // cannot persist in SessionSnapshot JSON.
+        merged_floor
+            .content_key_ids
+            .retain(|k| !report.erased_keys.contains(k));
+        match &mut merged_floor.encryption_scope {
+            crate::l0::EncryptionScope::Subjects(ss) => {
+                ss.retain(|s| !subjects.contains(s));
+                if ss.is_empty() {
+                    merged_floor.encryption_scope = crate::l0::EncryptionScope::Tenant;
+                }
+            }
+            crate::l0::EncryptionScope::ExecutionAndSubjects(ss) => {
+                ss.retain(|s| !subjects.contains(s));
+                if ss.is_empty() {
+                    merged_floor.encryption_scope = crate::l0::EncryptionScope::Execution;
+                }
+            }
+            _ => {}
+        }
+        let mut response_context = ResponseContext::from_layout(&erased_rendered);
+        response_context.join_label_floor(&merged_floor);
         self.layout = next;
+        self.rendered_snapshot.layout = erased_rendered;
+        self.rendered_visible_floor = Some(merged_floor);
+        self.response_context = response_context;
         self.changed_since_request = true;
         Ok(report)
     }
@@ -410,6 +495,7 @@ impl<O: MeasureOracle> Session<O> {
 
     /// Builds an independent audit manifest for `artifact` produced by the last rendered request.
     #[cfg(feature = "unstable-internals")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-internals")))]
     pub fn audit_manifest(&self, artifact: &L3WireArtifact) -> crate::audit::AuditManifest {
         let digest = self.l0_digest.clone().unwrap_or_else(|| {
             self.rendered_snapshot
@@ -428,7 +514,7 @@ impl<O: MeasureOracle> Session<O> {
     }
 
     /// Adds a turn, state deltas or both, leaving Zones 0-4 as they were (see
-    /// [`append_delta`]). It does not render, because a conversation that ends with the
+    /// `l2::append_delta`). It does not render, because a conversation that ends with the
     /// model's own reply is not one to send: call [`Session::render`] when the model
     /// should answer next.
     ///
@@ -516,7 +602,7 @@ impl<O: MeasureOracle> Session<O> {
     }
 
     /// Replaces the oldest `turn_count` turns with a summary you wrote, and adds or
-    /// updates `facts` (see [`compact_turns_with_sources`]).
+    /// updates `facts` (see `l2::compact_turns_with_sources`).
     ///
     /// The summary inherits the labels of the turns it replaces. `other_sources` is the
     /// label of anything else its writer read; pass [`SecurityLabel::bottom`] when there
@@ -564,6 +650,7 @@ impl<O: MeasureOracle> Session<O> {
         self.rendered_snapshot = RenderedSnapshot {
             layout: self.layout.clone(),
         };
+        self.rendered_visible_floor = None;
         self.changed_since_request = false;
         Ok((artifact, receipt))
     }
@@ -586,6 +673,7 @@ impl<O: MeasureOracle> Session<O> {
         self.rendered_snapshot = RenderedSnapshot {
             layout: self.layout.clone(),
         };
+        self.rendered_visible_floor = None;
         self.changed_since_request = false;
         Ok((split, receipt))
     }

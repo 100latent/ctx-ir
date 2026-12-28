@@ -4,7 +4,7 @@
 //! the provider's reply into a [`ModelResponse`]: the assistant's text, tool calls and
 //! reasoning as turn parts, why the model stopped, and the tokens the provider billed.
 //! [`ModelResponse::into_turn`] adds the tool results and gives a [`TurnGroup`] for
-//! [`crate::l2::append_delta`].
+//! `l2::append_delta` / `Session::append`.
 //!
 //! Every part is labelled with [`output_label`], the join of everything the model could
 //! read in that request. Text the model wrote after reading a web page therefore stays web
@@ -13,8 +13,8 @@
 //!
 //! ```rust
 //! use ctx_ir::{
-//!     builder::ContextBuilder, compile, l0::ProviderTarget, FramingAwareOracle,
-//!     l2::append_delta, response::{ResponseContext, StopReason, ToolOutput},
+//!     builder::ContextBuilder, l0::ProviderTarget, FramingAwareOracle,
+//!     response::{StopReason, ToolOutput}, Session,
 //! };
 //! use serde_json::json;
 //!
@@ -24,34 +24,36 @@
 //!     .tool("lookup_order", "Fetch an order.", json!({"type": "object", "properties": {}}))
 //!     .user("Where is order 7?")
 //!     .build()?;
-//! let compiled = compile(&input, &oracle)?;
+//! let (mut session, _first, _receipt) = Session::start(&input, oracle)?;
 //!
-//! // Send `compiled.artifact.wire_body`; the provider answers:
+//! // Send `_first.wire_body`; the provider answers:
 //! let body = json!({
 //!     "type": "message", "role": "assistant", "model": "claude-sonnet-5-5",
 //!     "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup_order", "input": {"id": "7"}}],
 //!     "stop_reason": "tool_use",
 //!     "usage": {"input_tokens": 420, "output_tokens": 31}
 //! });
-//! let response = ResponseContext::from_layout(&compiled.layout).parse(&body)?;
+//! let response = session.response_context().parse(&body)?;
 //! assert_eq!(response.stop_reason, StopReason::ToolUse);
 //!
-//! let outputs = response
+//! let outputs: Vec<ToolOutput> = response
 //!     .tool_calls()
 //!     .map(|call| ToolOutput::new(call.call_id, json!({"status": "shipped"})))
 //!     .collect();
-//! let turn = response.into_turn(outputs)?;
-//! let (next, _) = append_delta(&compiled.layout, Some(turn), vec![], &oracle)?;
-//! assert_eq!(next.zone5_history_and_deltas().turn_count(), 2);
+//! session.append_response(&response, &outputs)?;
+//! assert_eq!(session.turn_count(), 2);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! For a streamed reply, feed the bytes to [`ResponseContext::stream`] as they arrive.
 //! The result is the same as parsing the whole body.
 //!
-//! Content ctx-ir does not model (server-side tool results, citations' sources, generated
-//! images and audio) is refused with [`ResponseError::UnsupportedContent`] rather than
-//! dropped, because the next request would then misstate the conversation.
+//! Provider-executed server-tool exchanges ([`ServerToolExchange`]) and grounding/search
+//! citations ([`Citation`]) are captured on [`ModelResponse`] and taint the reply
+//! [`SecurityLabel::external_web`] when they can read external web or remote MCP content.
+//! Content ctx-ir does not model (such as generated images and audio) is refused with
+//! [`ResponseError::UnsupportedContent`] rather than dropped, because the next request
+//! would then misstate the conversation.
 
 mod sse;
 
@@ -111,18 +113,23 @@ pub struct TokenUsage {
 #[non_exhaustive]
 pub enum ResponseError {
     /// The JSON does not have the provider's shape. `path` points at the value.
+    #[non_exhaustive]
     Malformed { path: String, detail: String },
     /// A content type ctx-ir does not model.
+    #[non_exhaustive]
     UnsupportedContent { path: String, kind: String },
     /// The provider answered with an error, as a body or in the middle of a stream.
+    #[non_exhaustive]
     Provider { kind: String, message: String },
     /// The stream ended before the provider's closing event.
     IncompleteStream,
     /// The reply holds no text and no tool call, so there is no turn to append.
     EmptyTurn,
     /// A tool output names a call the model did not make, or answers one twice.
+    #[non_exhaustive]
     UnknownToolCall { call_id: String },
     /// A tool call has no output. Providers reject a history with an unanswered call.
+    #[non_exhaustive]
     MissingToolOutput { call_id: String },
     /// The finished turn failed L0 validation.
     Invalid(L0Error),
@@ -291,6 +298,7 @@ impl ServerToolExchange {
                 | "web_search_call"
                 | "mcp_call"
                 | "mcp_list_tools"
+                | "mcp_approval_request"
                 | "mcp_tool_use"
                 | "mcp_tool_result"
                 | "grounding"
@@ -415,6 +423,11 @@ impl ResponseContext {
     /// The label parsed parts get.
     pub fn label(&self) -> &SecurityLabel {
         &self.label
+    }
+
+    /// Raises the label floor applied to parsed replies.
+    pub(crate) fn join_label_floor(&mut self, floor: &SecurityLabel) {
+        self.label = self.label.join(floor).normalized();
     }
 
     /// Parses a whole (non-streamed) response body.
@@ -690,9 +703,29 @@ pub enum StreamDelta {
     /// More of the readable reasoning or its summary.
     Reasoning(String),
     /// A tool call started arriving.
+    #[non_exhaustive]
     ToolCallStart { id: String, name: String },
     /// More JSON arguments for an in-flight tool call.
+    #[non_exhaustive]
     ToolCallArguments { id: String, arguments_delta: String },
+}
+
+impl StreamDelta {
+    /// Creates a [`StreamDelta::ToolCallStart`] event.
+    pub fn tool_call_start(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self::ToolCallStart {
+            id: id.into(),
+            name: name.into(),
+        }
+    }
+
+    /// Creates a [`StreamDelta::ToolCallArguments`] event.
+    pub fn tool_call_arguments(id: impl Into<String>, arguments_delta: impl Into<String>) -> Self {
+        Self::ToolCallArguments {
+            id: id.into(),
+            arguments_delta: arguments_delta.into(),
+        }
+    }
 }
 
 /// What [`stream_deltas`] found in a piece of a stream.

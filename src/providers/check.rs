@@ -18,30 +18,63 @@ pub(crate) fn check_image_mime(
     }
 }
 
+/// Validates a strict credential-free printable ASCII `https://` URL without spaces,
+/// CRLF, or backslashes, matching `crate::media::validate_image_url` rules plus backslash
+/// rejection.
+pub(crate) fn check_https_url(url: Option<&str>, what: &str) -> Result<(), L3Error> {
+    let u =
+        url.ok_or_else(|| L3Error::ValidationFailed(format!("{what} must be an https:// URL")))?;
+    if u.len() > crate::media::MAX_IMAGE_URL_LEN {
+        return Err(L3Error::ValidationFailed(format!(
+            "{what} exceeds maximum length of {} bytes",
+            crate::media::MAX_IMAGE_URL_LEN
+        )));
+    }
+    let rest = u
+        .strip_prefix("https://")
+        .ok_or_else(|| L3Error::ValidationFailed(format!("{what} must start with `https://`")))?;
+    if !u.bytes().all(|b| (0x21..0x7f).contains(&b) && b != b'\\') {
+        return Err(L3Error::ValidationFailed(format!(
+            "{what} must be printable ASCII without spaces, control characters, or backslashes"
+        )));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(L3Error::ValidationFailed(format!("{what} has no host")));
+    }
+    if authority.contains('@') {
+        return Err(L3Error::ValidationFailed(format!(
+            "{what} must not carry credentials (user:pass@)"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_image_url(
     url: Option<&str>,
     data_url_ok: bool,
     what: &str,
 ) -> Result<(), L3Error> {
-    let ok = match url {
-        Some(u) if u.starts_with("https://") => true,
-        Some(u) if data_url_ok => crate::media::parse_data_url(u).is_some_and(|(m, d)| {
-            crate::media::WIRE_IMAGE_MIME_TYPES.contains(&m) && !d.is_empty()
-        }),
-        _ => false,
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(L3Error::ValidationFailed(format!(
-            "{what} must be an https:// URL{}",
-            if data_url_ok {
-                " or a base64 image data: URL"
-            } else {
-                ""
-            }
-        )))
+    if let Some(u) = url {
+        if u.starts_with("https://") {
+            return check_https_url(Some(u), what);
+        }
+        if data_url_ok
+            && crate::media::parse_data_url(u).is_some_and(|(m, d)| {
+                crate::media::WIRE_IMAGE_MIME_TYPES.contains(&m) && !d.is_empty()
+            })
+        {
+            return Ok(());
+        }
     }
+    Err(L3Error::ValidationFailed(format!(
+        "{what} must be an https:// URL{}",
+        if data_url_ok {
+            " or a base64 image data: URL"
+        } else {
+            ""
+        }
+    )))
 }
 
 #[derive(Clone, Copy)]

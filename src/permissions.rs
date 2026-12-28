@@ -12,10 +12,14 @@
 //! picks which:
 //!
 //! - [`MixedToolRule::RedactContent`] (the default): content above the strictest tool's
-//!   limit is redacted, as under `irreversible_actions`. The compiler enforces this alone.
+//!   provenance limit is redacted, as under `irreversible_actions`, and content above the
+//!   strictest tool's [`max_disclosure`](ToolPermissions::max_disclosure) limit is excluded
+//!   (omitted when optional, refused when required) because redaction does not remove
+//!   disclosure sensitivity. The compiler enforces this alone.
 //! - [`MixedToolRule::RefuseCalls`]: the content stays readable, safe tools may use it, and
-//!   [`L2Layout::authorize_tool_call`] refuses the risky tools. ctx-ir does not run tools,
-//!   so **this holds only if the application asks before running every call**.
+//!   [`L2Layout::authorize_tool_call`] refuses the risky tools (for both provenance and
+//!   `max_disclosure` limits). ctx-ir does not run tools, so **this holds only if the
+//!   application asks before running every call**.
 //!
 //! To act with a risky tool after reading the web under `RefuseCalls`, compile a new
 //! request in which that content is absent or redacted, or get a person's approval.
@@ -123,6 +127,11 @@ impl ToolPermissions {
 
     /// Limits the highest [`DisclosureScope`] visible to the model when calling `tool`.
     /// Listing a tool twice keeps the stricter (lower) limit.
+    ///
+    /// Under [`MixedToolRule::RedactContent`] content above the strictest listed limit is
+    /// excluded fail-closed (omitted when optional, refused when required); under
+    /// [`MixedToolRule::RefuseCalls`] the content stays readable and
+    /// [`L2Layout::authorize_tool_call`] refuses the call.
     pub fn max_disclosure(mut self, tool: impl Into<String>, scope: DisclosureScope) -> Self {
         self.max_disclosure
             .entry(tool.into())
@@ -137,14 +146,17 @@ impl ToolPermissions {
 #[non_exhaustive]
 pub enum ToolCallRefusal {
     /// The request did not offer this tool.
+    #[non_exhaustive]
     NotOffered { tool: String },
     /// The model had read content more tainted than the tool may act on.
+    #[non_exhaustive]
     ContentAboveLimit {
         tool: String,
         max: ProvenanceOrigin,
         visible: ProvenanceOrigin,
     },
     /// The model had read content at a higher disclosure tier than the tool may send.
+    #[non_exhaustive]
     DisclosureAboveLimit {
         tool: String,
         max: DisclosureScope,
@@ -164,7 +176,7 @@ impl fmt::Display for ToolCallRefusal {
             ),
             Self::DisclosureAboveLimit { tool, max, visible } => write!(
                 f,
-                "tool '{tool}' may act on content up to {max:?}, but the model read {visible:?} content"
+                "tool '{tool}' may handle disclosure up to {max:?}, but the model read {visible:?} content"
             ),
             Self::InvalidLayout(e) => write!(f, "cannot authorize from this layout: {e}"),
         }
@@ -174,6 +186,15 @@ impl fmt::Display for ToolCallRefusal {
 impl std::error::Error for ToolCallRefusal {}
 
 impl AttemptPolicy {
+    /// Strictest per-tool disclosure ceiling when [`MixedToolRule::RedactContent`] is active.
+    pub(crate) fn effective_max_disclosure_for_redact(&self) -> Option<DisclosureScope> {
+        let tp = self.tool_permissions.as_ref()?;
+        if tp.when_mixed != MixedToolRule::RedactContent || tp.max_disclosure.is_empty() {
+            return None;
+        }
+        tp.max_disclosure.values().copied().min()
+    }
+
     /// Why content of this provenance must be redacted, or `None` when it may be shown.
     pub(crate) fn redaction_for(&self, provenance: ProvenanceOrigin) -> Option<RedactionReason> {
         if self.irreversible_actions && provenance == ProvenanceOrigin::ExternalWeb {
@@ -299,7 +320,7 @@ impl L2Layout {
     /// lowered from this layout.
     ///
     /// Ask before running every tool call, on the layout that produced the response (a
-    /// layout extended from it with [`crate::l2::append_delta`] is never more permissive).
+    /// layout extended from it with `l2::append_delta` is never more permissive).
     /// It refuses a tool the request did not offer, and a tool whose limit is below the
     /// provenance in [`L2Layout::visible_label`]. See the [module docs](crate::permissions)
     /// for what this does not cover.
@@ -349,11 +370,11 @@ mod tests {
     /// content the policy would otherwise redact.
     #[test]
     fn redaction_matches_the_strictest_listed_tool() {
-        for a in ProvenanceOrigin::ALL {
-            for b in ProvenanceOrigin::ALL {
+        for &a in ProvenanceOrigin::ALL {
+            for &b in ProvenanceOrigin::ALL {
                 for rule in [MixedToolRule::RedactContent, MixedToolRule::RefuseCalls] {
                     for irreversible_actions in [false, true] {
-                        for provenance in ProvenanceOrigin::ALL {
+                        for &provenance in ProvenanceOrigin::ALL {
                             let policy = AttemptPolicy {
                                 irreversible_actions,
                                 tool_permissions: Some(

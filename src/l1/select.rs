@@ -138,6 +138,10 @@ pub(super) fn select(
         kept_rev.retain_mut(|turn| {
             if let Some(stripped) = without_reasoning(&turn.group) {
                 if stripped.parts.is_empty() {
+                    dropped_turns.push(omitted_turn(
+                        turn.group.turn_index,
+                        OmissionReason::BudgetExceeded,
+                    ));
                     return false;
                 }
                 turn.group = stripped;

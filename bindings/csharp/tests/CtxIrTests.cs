@@ -258,7 +258,17 @@ public class CtxIrTests
         {
             var stream = layout.StreamReply();
             var deltas = bytes.Chunk(size).SelectMany(chunk => stream.Push(chunk)).ToList();
-            Assert.Equal([new(true, "Hm."), new(false, "Let me "), new(false, "look 📦")], deltas);
+            var expectedArgsId = size == bytes.Length ? "c1" : "";
+            Assert.Equal([
+                new StreamDelta(StreamDeltaKind.Reasoning, "Hm."),
+                new StreamDelta(StreamDeltaKind.Text, "Let me "),
+                new StreamDelta(StreamDeltaKind.Text, "look 📦"),
+                new StreamDelta(StreamDeltaKind.ToolCallStart, "", "c1", "lookup"),
+                new StreamDelta(StreamDeltaKind.ToolCallArguments, """{"id": "7", "n": 9007199254740993}""", expectedArgsId),
+            ], deltas);
+            Assert.True(deltas[0].IsReasoning);
+            Assert.False(deltas[1].IsReasoning);
+            Assert.False(deltas[3].IsReasoning);
             Assert.Equal(whole, stream.Finish().Json);
         }
 
@@ -370,9 +380,12 @@ public class CtxIrTests
             [new Delta("alice-delta", "ALICE_SECRET", aliceLabel)]);
         var erasedKey = withSecrets.Layout.Erase(keyIds: ["k-alice"]);
         Assert.Equal("alice-delta", erasedKey.Report.GetProperty("removed_deltas")[0].GetString());
+        Assert.DoesNotContain("ALICE_SECRET", erasedKey.Layout.Json);
+        Assert.DoesNotContain("k-alice", erasedKey.Layout.Json);
         Assert.DoesNotContain("ALICE_SECRET", erasedKey.Layout.Lower().Body);
         var erasedSubj = erasedKey.Layout.Erase(subjects: ["bob"]);
         Assert.True(erasedSubj.Report.GetProperty("tombstoned_parts").GetArrayLength() > 0);
+        Assert.DoesNotContain("BOB_SECRET", erasedSubj.Layout.Json);
         Assert.DoesNotContain("BOB_SECRET", erasedSubj.Layout.Lower().Body);
 
         var gem = new ContextBuilder(Provider.Gemini, "gemini-4-neon")
@@ -389,5 +402,88 @@ public class CtxIrTests
                 instructions: "be brief")
             .Compile();
         Assert.Contains("hi", resp.Body);
+    }
+
+    [Fact]
+    public void ContextSpecReasoningAndCapabilitiesSettingsApply()
+    {
+        var resp = new ContextBuilder(Provider.OpenAiResponses, "gpt-6.2-sol", new Settings
+        {
+            Reasoning = Reasoning.High,
+            ReasoningSummary = "Detailed",
+            IncludeEncryptedReasoning = true,
+        })
+            .System("sys", "Be concise.")
+            .User("hi")
+            .Compile();
+        using (var respDoc = JsonDocument.Parse(resp.Body))
+        {
+            var root = respDoc.RootElement;
+            Assert.Equal("detailed", root.GetProperty("reasoning").GetProperty("summary").GetString());
+            Assert.Equal("high", root.GetProperty("reasoning").GetProperty("effort").GetString());
+            Assert.Contains(
+                root.GetProperty("include").EnumerateArray().Select(e => e.GetString()),
+                s => s == "reasoning.encrypted_content");
+        }
+
+        var png = Image.FromBytes("image/png", Convert.FromBase64String(Png1x1));
+        var gem = new ContextBuilder(Provider.Gemini, "gemini-4-neon", new Settings
+        {
+            Reasoning = Reasoning.Budget(1_024),
+            IncludeThoughts = true,
+            MultimodalToolResponses = true,
+        })
+            .System("sys", "Inspect images from tools.")
+            .Tool("shot", "Take screenshot.", new { type = "object", properties = new { } })
+            .User("Take a screenshot")
+            .ToolCall("call_ok", "shot", new { })
+            .ToolResult("call_ok", "shot", png)
+            .Compile();
+        using (var gemDoc = JsonDocument.Parse(gem.Body))
+        {
+            var root = gemDoc.RootElement;
+            Assert.True(root
+                .GetProperty("generationConfig")
+                .GetProperty("thinkingConfig")
+                .GetProperty("includeThoughts")
+                .GetBoolean());
+            var fr = root
+                .GetProperty("contents")[2]
+                .GetProperty("parts")[0]
+                .GetProperty("functionResponse");
+            Assert.Equal("image/png", fr
+                .GetProperty("parts")[0]
+                .GetProperty("inlineData")
+                .GetProperty("mimeType")
+                .GetString());
+        }
+
+        var withCaps = new ContextBuilder(Provider.Anthropic, "claude-sonnet-5-5", new Settings
+        {
+            Capabilities = new
+            {
+                provider = "Anthropic",
+                max_cache_breakpoints = 4,
+                reserved_tail_breakpoints = 1,
+                cache_lookback_blocks = 20,
+                min_cacheable_tokens = 1024,
+                cache_key_param = false,
+                replays_reasoning = true,
+                thinking = "Adaptive",
+                effort_levels = new[] { "Low", "Medium", "High" },
+                can_disable_reasoning = true,
+                omit_model_field = true,
+                anthropic_version_body = "bedrock-2023-05-31",
+            },
+        })
+            .System("sys", "Be concise.")
+            .User("hi")
+            .Compile();
+        using (var capsDoc = JsonDocument.Parse(withCaps.Body))
+        {
+            var root = capsDoc.RootElement;
+            Assert.False(root.TryGetProperty("model", out _));
+            Assert.Equal("bedrock-2023-05-31", root.GetProperty("anthropic_version").GetString());
+        }
     }
 }

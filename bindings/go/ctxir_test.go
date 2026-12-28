@@ -480,3 +480,180 @@ func TestNewWrappersAndImporters(t *testing.T) {
 		t.Fatalf("missing message in responses body: %s", rc.Body)
 	}
 }
+
+func TestEraseScrubsLayoutString(t *testing.T) {
+	ok := must[*Compiled](t)
+	aliceLabel := CustomLabel(obj{
+		"authority":        "UserInput",
+		"disclosure":       "Internal",
+		"provenance":       "ExternalWeb",
+		"content_key_ids":  []string{"k-alice"},
+		"encryption_scope": obj{"Subjects": []string{"alice"}},
+	})
+	bobLabel := CustomLabel(obj{
+		"authority":        "UserInput",
+		"disclosure":       "Internal",
+		"provenance":       "SenderSupplied",
+		"content_key_ids":  []string{"k-bob"},
+		"encryption_scope": obj{"Subjects": []string{"bob"}},
+	})
+
+	c := New(Anthropic, "claude-sonnet-5-5", Settings{})
+	c.System("sys", "Be concise.")
+	c.User("ALICE_PRIVATE_TOKEN", WithLabel(aliceLabel))
+	c.User("BOB_PUBLIC_NOTE", WithLabel(bobLabel))
+	compiled := ok(c.Compile())
+
+	erased := must[*EraseResult](t)(compiled.Layout.Erase([]string{"k-alice"}, []string{"alice"}))
+	layoutStr := erased.Layout.String()
+	if strings.Contains(layoutStr, "ALICE_PRIVATE_TOKEN") {
+		t.Fatalf("erased plaintext survived in layout string")
+	}
+	if strings.Contains(layoutStr, "k-alice") {
+		t.Fatalf("erased key ID survived in layout string")
+	}
+	if !strings.Contains(layoutStr, "BOB_PUBLIC_NOTE") {
+		t.Fatalf("unrelated content was over-erased from layout string")
+	}
+	lowered := ok(erased.Layout.Lower())
+	if bytes.Contains(lowered.Body, []byte("ALICE_PRIVATE_TOKEN")) {
+		t.Fatalf("erased plaintext survived in lowered body")
+	}
+}
+
+func TestTokenScaleValidation(t *testing.T) {
+	ok := must[*Compiled](t)
+	zero := uint32(0)
+	scale := uint32(1_500)
+
+	if _, err := agent(Settings{TokenScalePtr: &zero}).Compile(); !IsKind(err, KindRequest) {
+		t.Errorf("explicit TokenScalePtr(0): want KindRequest, got %v", err)
+	}
+	if _, err := agent(Settings{TokenScale: 1_200, TokenScalePtr: &scale}).Compile(); !IsKind(err, KindRequest) {
+		t.Errorf("conflicting TokenScale and TokenScalePtr: want KindRequest, got %v", err)
+	}
+	plain := ok(agent(Settings{}).Compile())
+	if _, err := plain.Layout.WithTokenScale(0); !IsKind(err, KindRequest) {
+		t.Errorf("WithTokenScale(0): want KindRequest, got %v", err)
+	}
+	var turn Turn
+	turn.User("Thanks")
+	byValue := ok(agent(Settings{TokenScale: scale}).Compile())
+	byPtr := ok(agent(Settings{TokenScalePtr: &scale}).Compile())
+	if ok(byValue.Layout.Append(&turn)).MeasuredTokens != ok(byPtr.Layout.Append(&turn)).MeasuredTokens {
+		t.Errorf("TokenScalePtr did not match TokenScale")
+	}
+}
+
+func TestContextSpecFields(t *testing.T) {
+	ok := must[*Compiled](t)
+
+	// OpenAI Responses: ReasoningSummary + IncludeEncryptedReasoning.
+	resp := New(OpenAIResponses, "gpt-6.2-sol", Settings{
+		Reasoning:                 ReasoningHigh,
+		ReasoningSummary:          ReasoningSummaryDetailed,
+		IncludeEncryptedReasoning: true,
+	})
+	resp.System("sys", "Be concise.")
+	resp.User("Hi")
+	respCompiled := ok(resp.Compile())
+	var respBody struct {
+		Reasoning struct {
+			Summary string `json:"summary"`
+		} `json:"reasoning"`
+		Include []string `json:"include"`
+	}
+	if err := json.Unmarshal(respCompiled.Body, &respBody); err != nil {
+		t.Fatal(err)
+	}
+	if respBody.Reasoning.Summary != "detailed" {
+		t.Errorf("reasoning.summary = %q, want %q", respBody.Reasoning.Summary, "detailed")
+	}
+	if !reflect.DeepEqual(respBody.Include, []string{"reasoning.encrypted_content"}) {
+		t.Errorf("include = %v, want [reasoning.encrypted_content]", respBody.Include)
+	}
+
+	// Gemini: IncludeThoughts + MultimodalToolResponses.
+	png := ImageBytes("image/png", must[[]byte](t)(base64.StdEncoding.DecodeString(png1x1)))
+	gem := New(Gemini, "gemini-4-neon", Settings{
+		Reasoning:               ReasoningBudget(1_024),
+		IncludeThoughts:         true,
+		MultimodalToolResponses: true,
+	})
+	gem.System("sys", "Inspect.")
+	gem.Tool("shot", "Screenshot.", obj{"type": "object"})
+	gem.User("Take a screenshot.")
+	gem.ToolCall("c1", "shot", obj{})
+	gem.ToolResult("c1", "shot", png)
+	gemCompiled := ok(gem.Compile())
+	var gemBody struct {
+		GenerationConfig struct {
+			ThinkingConfig struct {
+				IncludeThoughts bool `json:"includeThoughts"`
+			} `json:"thinkingConfig"`
+		} `json:"generationConfig"`
+		Contents []struct {
+			Parts []struct {
+				FunctionResponse *struct {
+					Parts []struct {
+						InlineData *struct {
+							MimeType string `json:"mimeType"`
+						} `json:"inlineData"`
+					} `json:"parts"`
+				} `json:"functionResponse"`
+			} `json:"parts"`
+		} `json:"contents"`
+	}
+	if err := json.Unmarshal(gemCompiled.Body, &gemBody); err != nil {
+		t.Fatal(err)
+	}
+	if !gemBody.GenerationConfig.ThinkingConfig.IncludeThoughts {
+		t.Errorf("expected generationConfig.thinkingConfig.includeThoughts = true: %s", gemCompiled.Body)
+	}
+	foundImagePart := false
+	for _, content := range gemBody.Contents {
+		for _, part := range content.Parts {
+			if part.FunctionResponse != nil {
+				for _, fp := range part.FunctionResponse.Parts {
+					if fp.InlineData != nil && fp.InlineData.MimeType == "image/png" {
+						foundImagePart = true
+					}
+				}
+			}
+		}
+	}
+	if !foundImagePart {
+		t.Errorf("expected inline image/png part in functionResponse: %s", gemCompiled.Body)
+	}
+
+	// Anthropic: Capabilities override (omit_model_field + anthropic_version_body).
+	withCaps := New(Anthropic, "claude-sonnet-5-5", Settings{
+		Capabilities: obj{
+			"provider":                  "Anthropic",
+			"max_cache_breakpoints":     4,
+			"reserved_tail_breakpoints": 1,
+			"cache_lookback_blocks":     20,
+			"min_cacheable_tokens":      1024,
+			"cache_key_param":           false,
+			"replays_reasoning":         true,
+			"thinking":                  "Adaptive",
+			"effort_levels":             []string{"Low", "Medium", "High"},
+			"can_disable_reasoning":     true,
+			"omit_model_field":          true,
+			"anthropic_version_body":    "bedrock-2023-05-31",
+		},
+	})
+	withCaps.System("sys", "Be concise.")
+	withCaps.User("hi")
+	capsCompiled := ok(withCaps.Compile())
+	var capsBody map[string]json.RawMessage
+	if err := json.Unmarshal(capsCompiled.Body, &capsBody); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasModel := capsBody["model"]; hasModel {
+		t.Errorf("expected model field to be omitted: %s", capsCompiled.Body)
+	}
+	if got := string(capsBody["anthropic_version"]); got != `"bedrock-2023-05-31"` {
+		t.Errorf("anthropic_version = %s, want %q", got, "bedrock-2023-05-31")
+	}
+}

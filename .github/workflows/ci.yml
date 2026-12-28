@@ -37,7 +37,9 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          cargo clippy --no-default-features --lib -- -D warnings
+          cargo clippy --all-targets -- -D warnings
 
       - name: Run unit, integration, doc, and feature-matrix tests
         run: |
@@ -45,6 +47,7 @@ jobs:
           cargo test --all-targets
           cargo test --all-features --all-targets
           cargo test --doc
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
       - name: Check manifest versions are in sync
@@ -55,10 +58,15 @@ jobs:
           cargo run --example compile_demo --features unstable-internals
           cargo run --example agent_loop
 
-      - name: Check Cargo packaging
+      - name: Check Cargo packaging and unpacked crate
         run: |
           cargo package --list --allow-dirty
           cargo package --allow-dirty
+          CRATE_FILE="$(ls target/package/*.crate | head -n 1)"
+          UNPACK_DIR="$(mktemp -d)"
+          tar -xzf "${CRATE_FILE}" -C "${UNPACK_DIR}"
+          INNER_DIR="$(find "${UNPACK_DIR}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          cargo test --manifest-path "${INNER_DIR}/Cargo.toml" --features unstable-internals --lib
 
   chat-templates:
     name: Chat templates
@@ -88,7 +96,9 @@ jobs:
         uses: dtolnay/rust-toolchain@1.75.0
 
       - name: Check compilation on MSRV 1.75
-        run: cargo check --all-targets
+        run: |
+          cargo check --no-default-features --lib
+          cargo check --all-targets
 
   bindings:
     name: Python and TypeScript bindings

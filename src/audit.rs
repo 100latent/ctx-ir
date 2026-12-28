@@ -22,6 +22,7 @@ use std::fmt;
 #[non_exhaustive]
 pub enum AuditError {
     Serialization(String),
+    #[non_exhaustive]
     ForwardedDigestMismatch {
         expected: String,
         actual: String,
@@ -29,21 +30,25 @@ pub enum AuditError {
     PolicyMismatch,
     AttemptTaintMismatch,
     NonCanonicalWireEncoding,
+    #[non_exhaustive]
     WireTrustBoundaryViolation {
         slot_index: usize,
         producer_ref: String,
         origin: ProvenanceOrigin,
     },
     Lens(L3Error),
+    #[non_exhaustive]
     SlotCountMismatch {
         expected: usize,
         actual: usize,
     },
+    #[non_exhaustive]
     SlotDigestMismatch {
         slot_index: usize,
         expected: String,
         actual: String,
     },
+    #[non_exhaustive]
     ErasureReceiptMismatch {
         expected: String,
         actual: String,
@@ -637,8 +642,30 @@ fn verify_shredded_audit_internal(
         });
     }
 
-    let expected_tombstoned: Option<BTreeSet<usize>> =
-        authorized_plan.map(|p| p.affected_slots.iter().copied().collect());
+    for (idx, env_slot) in manifest.envelope.slots.iter().enumerate() {
+        if env_slot.slot_index != idx {
+            return Err(AuditError::Lens(L3Error::ValidationFailed(format!(
+                "manifest.envelope.slots[{idx}].slot_index ({}) != {idx}",
+                env_slot.slot_index
+            ))));
+        }
+    }
+
+    let expected_tombstoned: Option<BTreeSet<usize>> = if let Some(plan) = authorized_plan {
+        let mut set = BTreeSet::new();
+        for &slot_idx in &plan.affected_slots {
+            if slot_idx >= manifest.envelope.slots.len() {
+                return Err(AuditError::InvalidErasurePlan(format!(
+                    "slot index {slot_idx} out of bounds ({})",
+                    manifest.envelope.slots.len()
+                )));
+            }
+            set.insert(slot_idx);
+        }
+        Some(set)
+    } else {
+        None
+    };
     let mut intact_slots = 0usize;
     let mut tombstoned_slots = 0usize;
 
@@ -1125,20 +1152,45 @@ fn find_system_boundary_ranges(
     bytes: &[u8],
 ) -> Result<Vec<(usize, usize)>, AuditError> {
     let mut ranges = match provider {
-        ProviderTarget::Anthropic => find_all_top_level_key_spans(bytes, "system")?,
-        ProviderTarget::Gemini => {
-            let mut r = find_all_top_level_key_spans(bytes, "systemInstruction")?;
-            r.extend(find_all_top_level_key_spans(bytes, "system_instruction")?);
+        ProviderTarget::Anthropic => {
+            let mut r = find_all_top_level_key_spans(bytes, "system")?;
+            for key in ["mcp_servers", "tool_choice", "output_config"] {
+                r.extend(find_all_top_level_key_spans(bytes, key)?);
+            }
             r
         }
-        ProviderTarget::OpenAI => find_developer_message_ranges(bytes, "messages")?,
+        ProviderTarget::Gemini => {
+            let mut r = Vec::new();
+            for key in [
+                "systemInstruction",
+                "system_instruction",
+                "toolConfig",
+                "tool_config",
+                "cachedContent",
+                "cached_content",
+                "generationConfig",
+            ] {
+                r.extend(find_all_top_level_key_spans(bytes, key)?);
+            }
+            r
+        }
+        ProviderTarget::OpenAI => {
+            let mut r = find_developer_message_ranges(bytes, "messages")?;
+            for key in ["tool_choice", "response_format"] {
+                r.extend(find_all_top_level_key_spans(bytes, key)?);
+            }
+            r
+        }
         ProviderTarget::OpenAiResponses => {
             let mut r = find_developer_message_ranges(bytes, "input")?;
-            r.extend(find_all_top_level_key_spans(bytes, "instructions")?);
+            for key in ["instructions", "tool_choice", "text"] {
+                r.extend(find_all_top_level_key_spans(bytes, key)?);
+            }
             r
         }
     };
-    // Zone 0 (`tools`) is also strictly TrustedDeterministic across every provider.
+    // Zone 0 (`tools`) and `model` are strictly TrustedDeterministic across every provider.
     ranges.extend(find_all_top_level_key_spans(bytes, "tools")?);
+    ranges.extend(find_all_top_level_key_spans(bytes, "model")?);
     Ok(ranges)
 }

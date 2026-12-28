@@ -7,9 +7,9 @@ use crate::ifc::{
 };
 use crate::l0::{
     canonicalize_json_value, validate_l0_input, validate_policy, AttemptPolicy, AuthorityTier,
-    ContentAtom, L0ContextInput, L0Error, OptionalZone, PriorityTier, ProvenanceOrigin,
-    ProviderTarget, RepresentationForm, RequestParams, Retention, SecurityLabel, TargetModelSpec,
-    ToolDefinition, TurnGroup, TurnPartRole,
+    Caveat, ContentAtom, DisclosureScope, L0ContextInput, L0Error, OptionalZone, PriorityTier,
+    ProvenanceOrigin, ProviderTarget, RepresentationForm, RequestParams, Retention, SecurityLabel,
+    TargetModelSpec, ToolDefinition, TurnGroup, TurnPartRole,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -31,25 +31,30 @@ pub use budget::{compute_usable_budget, water_fill_integer};
 #[non_exhaustive]
 pub enum CompileError {
     InvalidL0(L0Error),
+    #[non_exhaustive]
     HeadroomExceedsWindow {
         effective_window: u32,
         output_headroom: u32,
         reasoning_reserve: u32,
     },
+    #[non_exhaustive]
     RequiredRefusedByPolicy {
         unit_id: String,
         reason: IfcRefusalReason,
     },
+    #[non_exhaustive]
     MandatoryBudgetExceeded {
         required_tokens: u32,
         usable_budget: u32,
     },
     /// The layout does not fit after adding a turn or compacting: compact more turns, or
     /// recompile with a larger budget. `required_tokens` covers the prefix and all history.
+    #[non_exhaustive]
     TailBudgetExceeded {
         required_tokens: u32,
         usable_budget: u32,
     },
+    #[non_exhaustive]
     InvalidAlternateForm {
         unit_id: String,
         detail: String,
@@ -61,11 +66,12 @@ pub enum CompileError {
     InconsistentState(String),
     /// A unit that must be sent (an instruction, policy, tool or safety constraint) is out
     /// of date under [`crate::lineage::StaleAction::Drop`]. Supply its current version.
+    #[non_exhaustive]
     StaleRequired {
         unit_id: String,
     },
     /// The attempt as a whole breaks a policy rule that each item met on its own (see
-    /// [`crate::ifc::check_attempt_taint`]).
+    /// `ifc::check_attempt_taint`).
     AttemptRefusedByPolicy(IfcRefusalReason),
 }
 
@@ -323,10 +329,11 @@ impl MeasureOracle for FramingAwareOracle {
         _provenance: ProvenanceOrigin,
     ) -> u32 {
         // Images are billed per image, not by their bytes (see `crate::media`).
-        let media_extra = u64::from(match self.provider {
-            Some(p) => crate::media::billed_media_tokens_for(atom, p),
-            None => crate::media::billed_media_tokens(atom),
-        });
+        // When `provider` is unset, stay conservative (Anthropic/Gemini ignore `ImageDetail::Low`).
+        let media_extra = u64::from(crate::media::billed_media_tokens_for(
+            atom,
+            self.provider.unwrap_or(ProviderTarget::Anthropic),
+        ));
         let mut tokens = self
             .atom_tokens(atom)
             .saturating_add(self.count(display_name));
@@ -390,10 +397,10 @@ impl MeasureOracle for FramingAwareOracle {
                 Ok(text) => self.count(&text),
                 Err(_) => u64::from(u32::MAX),
             };
-            let media_extra = u64::from(match self.provider {
-                Some(p) => crate::media::billed_media_tokens_for(&part.atom, p),
-                None => crate::media::billed_media_tokens(&part.atom),
-            });
+            let media_extra = u64::from(crate::media::billed_media_tokens_for(
+                &part.atom,
+                self.provider.unwrap_or(ProviderTarget::Anthropic),
+            ));
             let part_cost = u64::from(self.per_unit_framing_tokens)
                 .saturating_add(u64::from(self.framing.per_message))
                 .saturating_add(content_tokens)
@@ -603,12 +610,18 @@ impl L1Plan {
             }
             taint = taint.join(&u.label);
         }
+        let known_tools: std::collections::HashSet<&str> = self
+            .admitted_units
+            .iter()
+            .filter(|u| u.label.provenance == ProvenanceOrigin::TrustedDeterministic)
+            .filter_map(|u| u.effective_tool.as_ref().map(|t| t.name.as_str()))
+            .collect();
         let mut seen_call_ids = std::collections::HashSet::new();
         for t in &self.admitted_turns {
             crate::l0::validate_turn_group_with_seen(&t.group, &mut seen_call_ids)?;
             taint = taint.join(&t.group.aggregated_label);
             for part in &t.group.parts {
-                verify_projected_part(&self.policy, part)?;
+                verify_projected_part_with_tools(&self.policy, part, Some(&known_tools))?;
                 taint = taint.join(&part.label);
             }
         }
@@ -637,6 +650,7 @@ impl L1Plan {
         }
         check_attempt_taint(&self.policy, &self.attempt_taint)
             .map_err(CompileError::AttemptRefusedByPolicy)?;
+        validate_server_tools_against_taint(&self.policy, &self.server_tools, &self.attempt_taint)?;
         Ok(())
     }
 
@@ -696,11 +710,14 @@ impl L1Plan {
 }
 
 /// Re-checks one projected history part against `policy`: IFC still admits it, and
-/// anything IFC would redact is in redacted form. Shared by [`L1Plan::verify`] and
+/// anything IFC would redact is in redacted form. When `known_tools` is supplied also
+/// checks that redacted tool-call/result `tool_name` values are either opaque handles or
+/// declared in the trusted tool catalog. Shared by [`L1Plan::verify`] and
 /// [`crate::l2::L2Layout::verify`].
-pub(crate) fn verify_projected_part(
+pub(crate) fn verify_projected_part_with_tools(
     policy: &AttemptPolicy,
     part: &crate::l0::TurnPartNode,
+    known_tools: Option<&std::collections::HashSet<&str>>,
 ) -> Result<(), CompileError> {
     // Projection stores each part's effective label (group floor joined with
     // the part's own), so the part label is what IFC judged.
@@ -725,8 +742,57 @@ pub(crate) fn verify_projected_part(
             )))
         }
         IfcDecision::AdmitRedactedProjection { elide_standing, .. } => {
+            if !crate::ifc::is_opaque_handle(&part.id) {
+                return Err(CompileError::InconsistentState(format!(
+                    "history part '{}' does not use an opaque handle under redaction",
+                    part.id
+                )));
+            }
             let args_ok = match &part.role {
-                TurnPartRole::AssistantToolUse { arguments, .. } => is_redacted_json(arguments),
+                TurnPartRole::AssistantToolUse {
+                    call_id,
+                    tool_name,
+                    arguments,
+                } => {
+                    if !crate::ifc::is_opaque_handle(call_id) {
+                        return Err(CompileError::InconsistentState(format!(
+                            "history part '{}' call_id is not an opaque handle under redaction",
+                            part.id
+                        )));
+                    }
+                    if let Some(tools) = known_tools {
+                        if !crate::ifc::is_opaque_handle(tool_name)
+                            && !tools.contains(tool_name.as_str())
+                        {
+                            return Err(CompileError::InconsistentState(format!(
+                                "history part '{}' tool_name is neither opaque nor in the trusted tool catalog",
+                                part.id
+                            )));
+                        }
+                    }
+                    is_redacted_json(arguments)
+                }
+                TurnPartRole::ToolResult {
+                    call_id, tool_name, ..
+                } => {
+                    if !crate::ifc::is_opaque_handle(call_id) {
+                        return Err(CompileError::InconsistentState(format!(
+                            "history part '{}' call_id is not an opaque handle under redaction",
+                            part.id
+                        )));
+                    }
+                    if let Some(tools) = known_tools {
+                        if !crate::ifc::is_opaque_handle(tool_name)
+                            && !tools.contains(tool_name.as_str())
+                        {
+                            return Err(CompileError::InconsistentState(format!(
+                                "history part '{}' tool_name is neither opaque nor in the trusted tool catalog",
+                                part.id
+                            )));
+                        }
+                    }
+                    true
+                }
                 TurnPartRole::AssistantReasoning { .. } => false,
                 _ => true,
             };
@@ -793,6 +859,11 @@ pub fn compile_l0_to_l1(
     // Every item was judged on its own above; judge the attempt as a whole too.
     check_attempt_taint(&input.policy, &selection.attempt_taint)
         .map_err(CompileError::AttemptRefusedByPolicy)?;
+    validate_server_tools_against_taint(
+        &input.policy,
+        &input.server_tools,
+        &selection.attempt_taint,
+    )?;
 
     if let Some(crate::l0::ToolChoice::Tool(ref name)) = input.request_params.tool_choice {
         let admitted = selection
@@ -844,29 +915,47 @@ pub(crate) fn validate_server_tools(
     server_tools: &[crate::l0::ServerTool],
 ) -> Result<(), CompileError> {
     for st in server_tools {
-        if let crate::l0::ServerTool::RemoteMcp {
-            server_label,
-            server_url,
-            ..
-        } = st
-        {
-            if server_label.trim().is_empty() {
-                return Err(CompileError::InconsistentState(
-                    "RemoteMcp server_label must not be empty".into(),
-                ));
-            }
-            if !server_url.starts_with("https://")
-                || server_url.len() > crate::media::MAX_IMAGE_URL_LEN
-                || !server_url.bytes().all(|b| (0x21..0x7f).contains(&b))
-                || server_url
-                    .strip_prefix("https://")
-                    .and_then(|r| r.split(['/', '?', '#']).next())
-                    .map_or(true, |a| a.is_empty() || a.contains('@'))
+        match st {
+            crate::l0::ServerTool::FileSearch { vector_store_ids }
+                if vector_store_ids.is_empty() =>
             {
                 return Err(CompileError::InconsistentState(
-                    "RemoteMcp server_url must be a credential-free https:// URL".into(),
+                    "FileSearch vector_store_ids must not be empty".into(),
                 ));
             }
+            crate::l0::ServerTool::RemoteMcp {
+                server_label,
+                server_url,
+                require_approval,
+                ..
+            } => {
+                if server_label.trim().is_empty() {
+                    return Err(CompileError::InconsistentState(
+                        "RemoteMcp server_label must not be empty".into(),
+                    ));
+                }
+                if !matches!(
+                    require_approval.as_deref(),
+                    None | Some("never") | Some("always")
+                ) {
+                    return Err(CompileError::InconsistentState(
+                        "RemoteMcp require_approval must be None, \"never\", or \"always\"".into(),
+                    ));
+                }
+                if !server_url.starts_with("https://")
+                    || server_url.len() > crate::media::MAX_IMAGE_URL_LEN
+                    || !server_url.bytes().all(|b| (0x21..0x7f).contains(&b))
+                    || server_url
+                        .strip_prefix("https://")
+                        .and_then(|r| r.split(['/', '?', '#']).next())
+                        .map_or(true, |a| a.is_empty() || a.contains('@'))
+                {
+                    return Err(CompileError::InconsistentState(
+                        "RemoteMcp server_url must be a credential-free https:// URL".into(),
+                    ));
+                }
+            }
+            _ => {}
         }
         if st.touches_external_web() {
             if policy.irreversible_actions {
@@ -891,6 +980,42 @@ pub(crate) fn validate_server_tools(
                     ));
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Validates provider-hosted server tools against the attempt's aggregated taint label.
+///
+/// Server tools that touch the external web run inside the provider before the caller can
+/// gate tool calls, so confidential data, `DisclosableOnly` private data, and data above
+/// any tool's `max_disclosure` cap are refused fail-closed.
+pub(crate) fn validate_server_tools_against_taint(
+    policy: &AttemptPolicy,
+    server_tools: &[crate::l0::ServerTool],
+    attempt_taint: &SecurityLabel,
+) -> Result<(), CompileError> {
+    if server_tools.iter().any(|st| st.touches_external_web()) {
+        if attempt_taint.disclosure >= DisclosureScope::Confidential {
+            return Err(CompileError::AttemptRefusedByPolicy(
+                IfcRefusalReason::MaxDisclosureExceeded,
+            ));
+        }
+        if policy.disclosure_caveats.contains(&Caveat::DisclosableOnly)
+            && attempt_taint.disclosure.is_private()
+        {
+            return Err(CompileError::AttemptRefusedByPolicy(
+                IfcRefusalReason::DisclosableOnlyCaveat,
+            ));
+        }
+        if policy.tool_permissions.as_ref().is_some_and(|tp| {
+            tp.max_disclosure
+                .values()
+                .any(|&cap| attempt_taint.disclosure > cap)
+        }) {
+            return Err(CompileError::AttemptRefusedByPolicy(
+                IfcRefusalReason::ToolDisclosureExceeded,
+            ));
         }
     }
     Ok(())
@@ -1306,5 +1431,132 @@ mod tests {
             compile_l0_to_l1(&bad_digest, &FramingAwareOracle::default()),
             Err(CompileError::InvalidAlternateForm { .. })
         ));
+    }
+
+    #[test]
+    fn server_tool_validation_and_disclosure_gating() {
+        let empty_fs = vec![crate::l0::ServerTool::file_search(vec![])];
+        assert!(matches!(
+            validate_server_tools(&AttemptPolicy::default(), &empty_fs),
+            Err(CompileError::InconsistentState(_))
+        ));
+
+        let bad_approval = vec![crate::l0::ServerTool::RemoteMcp {
+            server_label: "docs".into(),
+            server_url: "https://mcp.example.com/sse".into(),
+            allowed_tools: vec![],
+            require_approval: Some("sometimes".into()),
+        }];
+        assert!(matches!(
+            validate_server_tools(&AttemptPolicy::default(), &bad_approval),
+            Err(CompileError::InconsistentState(_))
+        ));
+
+        for ok_approval in [None, Some("never".into()), Some("always".into())] {
+            let tool = vec![crate::l0::ServerTool::RemoteMcp {
+                server_label: "docs".into(),
+                server_url: "https://mcp.example.com/sse".into(),
+                allowed_tools: vec![],
+                require_approval: ok_approval,
+            }];
+            assert!(validate_server_tools(&AttemptPolicy::default(), &tool).is_ok());
+        }
+
+        let web = vec![crate::l0::ServerTool::web_search()];
+        let conf_taint = clean_label(AuthorityTier::UserInput)
+            .with_disclosure(DisclosureScope::Confidential);
+        assert!(matches!(
+            validate_server_tools_against_taint(&AttemptPolicy::default(), &web, &conf_taint),
+            Err(CompileError::AttemptRefusedByPolicy(
+                IfcRefusalReason::MaxDisclosureExceeded
+            ))
+        ));
+
+        let disclosable_policy = AttemptPolicy {
+            disclosure_caveats: vec![Caveat::DisclosableOnly],
+            ..AttemptPolicy::default()
+        };
+        let internal_taint = clean_label(AuthorityTier::UserInput);
+        assert!(matches!(
+            validate_server_tools_against_taint(&disclosable_policy, &web, &internal_taint),
+            Err(CompileError::AttemptRefusedByPolicy(
+                IfcRefusalReason::DisclosableOnlyCaveat
+            ))
+        ));
+
+        let tp_policy = AttemptPolicy {
+            tool_permissions: Some(
+                crate::permissions::ToolPermissions::new()
+                    .safe("send")
+                    .max_disclosure("send", DisclosureScope::Public)
+                    .when_mixed(crate::permissions::MixedToolRule::RefuseCalls),
+            ),
+            ..AttemptPolicy::default()
+        };
+        assert!(matches!(
+            validate_server_tools_against_taint(&tp_policy, &web, &internal_taint),
+            Err(CompileError::AttemptRefusedByPolicy(
+                IfcRefusalReason::ToolDisclosureExceeded
+            ))
+        ));
+    }
+
+    #[test]
+    fn default_oracle_does_not_discount_low_detail_images() {
+        let png = crate::media::base64_decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+        )
+        .unwrap();
+        let low = ContentAtom::image_bytes("image/png", &png)
+            .unwrap()
+            .with_image_detail(crate::media::ImageDetail::Low);
+        let default_cost = FramingAwareOracle::default().measure_unit(
+            &low,
+            "img",
+            None,
+            ProvenanceOrigin::SenderSupplied,
+        );
+        let openai_cost = FramingAwareOracle::for_provider(ProviderTarget::OpenAI).measure_unit(
+            &low,
+            "img",
+            None,
+            ProvenanceOrigin::SenderSupplied,
+        );
+        assert!(
+            default_cost > openai_cost,
+            "expected default oracle ({default_cost}) to stay conservative vs OpenAI low-detail ({openai_cost})"
+        );
+    }
+
+    #[test]
+    fn verify_projected_part_requires_opaque_handles_under_redaction() {
+        let policy = AttemptPolicy {
+            irreversible_actions: true,
+            ..AttemptPolicy::default()
+        };
+        let bad_part = TurnPartNode {
+            id: "raw-id".into(),
+            role: TurnPartRole::AssistantToolUse {
+                call_id: crate::ifc::opaque_handle("call-1"),
+                tool_name: "evil".into(),
+                arguments: crate::ifc::redact_json_value(&serde_json::json!({"x": 1})),
+            },
+            label: SecurityLabel::external_web(),
+            atom: ContentAtom::Text(String::new()),
+        };
+        assert!(verify_projected_part_with_tools(&policy, &bad_part, None).is_err());
+
+        let mut ok_part = bad_part;
+        ok_part.id = crate::ifc::opaque_handle("raw-id");
+        ok_part.role = TurnPartRole::AssistantToolUse {
+            call_id: crate::ifc::opaque_handle("call-1"),
+            tool_name: "known".into(),
+            arguments: crate::ifc::redact_json_value(&serde_json::json!({"x": 1})),
+        };
+        assert!(verify_projected_part_with_tools(&policy, &ok_part, None).is_ok());
+        let empty_tools = std::collections::HashSet::new();
+        assert!(verify_projected_part_with_tools(&policy, &ok_part, Some(&empty_tools)).is_err());
+        let known_tools = std::collections::HashSet::from(["known"]);
+        assert!(verify_projected_part_with_tools(&policy, &ok_part, Some(&known_tools)).is_ok());
     }
 }

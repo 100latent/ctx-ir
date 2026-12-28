@@ -286,14 +286,18 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     } else {
         None
     };
-    let lookback_bp = match zone5_entry_ends.as_slice() {
-        [.., (pm, pp, _), (_, _, last_blocks)]
-            if *last_blocks > cache_lookback_blocks
-                && static_used + 2 <= max_anthropic_breakpoints =>
-        {
-            fallback_non_reasoning(*pm, *pp)
+    let lookback_bp = if caps.reserved_tail_breakpoints > 0 {
+        match zone5_entry_ends.as_slice() {
+            [.., (pm, pp, _), (_, _, last_blocks)]
+                if *last_blocks > cache_lookback_blocks
+                    && static_used + 2 <= max_anthropic_breakpoints =>
+            {
+                fallback_non_reasoning(*pm, *pp)
+            }
+            _ => None,
         }
-        _ => None,
+    } else {
+        None
     };
 
     // Track last Zone4 part index inside grouped_messages[0] if any

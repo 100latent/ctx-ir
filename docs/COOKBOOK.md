@@ -126,7 +126,7 @@ Call `await init()` once before compiling.
 
 ### Go (`net/http`), Java (`HttpClient` / Spring AI), C# (`HttpClient` / `Microsoft.Extensions.AI`), Elixir (`Req` / `GenServer`)
 
-- **Go**: `http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(compiled.Body))` — read SSE chunks into `compiled.Layout.StreamReply().Push(chunk)` and finalize with `Finish()`.
+- **Go**: `http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(compiled.Body))` — open `stream, err := compiled.Layout.StreamReply()`, feed SSE chunks to `stream.Push(chunk)`, and finalize with `stream.Finish()`.
 - **Java / Kotlin**: `HttpRequest.BodyPublishers.ofByteArray(compiled.bodyBytes())` — wrap inside a Spring AI `ChatModel` advisor or Ktor client call.
 - **C#**: `new ByteArrayContent(Encoding.UTF8.GetBytes(compiled.Body))` with `ContentType = "application/json"` — wrap inside a `Microsoft.Extensions.AI` `IChatClient` decorator.
 - **Elixir**: `Req.post!(url, body: compiled.body, headers: headers, into: fn {:data, chunk}, {req, resp} -> ... end)` — hold `layout` inside a `GenServer` process for automatic compaction and telemetry.
@@ -138,6 +138,7 @@ simple char-level merge table without regex pre-tokenization and will **not** ma
 `o200k_base` / `cl100k_base`.) To count exact OpenAI tokens:
 
 ```rust,ignore
+use ctx_ir::l0::ProviderTarget;
 use ctx_ir::tokens::{TokenCounter, WireFraming};
 use ctx_ir::FramingAwareOracle;
 use std::sync::Arc;

@@ -545,10 +545,23 @@ export class Reply {
   }
 }
 
-/** Text to show while a reply is still arriving. */
-export interface StreamDelta {
-  kind: "text" | "reasoning";
-  text: string;
+/** Text, reasoning, or tool-call progress to show while a reply is still arriving. */
+export type StreamDelta =
+  | { kind: "text" | "reasoning"; text: string }
+  | { kind: "tool_call_start"; id: string; name: string }
+  | { kind: "tool_call_arguments"; id: string; arguments_delta: string };
+
+interface WireToolDelta {
+  kind: string;
+  id?: string;
+  name?: string;
+  arguments_delta?: string;
+}
+
+interface WireDeltasResult {
+  deltas: { kind: string; text?: string }[];
+  tool_deltas?: WireToolDelta[];
+  consumed: number;
 }
 
 /**
@@ -573,20 +586,41 @@ export class ReplyStream {
     this.#provider = call("provider", { layout });
   }
 
-  /** Takes the next bytes and returns the text they completed. */
+  /** Takes the next bytes and returns the text, reasoning, or tool deltas they completed. */
   push(data: Uint8Array): StreamDelta[] {
     const text = this.#decoder.decode(data, { stream: true });
     this.#received += text;
     this.#pending += text;
     if (!text.includes("\n")) return [];
-    const result = call<{ deltas: StreamDelta[]; consumed: number }>("stream_deltas", {
+    const result = call<WireDeltasResult>("stream_deltas", {
       provider: this.#provider,
       data: this.#pending,
     });
     // `consumed` counts bytes of UTF-8, not characters.
     const rest = new TextEncoder().encode(this.#pending).subarray(result.consumed);
     this.#pending = new TextDecoder("utf-8", { ignoreBOM: true }).decode(rest);
-    return result.deltas;
+    const out: StreamDelta[] = [];
+    for (const d of result.deltas) {
+      if ((d.kind === "text" || d.kind === "reasoning") && typeof d.text === "string") {
+        out.push({ kind: d.kind, text: d.text });
+      }
+    }
+    for (const td of result.tool_deltas ?? []) {
+      if (td.kind === "tool_call_start" && typeof td.id === "string" && typeof td.name === "string") {
+        out.push({ kind: "tool_call_start", id: td.id, name: td.name });
+      } else if (
+        td.kind === "tool_call_arguments" &&
+        typeof td.id === "string" &&
+        typeof td.arguments_delta === "string"
+      ) {
+        out.push({
+          kind: "tool_call_arguments",
+          id: td.id,
+          arguments_delta: td.arguments_delta,
+        });
+      }
+    }
+    return out;
   }
 
   /** Takes one event that a client library has already decoded. */

@@ -65,6 +65,7 @@ pub struct SourceVersion {
 
 /// The state of a source now.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum SourceState {
     Version(String),
     /// The source no longer exists; everything read from it is stale.
@@ -73,6 +74,7 @@ pub enum SourceState {
 
 /// What to do with stale items.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum StaleAction {
     /// Remove them. Stale units and deltas are left out and stale history parts are
     /// replaced with [`STALE_STUB`] (signed reasoning, which cannot be rewritten, is
@@ -284,6 +286,7 @@ impl Lineage {
 #[non_exhaustive]
 pub enum StaleCause {
     /// It was read from a version of a source that is not the current one.
+    #[non_exhaustive]
     SourceChanged {
         read: SourceVersion,
         now: SourceState,
@@ -778,12 +781,7 @@ impl<'a> HistoryEditor<'a> {
                         stub_args
                     };
                     part.atom = if needs_redaction {
-                        crate::ifc::project_atom(
-                            &ContentAtom::Text(String::new()),
-                            &part.id,
-                            &part.id,
-                            decision,
-                        )
+                        redacted_stale_atom(&part.id, &ContentAtom::Text(String::new()), decision)
                     } else {
                         ContentAtom::Text(String::new())
                     };
@@ -793,7 +791,7 @@ impl<'a> HistoryEditor<'a> {
             }
             let stub = ContentAtom::Text(STALE_STUB.into());
             part.atom = if needs_redaction {
-                crate::ifc::project_atom(&stub, &part.id, &part.id, decision)
+                redacted_stale_atom(&part.id, &stub, decision)
             } else {
                 stub
             };
@@ -801,6 +799,32 @@ impl<'a> HistoryEditor<'a> {
         });
         out
     }
+}
+
+fn is_opaque_handle_str(s: &str) -> bool {
+    s.len() == 34
+        && s.starts_with("h-")
+        && s.as_bytes()[2..]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
+fn redacted_stale_atom(
+    part_id: &str,
+    stub: &ContentAtom,
+    decision: crate::ifc::IfcDecision,
+) -> ContentAtom {
+    if is_opaque_handle_str(part_id) {
+        if let crate::ifc::IfcDecision::AdmitRedactedProjection { reason, .. } = decision {
+            return ContentAtom::TypedJson(json!({
+                "display_name": part_id,
+                "redacted": true,
+                "redaction_reason": reason.marker(),
+                "unit_id": part_id,
+            }));
+        }
+    }
+    crate::ifc::project_atom(stub, part_id, part_id, decision)
 }
 
 /// The longer of an ID and its opaque handle, as an upper bound for the notice reserve.

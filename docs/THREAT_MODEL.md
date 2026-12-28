@@ -20,6 +20,8 @@ pages). A fetched web page contains:
 - The web text stays readable so `search_web` can summarize it for the user.
 - Once web content enters the rendered request, `visible_label().provenance` becomes `ExternalWeb`.
 - Calling `session.authorized_tool_calls(&reply)` checks every call against `rendered_snapshot.layout` (TOCTOU-free, persisted across restarts via `SessionSnapshot::rendered_layout`).
+- Calling `session.erase(...)` scrubs `rendered_snapshot.layout` so erased plaintext never survives inside the authorization snapshot, while preserving `rendered_visible_floor` (stripped of erased key IDs and encryption scopes) so post-erasure `authorize_tool_call` remains monotonic.
+- Under `MixedToolRule::RedactContent`, content whose disclosure exceeds `ToolPermissions::max_disclosure` is **excluded** (fail-closed, no digest stub). Web-touching server tools (`WebSearch`, `UrlContext`, `RemoteMcp`) are refused when prompt content is `Confidential` or exceeds `tool_permissions.max_disclosure` / policy egress rules.
 - `send_payment` is returned in `refused` with `ToolCallRefusal::ContentAboveLimit`.
 - **Residual risk:** If the application bypasses `authorize_tool_call`, passes a stale/unrendered layout, wrongly marks a side-effecting tool as `safe`, or lets a model act on mislabelled content, the compiler cannot stop execution.
 
@@ -45,7 +47,7 @@ subject `"alice"`.
 - `L2Layout::erase` performs fixed-point transitive expansion over `content_key_ids` across **all** zones (0–5), matching both `EncryptionScope::Subjects` and `EncryptionScope::ExecutionAndSubjects`.
 - Matching Zone 0–2 required trusted units fail closed with `CompileError::InconsistentState`.
 - Matching Zone 3 facts, Zone 4 units, and Zone 5 deltas are removed and reported in `LiveErasureReport` (`removed_zone3_facts`, `removed_zone4_units`, `removed_deltas`, `tombstoned_parts`).
-- Erased `AssistantToolUse` arguments are replaced with an opaque `{"erased": true, "redacted": true}` tombstone (no unsalted SHA-256 digest or shape leakage).
+- Erased `AssistantToolUse` arguments and erased turn parts are replaced with an opaque tombstone `{"digest_sha256": sha256(part_id), "redacted": true, "redaction_reason": "irreversible_web_taint"}` (hashing the part ID, never the erased payload, with no shape leakage).
 - **Residual risk:** `ctx-ir` operates purely in-memory on layouts you pass it; callers must also erase copies stored in databases, logs, object storage, and provider retention stores.
 
 ## 4. Stored State Forgery

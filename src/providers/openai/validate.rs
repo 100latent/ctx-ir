@@ -329,6 +329,28 @@ pub(crate) fn validate(
                         ));
                     }
                 }
+                if ty == Some("mcp") {
+                    if tool_obj
+                        .get("server_label")
+                        .and_then(|v| v.as_str())
+                        .map_or(true, |s| s.trim().is_empty())
+                    {
+                        return Err(L3Error::ValidationFailed(
+                            "OpenAI Responses mcp tool requires a non-empty `server_label`".into(),
+                        ));
+                    }
+                    check_https_url(
+                        tool_obj.get("server_url").and_then(|v| v.as_str()),
+                        "OpenAI Responses mcp tool `server_url`",
+                    )?;
+                    if let Some(ra) = tool_obj.get("require_approval") {
+                        if !matches!(ra.as_str(), Some("never" | "always")) {
+                            return Err(L3Error::ValidationFailed(
+                                "OpenAI Responses mcp tool `require_approval` must be `\"never\"` or `\"always\"`".into(),
+                            ));
+                        }
+                    }
+                }
                 continue;
             }
             if ty != Some("function") {
@@ -365,6 +387,86 @@ pub(crate) fn validate(
             names.push(fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or(""));
         }
         validate_tool_names(&names, ToolNameRule::Standard, "OpenAI")?;
+    }
+    if provider == ProviderTarget::OpenAI {
+        if let Some(rf) = obj.get("response_format") {
+            let rf_obj = rf.as_object().ok_or_else(|| {
+                L3Error::ValidationFailed("OpenAI `response_format` must be a JSON object".into())
+            })?;
+            let rf_type = rf_obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if rf_type.trim().is_empty() {
+                return Err(L3Error::ValidationFailed(
+                    "OpenAI `response_format` requires a non-empty string `type`".into(),
+                ));
+            }
+            if rf_type == "json_schema" && !rf_obj.get("json_schema").is_some_and(|v| v.is_object())
+            {
+                return Err(L3Error::ValidationFailed(
+                    "OpenAI `response_format` with `type: \"json_schema\"` requires a `json_schema` object".into(),
+                ));
+            }
+        }
+    } else if let Some(text) = obj.get("text") {
+        let text_obj = text.as_object().ok_or_else(|| {
+            L3Error::ValidationFailed("OpenAI Responses `text` must be a JSON object".into())
+        })?;
+        if let Some(fmt) = text_obj.get("format") {
+            let fmt_obj = fmt.as_object().ok_or_else(|| {
+                L3Error::ValidationFailed(
+                    "OpenAI Responses `text.format` must be a JSON object".into(),
+                )
+            })?;
+            if fmt_obj
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map_or(true, |s| s.trim().is_empty())
+            {
+                return Err(L3Error::ValidationFailed(
+                    "OpenAI Responses `text.format` requires a non-empty string `type`".into(),
+                ));
+            }
+        }
+    }
+    if let Some(tc) = obj.get("tool_choice") {
+        match tc {
+            serde_json::Value::String(s) => {
+                if !matches!(s.as_str(), "auto" | "none" | "required") {
+                    return Err(L3Error::ValidationFailed(format!(
+                        "OpenAI `tool_choice` string {s:?} must be `auto`, `none`, or `required`"
+                    )));
+                }
+            }
+            serde_json::Value::Object(tc_obj) => {
+                let ty = tc_obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if ty.trim().is_empty() {
+                    return Err(L3Error::ValidationFailed(
+                        "OpenAI `tool_choice` object requires a non-empty string `type`".into(),
+                    ));
+                }
+                if ty == "function" {
+                    let name_opt = if provider == ProviderTarget::OpenAI {
+                        tc_obj
+                            .get("function")
+                            .and_then(|v| v.as_object())
+                            .and_then(|f| f.get("name"))
+                            .and_then(|v| v.as_str())
+                    } else {
+                        tc_obj.get("name").and_then(|v| v.as_str())
+                    };
+                    if name_opt.map_or(true, |s| s.trim().is_empty()) {
+                        return Err(L3Error::ValidationFailed(
+                            "OpenAI `tool_choice` function selection requires a non-empty `name`"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(L3Error::ValidationFailed(
+                    "OpenAI `tool_choice` must be a string or JSON object".into(),
+                ));
+            }
+        }
     }
     Ok(())
 }

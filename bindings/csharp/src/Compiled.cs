@@ -317,11 +317,12 @@ public static class Diagnostics
         Core.Call("calibration_permille", new() { ["estimated"] = estimated, ["actual"] = actual }).GetUInt32();
 
     /// <summary>Compiles a raw <c>L0ContextInput</c> JSON object (e.g. returned by <see cref="Layout.ForkSubagent"/>).</summary>
-    public static Compiled CompileL0(object input, uint? tokenScale = null) =>
+    public static Compiled CompileL0(object input, uint? tokenScale = null, Disclosure? disclosure = null) =>
         Compiled.From(Core.Call("compile_l0", Wire.WithoutNulls(new()
         {
             ["input"] = input,
             ["token_scale"] = tokenScale,
+            ["disclosure"] = disclosure?.ToString(),
         })));
 
     /// <summary>Authenticates a layout string using HMAC-SHA256 (HS256).</summary>

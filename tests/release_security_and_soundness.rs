@@ -204,6 +204,7 @@ fn builder_optional_in_zone_preserves_explicit_disclosure() {
         CompilePipelineError::Compile(CompileError::RequiredRefusedByPolicy {
             ref unit_id,
             reason: IfcRefusalReason::HiredDelegationConfidential,
+            ..
         }) if unit_id == "req-conf"
     ));
 }
@@ -466,11 +467,11 @@ fn stored_reasoning_replay_injection_rejected() {
     ));
 
     // Cross-provider bound state is never replayable on another target.
-    let gem_bound = TurnPartRole::AssistantReasoning {
-        origin: ProviderTarget::Gemini,
-        signature: Some("thought-sig".into()),
-        redacted: false,
-    };
+    let gem_bound = TurnPartRole::assistant_reasoning(
+        ProviderTarget::Gemini,
+        Some("thought-sig".into()),
+        false,
+    );
     let empty_text = ContentAtom::Text(String::new());
     assert!(is_replayable(
         &gem_bound,
@@ -489,21 +490,11 @@ fn stored_reasoning_replay_injection_rejected() {
     ));
 
     // Anthropic unsigned (None or Some("")) and empty redacted thinking rejected.
-    let ant_unsigned_none = TurnPartRole::AssistantReasoning {
-        origin: ProviderTarget::Anthropic,
-        signature: None,
-        redacted: false,
-    };
-    let ant_unsigned_empty = TurnPartRole::AssistantReasoning {
-        origin: ProviderTarget::Anthropic,
-        signature: Some(String::new()),
-        redacted: false,
-    };
-    let ant_redacted = TurnPartRole::AssistantReasoning {
-        origin: ProviderTarget::Anthropic,
-        signature: None,
-        redacted: true,
-    };
+    let ant_unsigned_none =
+        TurnPartRole::assistant_reasoning(ProviderTarget::Anthropic, None, false);
+    let ant_unsigned_empty =
+        TurnPartRole::assistant_reasoning(ProviderTarget::Anthropic, Some(String::new()), false);
+    let ant_redacted = TurnPartRole::assistant_reasoning(ProviderTarget::Anthropic, None, true);
     assert!(!is_replayable(
         &ant_unsigned_none,
         &ContentAtom::Text("thought".into()),
@@ -589,21 +580,13 @@ fn live_erasure_execution_and_subjects_zone3_adaptive_thinking_and_tombstone() {
                 ),
                 TurnPartNode::new(
                     "t1-call",
-                    TurnPartRole::AssistantToolUse {
-                        call_id: "call_alice".into(),
-                        tool_name: "send_note".into(),
-                        arguments: secret_args,
-                    },
+                    TurnPartRole::assistant_tool_use("call_alice", "send_note", secret_args),
                     alice_lbl.clone(),
                     ContentAtom::Text(String::new()),
                 ),
                 TurnPartNode::new(
                     "t1-res",
-                    TurnPartRole::ToolResult {
-                        call_id: "call_alice".into(),
-                        tool_name: "send_note".into(),
-                        is_error: false,
-                    },
+                    TurnPartRole::tool_result("call_alice", "send_note", false),
                     SecurityLabel::tool_output(),
                     ContentAtom::Text("ok".into()),
                 ),
@@ -620,11 +603,11 @@ fn live_erasure_execution_and_subjects_zone3_adaptive_thinking_and_tombstone() {
                 ),
                 TurnPartNode::new(
                     "t2-r",
-                    TurnPartRole::AssistantReasoning {
-                        origin: ProviderTarget::Anthropic,
-                        signature: Some("sig-adaptive".into()),
-                        redacted: false,
-                    },
+                    TurnPartRole::assistant_reasoning(
+                        ProviderTarget::Anthropic,
+                        Some("sig-adaptive".into()),
+                        false,
+                    ),
                     SecurityLabel::sender_supplied(AuthorityTier::UserInput),
                     ContentAtom::Text("reasoning after erased history".into()),
                 ),
@@ -717,11 +700,11 @@ fn live_erasure_execution_and_subjects_zone3_adaptive_thinking_and_tombstone() {
                 ),
                 TurnPartNode::new(
                     "g-bound",
-                    TurnPartRole::AssistantReasoning {
-                        origin: ProviderTarget::Gemini,
-                        signature: Some("bound-sig-alice".into()),
-                        redacted: false,
-                    },
+                    TurnPartRole::assistant_reasoning(
+                        ProviderTarget::Gemini,
+                        Some("bound-sig-alice".into()),
+                        false,
+                    ),
                     SecurityLabel::sender_supplied(AuthorityTier::UserInput),
                     ContentAtom::Text(String::new()),
                 ),
@@ -816,16 +799,42 @@ fn fork_subagent_and_tighten_policy_enforce_max_disclosure_and_tool_choice() {
         .when_mixed(MixedToolRule::RedactContent);
 
     let parent_in = ContextBuilder::new(ProviderTarget::Anthropic, "claude-sonnet-5-5")
+        .disclosure(DisclosureScope::Public)
         .system("sys", "Parent rules.")
         .tool("read_pub", "Read.", json!({"type": "object"}))
         .tool("send_ext", "Send.", json!({"type": "object"}))
-        .tool_permissions(perms)
+        .tool_permissions(perms.clone())
         .tool_choice(ToolChoice::Tool("send_ext".into()))
-        .user_with_label("Untrusted web message", SecurityLabel::external_web())
+        .user_with_label(
+            "Untrusted web message",
+            SecurityLabel::external_web().with_disclosure(DisclosureScope::Public),
+        )
         .build()
         .unwrap();
     let oracle = FramingAwareOracle::for_target(&parent_in.target_model);
     let parent_res = compile(&parent_in, &oracle).unwrap();
+
+    // Under RedactContent, Internal content exceeding send_ext's max_disclosure(Public)
+    // fails closed instead of silently passing through.
+    let blocked_in = ContextBuilder::new(ProviderTarget::Anthropic, "claude-sonnet-5-5")
+        .system("sys", "Parent rules.")
+        .tool("read_pub", "Read.", json!({"type": "object"}))
+        .tool("send_ext", "Send.", json!({"type": "object"}))
+        .tool_permissions(perms)
+        .user("Internal request")
+        .build()
+        .unwrap();
+    let blocked_err = compile(&blocked_in, &oracle).unwrap_err();
+    assert!(
+        matches!(
+            blocked_err,
+            CompilePipelineError::Compile(CompileError::RequiredRefusedByPolicy {
+                reason: IfcRefusalReason::ToolDisclosureExceeded,
+                ..
+            })
+        ),
+        "expected ToolDisclosureExceeded, got {blocked_err:?}"
+    );
 
     // Fork keeping only read_pub: max_disclosure preserved, dropped ToolChoice::Tool cleared,
     // handover unit inherits parent taint authority monotonicity (ExternalObservation).
@@ -1466,11 +1475,12 @@ fn session_snapshot_toctou_calibration_and_signed_version_checks() {
 
     let mut mismatch_val: Value = serde_json::from_str(&signed).unwrap();
     let mut inner: Value = serde_json::from_str(mismatch_val["payload"].as_str().unwrap()).unwrap();
-    inner["layout_version"] = json!(2);
+    let mismatch_version = ctx_ir::stored::LAYOUT_VERSION + 1;
+    inner["layout_version"] = json!(mismatch_version);
     mismatch_val["payload"] = Value::String(serde_json::to_string(&inner).unwrap());
     let mismatch_json = serde_json::to_string(&mismatch_val).unwrap();
     assert!(matches!(
         from_signed_json(&mismatch_json, |_, _| true),
-        Err(StoredLayoutError::UnsupportedVersion { found: Some(2), .. })
+        Err(StoredLayoutError::UnsupportedVersion { found: Some(v), .. }) if v == mismatch_version
     ));
 }

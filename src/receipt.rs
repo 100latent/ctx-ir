@@ -26,7 +26,7 @@ pub struct CompilationResult {
     /// The validated provider request. Send `artifact.wire_body`.
     pub artifact: L3WireArtifact,
     /// The layout the request was lowered from. Keep it to add the next turn with
-    /// [`crate::l2::append_delta`] without disturbing the cached prefix.
+    /// `l2::append_delta` / `Session::append` without disturbing the cached prefix.
     pub layout: L2Layout,
     /// What was compiled and why.
     pub receipt: CompilationReceipt,
@@ -325,6 +325,7 @@ pub enum CacheBreak {
     /// A prefix zone's content changed.
     Zone(LayoutZone),
     /// History entry `index` (0-based, turns and deltas together) differs or was removed.
+    #[non_exhaustive]
     History { index: usize },
 }
 

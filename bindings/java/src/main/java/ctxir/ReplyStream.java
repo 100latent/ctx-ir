@@ -17,13 +17,21 @@ import java.util.Map;
  * {@link ContextBuilder#extraParams}.
  */
 public final class ReplyStream {
-    /** Text to show while a reply is still arriving. */
-    public record Delta(Kind kind, String text) {
+    /** Text or tool call delta to show while a reply is still arriving. */
+    public record Delta(Kind kind, String text, String id, String name) {
         public enum Kind {
             /** Part of the answer. */
             TEXT,
             /** Part of the readable reasoning. */
-            REASONING
+            REASONING,
+            /** Start of a tool call. {@code id} and {@code name} are set; {@code text} is empty. */
+            TOOL_CALL_START,
+            /** Incremental JSON arguments for a tool call. {@code id} and {@code text} are set. */
+            TOOL_CALL_ARGUMENTS
+        }
+
+        public Delta(Kind kind, String text) {
+            this(kind, text, null, null);
         }
     }
 
@@ -76,9 +84,50 @@ public final class ReplyStream {
         }
         pending = Arrays.copyOfRange(pending, rawConsumed, pending.length);
         List<Delta> deltas = new ArrayList<>();
-        for (JsonNode delta : result.get("deltas")) {
-            boolean text = delta.get("kind").textValue().equals("text");
-            deltas.add(new Delta(text ? Delta.Kind.TEXT : Delta.Kind.REASONING, delta.get("text").textValue()));
+        JsonNode rawDeltas = result.get("deltas");
+        if (rawDeltas != null && rawDeltas.isArray()) {
+            for (JsonNode delta : rawDeltas) {
+                JsonNode kindNode = delta.get("kind");
+                JsonNode textNode = delta.get("text");
+                if (kindNode == null || textNode == null || !kindNode.isTextual() || !textNode.isTextual()) {
+                    continue;
+                }
+                String kind = kindNode.textValue();
+                if ("text".equals(kind)) {
+                    deltas.add(new Delta(Delta.Kind.TEXT, textNode.textValue()));
+                } else if ("reasoning".equals(kind)) {
+                    deltas.add(new Delta(Delta.Kind.REASONING, textNode.textValue()));
+                }
+                // Unknown future delta kinds are ignored safely.
+            }
+        }
+        JsonNode toolDeltas = result.get("tool_deltas");
+        if (toolDeltas != null && toolDeltas.isArray()) {
+            for (JsonNode delta : toolDeltas) {
+                JsonNode kindNode = delta.get("kind");
+                if (kindNode == null || !kindNode.isTextual()) {
+                    continue;
+                }
+                String kind = kindNode.textValue();
+                if ("tool_call_start".equals(kind)) {
+                    JsonNode idNode = delta.get("id");
+                    JsonNode nameNode = delta.get("name");
+                    deltas.add(new Delta(
+                            Delta.Kind.TOOL_CALL_START,
+                            "",
+                            idNode != null && idNode.isTextual() ? idNode.textValue() : null,
+                            nameNode != null && nameNode.isTextual() ? nameNode.textValue() : null));
+                } else if ("tool_call_arguments".equals(kind)) {
+                    JsonNode idNode = delta.get("id");
+                    JsonNode argsNode = delta.get("arguments_delta");
+                    deltas.add(new Delta(
+                            Delta.Kind.TOOL_CALL_ARGUMENTS,
+                            argsNode != null && argsNode.isTextual() ? argsNode.textValue() : "",
+                            idNode != null && idNode.isTextual() ? idNode.textValue() : null,
+                            null));
+                }
+                // Unknown future tool delta kinds are ignored safely.
+            }
         }
         return deltas;
     }

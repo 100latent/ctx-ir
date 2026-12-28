@@ -299,12 +299,22 @@ class CtxIrTest {
             for (int i = 0; i < bytes.length; i += size) {
                 deltas.addAll(stream.push(Arrays.copyOfRange(bytes, i, Math.min(bytes.length, i + size))));
             }
+            String expectedArgsId = size == bytes.length ? "c1" : "";
             assertEquals(
                     List.of(
                             new ReplyStream.Delta(ReplyStream.Delta.Kind.REASONING, "Hm."),
                             new ReplyStream.Delta(ReplyStream.Delta.Kind.TEXT, "Let me "),
-                            new ReplyStream.Delta(ReplyStream.Delta.Kind.TEXT, "look 📦")),
+                            new ReplyStream.Delta(ReplyStream.Delta.Kind.TEXT, "look 📦"),
+                            new ReplyStream.Delta(ReplyStream.Delta.Kind.TOOL_CALL_START, "", "c1", "lookup"),
+                            new ReplyStream.Delta(
+                                    ReplyStream.Delta.Kind.TOOL_CALL_ARGUMENTS,
+                                    "{\"id\": \"7\", \"n\": 9007199254740993}",
+                                    expectedArgsId,
+                                    null)),
                     deltas);
+            assertEquals("c1", deltas.get(3).id());
+            assertEquals("lookup", deltas.get(3).name());
+            assertEquals(expectedArgsId, deltas.get(4).id());
             assertEquals(whole, stream.finish());
         }
         ReplyStream cut = layout.streamReply();
@@ -422,9 +432,12 @@ class CtxIrTest {
                         List.of(new Layout.Delta("alice-delta", "ALICE_SECRET", aliceLabel)));
         Layout.EraseResult erasedKey = withSecrets.layout().erase(List.of("k-alice"), List.of());
         assertEquals("alice-delta", erasedKey.report().get("removed_deltas").get(0).textValue());
+        assertFalse(erasedKey.layout().json().contains("ALICE_SECRET"));
+        assertFalse(erasedKey.layout().json().contains("k-alice"));
         assertFalse(erasedKey.layout().lower().body().contains("ALICE_SECRET"));
         Layout.EraseResult erasedSubj = erasedKey.layout().erase(List.of(), List.of("bob"));
         assertTrue(erasedSubj.report().get("tombstoned_parts").size() > 0);
+        assertFalse(erasedSubj.layout().json().contains("BOB_SECRET"));
         assertFalse(erasedSubj.layout().lower().body().contains("BOB_SECRET"));
 
         Compiled gem = new ContextBuilder(Provider.GEMINI, "gemini-4-neon")
@@ -442,5 +455,61 @@ class CtxIrTest {
                         Map.of())
                 .compile();
         assertTrue(resp.body().contains("hi"));
+    }
+
+    @Test
+    void appendReplyAndCompactAcceptNullCollections() throws Exception {
+        Layout layout = agent().compile().layout();
+        Reply reply = layout.parseReply(testData("anthropic_reply.json"));
+        ToolOutput output = new ToolOutput("c1", Map.of("status", "shipped"), null, false, null);
+        Compiled second = layout.appendReply(reply, List.of(output), null, null, null);
+        Reply answer = second.layout().parseReply(ANSWER);
+        Compiled third = second.layout().appendReply(answer, null, new Turn().user("Thanks"), null, null);
+        assertTrue(third.body().contains("ANSWER") && third.body().contains("Thanks"));
+        Compiled compacted = third.layout().compact(1, "s-null", "Summary.", null, null);
+        assertTrue(compacted.body().contains("Summary."));
+    }
+
+    @Test
+    void contextSpecFieldsLowerToProviderBodies() throws Exception {
+        Compiled resp = new ContextBuilder(Provider.OPENAI_RESPONSES, "gpt-6.2-sol")
+                .system("sys", "Be concise.")
+                .includeEncryptedReasoning(true)
+                .reasoningSummary("Concise")
+                .tool("plain", "Plain tool.", Map.of("type", "object"))
+                .capabilities(Map.ofEntries(
+                        Map.entry("provider", "OpenAiResponses"),
+                        Map.entry("max_cache_breakpoints", 0),
+                        Map.entry("reserved_tail_breakpoints", 0),
+                        Map.entry("cache_lookback_blocks", 0),
+                        Map.entry("min_cacheable_tokens", 1024),
+                        Map.entry("cache_key_param", true),
+                        Map.entry("replays_reasoning", true),
+                        Map.entry("thinking", "Effort"),
+                        Map.entry("effort_levels", List.of("Low", "Medium", "High")),
+                        Map.entry("can_disable_reasoning", false),
+                        Map.entry("use_max_tokens_field", false),
+                        Map.entry("omit_false_tool_strict", true),
+                        Map.entry("omit_model_field", false)))
+                .user("Hello")
+                .compile();
+        JsonNode respBody = JSON.readTree(resp.body());
+        assertEquals("reasoning.encrypted_content", respBody.at("/include/0").textValue());
+        assertEquals("concise", respBody.at("/reasoning/summary").textValue());
+        assertTrue(respBody.at("/tools/0/strict").isMissingNode());
+
+        Image png = Image.ofBytes("image/png", Base64.getDecoder().decode(PNG_1X1));
+        Compiled gem = new ContextBuilder(Provider.GEMINI, "gemini-4-neon")
+                .system("sys", "Be concise.")
+                .includeThoughts(true)
+                .multimodalToolResponses(true)
+                .tool("screenshot", "Capture.", Map.of("type", "object", "properties", Map.of()))
+                .user("Snap")
+                .toolCall("call_1", "screenshot", Map.of())
+                .toolResult("call_1", "screenshot", png)
+                .compile();
+        JsonNode gemBody = JSON.readTree(gem.body());
+        assertTrue(gemBody.at("/generationConfig/thinkingConfig/includeThoughts").booleanValue());
+        assertTrue(gemBody.at("/contents").findPath("functionResponse").at("/parts/0/inlineData").isObject());
     }
 }

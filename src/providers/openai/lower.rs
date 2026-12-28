@@ -952,10 +952,14 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
                     server_label,
                     server_url,
                     allowed_tools,
+                    require_approval,
                 } => {
                     let mut m = serde_json::Map::new();
                     if !allowed_tools.is_empty() {
                         m.insert("allowed_tools".into(), serde_json::json!(allowed_tools));
+                    }
+                    if let Some(ra) = require_approval {
+                        m.insert("require_approval".into(), serde_json::json!(ra));
                     }
                     m.insert("server_label".into(), serde_json::json!(server_label));
                     m.insert("server_url".into(), serde_json::json!(server_url));

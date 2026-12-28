@@ -9,9 +9,7 @@ use ctx_ir::l0::*;
 use ctx_ir::l1::{CompileError, FramingAwareOracle};
 use ctx_ir::l2::{append_delta, compact_turns, FactSegmentInput, L2Layout, TailDeltaInput};
 use ctx_ir::l3::{compile_l2_to_l3_checked, L3Error};
-use ctx_ir::lineage::{
-    Lineage, SourceState, SourceVersion, StaleAction, StaleCause, STALE_NOTICE_ID, STALE_STUB,
-};
+use ctx_ir::lineage::{Lineage, SourceState, StaleAction, StaleCause, STALE_NOTICE_ID, STALE_STUB};
 use ctx_ir::permissions::ToolPermissions;
 use ctx_ir::receipt::{explain_cache, CacheFingerprint, CompilationResult};
 use ctx_ir::session::Session;
@@ -114,16 +112,14 @@ fn stale_fact_and_what_was_derived_from_it_are_dropped() {
             dropped[0].causes,
             [StaleCause::DerivedFrom("price".to_string())]
         );
-        assert_eq!(
-            dropped[1].causes,
+        assert!(matches!(
+            dropped[1].causes.as_slice(),
             [StaleCause::SourceChanged {
-                read: SourceVersion {
-                    source: "db/prices".into(),
-                    version: "v1".into()
-                },
-                now: SourceState::Version("v2".into()),
-            }]
-        );
+                read,
+                now: SourceState::Version(v),
+                ..
+            }] if read.source == "db/prices" && read.version == "v1" && v == "v2"
+        ));
     }
 }
 
@@ -149,11 +145,11 @@ fn stale_reasoning_is_removed_not_rewritten() {
                 vec![
                     TurnPartNode::new(
                         "think",
-                        TurnPartRole::AssistantReasoning {
-                            origin: ProviderTarget::Anthropic,
-                            signature: Some("sig".into()),
-                            redacted: false,
-                        },
+                        TurnPartRole::assistant_reasoning(
+                            ProviderTarget::Anthropic,
+                            Some("sig".into()),
+                            false,
+                        ),
                         SecurityLabel::sender_supplied(AuthorityTier::UserInput),
                         "OLD-THOUGHT",
                     ),
@@ -179,24 +175,20 @@ fn stale_instructions_fail_the_compile_unless_flagged() {
         .read("sys", "prompt.md", "1")
         .current("prompt.md", "2");
     let b = || builder(ProviderTarget::Anthropic).user("Hi");
-    assert_eq!(
+    assert!(matches!(
         try_run(b().lineage(l.clone())).unwrap_err(),
-        CompilePipelineError::Compile(CompileError::StaleRequired {
-            unit_id: "sys".into()
-        })
-    );
+        CompilePipelineError::Compile(CompileError::StaleRequired { ref unit_id, .. }) if unit_id == "sys"
+    ));
     let flagged = run(b().lineage(l.on_stale(StaleAction::Flag)));
     assert!(text(&flagged).contains("Be precise.") && has_notice(&flagged.layout));
 
     // The same rule holds for a source that changes later.
     let (o, layout) = (oracle(), run(b()).layout);
     let update = Lineage::new().invalidate("sys");
-    assert_eq!(
+    assert!(matches!(
         layout.refresh_sources(&update, &o).unwrap_err(),
-        CompileError::StaleRequired {
-            unit_id: "sys".into()
-        }
-    );
+        CompileError::StaleRequired { ref unit_id, .. } if unit_id == "sys"
+    ));
 }
 
 #[test]
@@ -210,17 +202,14 @@ fn required_safety_constraint_is_never_dropped() {
     unit.verifiable_claim = true;
     let b = builder(ProviderTarget::OpenAI).unit(unit).user("Hi");
     let update = Lineage::new().invalidate("limit");
-    let expected = CompileError::StaleRequired {
-        unit_id: "limit".into(),
-    };
-    assert_eq!(
+    assert!(matches!(
         run(b.clone()).layout.refresh_sources(&update, &oracle()),
-        Err(expected.clone())
-    );
-    assert_eq!(
+        Err(CompileError::StaleRequired { ref unit_id, .. }) if unit_id == "limit"
+    ));
+    assert!(matches!(
         try_run(b.lineage(update)).unwrap_err(),
-        CompilePipelineError::Compile(expected)
-    );
+        CompilePipelineError::Compile(CompileError::StaleRequired { ref unit_id, .. }) if unit_id == "limit"
+    ));
 }
 
 #[test]
@@ -673,11 +662,7 @@ fn thinking_loop(model: &str) -> ContextBuilder {
     let think = |id: &str, text: &str| {
         TurnPartNode::new(
             id,
-            TurnPartRole::AssistantReasoning {
-                origin: ProviderTarget::Anthropic,
-                signature: Some("sig".into()),
-                redacted: false,
-            },
+            TurnPartRole::assistant_reasoning(ProviderTarget::Anthropic, Some("sig".into()), false),
             SecurityLabel::sender_supplied(AuthorityTier::UserInput),
             text,
         )

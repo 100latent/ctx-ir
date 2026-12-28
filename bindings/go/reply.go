@@ -159,11 +159,58 @@ func (l Layout) AppendReply(turn ReplyTurn) (*Compiled, error) {
 	})
 }
 
-// StreamDelta is text to show while a reply is still arriving.
+// StreamDelta is an incremental event emitted while a reply is still arriving.
 type StreamDelta struct {
-	// Kind is "text" or "reasoning".
+	// Kind is "text", "reasoning", "tool_call_start", or "tool_call_arguments".
 	Kind string `json:"kind"`
-	Text string `json:"text"`
+	// Text is populated for "text" and "reasoning" deltas.
+	Text string `json:"text,omitempty"`
+	// ID is populated for "tool_call_start" and "tool_call_arguments" deltas.
+	// On providers whose delta events omit the call ID (such as Anthropic
+	// input_json_delta), ID is populated when content_block_start arrives in the
+	// same Push call and may be empty if split across separate Push calls.
+	ID string `json:"id,omitempty"`
+	// Name is populated for "tool_call_start" deltas.
+	Name string `json:"name,omitempty"`
+	// ArgumentsDelta is populated for "tool_call_arguments" deltas.
+	ArgumentsDelta string `json:"arguments_delta,omitempty"`
+}
+
+func decodeToolDeltas(raw []json.RawMessage) ([]StreamDelta, error) {
+	var out []StreamDelta
+	for _, item := range raw {
+		var header struct {
+			Kind string `json:"kind"`
+		}
+		if err := json.Unmarshal(item, &header); err != nil {
+			return nil, err
+		}
+		switch header.Kind {
+		case "tool_call_start":
+			var start struct {
+				Kind string `json:"kind"`
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			}
+			if err := json.Unmarshal(item, &start); err != nil {
+				return nil, err
+			}
+			out = append(out, StreamDelta{Kind: start.Kind, ID: start.ID, Name: start.Name})
+		case "tool_call_arguments":
+			var args struct {
+				Kind           string `json:"kind"`
+				ID             string `json:"id"`
+				ArgumentsDelta string `json:"arguments_delta"`
+			}
+			if err := json.Unmarshal(item, &args); err != nil {
+				return nil, err
+			}
+			out = append(out, StreamDelta{Kind: args.Kind, ID: args.ID, ArgumentsDelta: args.ArgumentsDelta})
+		default:
+			// Ignore unknown future tool delta kinds safely.
+		}
+	}
+	return out, nil
 }
 
 // ReplyStream reads a server-sent event stream. Use it from one goroutine at a time.
@@ -195,8 +242,9 @@ func (s *ReplyStream) Push(data []byte) ([]StreamDelta, error) {
 	raw := s.received[s.read:end]
 	lines := strings.ToValidUTF8(string(raw), "\uFFFD")
 	var r struct {
-		Deltas   []StreamDelta `json:"deltas"`
-		Consumed int           `json:"consumed"`
+		Deltas     []StreamDelta     `json:"deltas"`
+		ToolDeltas []json.RawMessage `json:"tool_deltas"`
+		Consumed   int               `json:"consumed"`
 	}
 	err := call("stream_deltas", map[string]any{
 		"provider": s.provider, "data": lines,
@@ -218,7 +266,14 @@ func (s *ReplyStream) Push(data []byte) ([]StreamDelta, error) {
 		}
 		s.read += idx
 	}
-	return r.Deltas, err
+	if err != nil {
+		return r.Deltas, err
+	}
+	toolDeltas, err := decodeToolDeltas(r.ToolDeltas)
+	if err != nil {
+		return r.Deltas, err
+	}
+	return append(r.Deltas, toolDeltas...), nil
 }
 
 // PushEvent takes one event's JSON that a client library has already taken out of the stream.

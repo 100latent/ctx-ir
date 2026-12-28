@@ -311,11 +311,25 @@ test("a stream gives the same reply, however it is cut", () => {
     const stream = layout.streamReply();
     const deltas = [];
     for (let i = 0; i < bytes.length; i += size) deltas.push(...stream.push(bytes.subarray(i, i + size)));
-    assert.deepEqual(deltas, [
-      { kind: "reasoning", text: "Hm." },
-      { kind: "text", text: "Let me " },
-      { kind: "text", text: "look 📦" },
-    ]);
+    assert.deepEqual(
+      deltas.filter((d) => d.kind === "text" || d.kind === "reasoning"),
+      [
+        { kind: "reasoning", text: "Hm." },
+        { kind: "text", text: "Let me " },
+        { kind: "text", text: "look 📦" },
+      ],
+    );
+    assert.deepEqual(
+      deltas.filter((d) => d.kind === "tool_call_start"),
+      [{ kind: "tool_call_start", id: "c1", name: "lookup" }],
+    );
+    assert.equal(
+      deltas
+        .filter((d) => d.kind === "tool_call_arguments")
+        .map((d) => d.arguments_delta)
+        .join(""),
+      '{"id": "7"}',
+    );
     assert.equal(stream.finish().toJson(), whole);
   }
   const cut = layout.streamReply();
@@ -516,8 +530,25 @@ test("maxDisclosure refuses authorizeToolCall with detail and rejects missing to
     (e) => e instanceof CtxIrError && e.kind === "request",
   );
 
+  assert.throws(
+    () =>
+      new ContextBuilder("Anthropic", "claude-sonnet-5-5", {
+        toolPermissions: { publish: "safe" },
+        maxDisclosure: { publish: "Public" },
+      })
+        .system("sys", "Be concise.")
+        .tool("publish", "Publish text.", { type: "object" })
+        .user("internal note")
+        .compile(),
+    (e) =>
+      e instanceof CtxIrError &&
+      e.kind === "policy" &&
+      e.message.includes("ToolDisclosureExceeded"),
+  );
+
   const { layout } = new ContextBuilder("Anthropic", "claude-sonnet-5-5", {
     toolPermissions: { publish: "safe" },
+    mixedToolRule: "RefuseCalls",
     maxDisclosure: { publish: "Public" },
   })
     .system("sys", "Be concise.")
@@ -632,6 +663,120 @@ test("ReplyStream.push handles invalid UTF-8 byte 0xFF before event boundary", (
     { kind: "reasoning", text: "Hm." },
     { kind: "text", text: "Let me " },
     { kind: "text", text: "look 📦" },
+    { kind: "tool_call_start", id: "c1", name: "lookup" },
+    { kind: "tool_call_arguments", id: "c1", arguments_delta: '{"id": "7"}' },
   ]);
   assert.equal(stream.finish().toJson(), layout.parseReply(body).toJson());
+});
+
+test("B1: erase returns a layout string with zero erased plaintext or key ID", () => {
+  const first = agent().compile();
+  const appended = first.layout.append(undefined, {
+    deltas: [
+      {
+        id: "d-b1",
+        content: "B1_ERASED_PLAINTEXT_SECRET",
+        label: {
+          authority: "UserInput",
+          provenance: "SenderSupplied",
+          content_key_ids: ["b1-key-99"],
+        },
+      },
+      { id: "d-keep", content: "B1_KEEP_THIS", label: "app_state" },
+    ],
+  });
+  assert.ok(appended.layout.toJson().includes("B1_ERASED_PLAINTEXT_SECRET"));
+  assert.ok(appended.layout.toJson().includes("b1-key-99"));
+
+  const erased = appended.layout.erase({ keyIds: ["b1-key-99"] });
+  const erasedJson = erased.layout.toJson();
+  assert.equal(typeof erasedJson, "string");
+  assert.ok(!erasedJson.includes("B1_ERASED_PLAINTEXT_SECRET"));
+  assert.ok(!erasedJson.includes("b1-key-99"));
+  assert.ok(erasedJson.includes("B1_KEEP_THIS"));
+  assert.ok((erased.report["erased_keys"] as string[]).includes("b1-key-99"));
+  assert.ok(!erased.layout.lower().body.includes("B1_ERASED_PLAINTEXT_SECRET"));
+  assert.ok(erased.layout.lower().body.includes("B1_KEEP_THIS"));
+});
+
+test("ReplyStream.push returns tool_call_start and tool_call_arguments", () => {
+  const layout = agent().compile().layout;
+  const stream = layout.streamReply();
+  const deltas = stream.push(sse(events));
+  assert.deepEqual(deltas, [
+    { kind: "reasoning", text: "Hm." },
+    { kind: "text", text: "Let me " },
+    { kind: "text", text: "look 📦" },
+    { kind: "tool_call_start", id: "c1", name: "lookup" },
+    { kind: "tool_call_arguments", id: "c1", arguments_delta: '{"id": "7"}' },
+  ]);
+  assert.equal(stream.finish().toJson(), layout.parseReply(body).toJson());
+});
+
+test("ContextSpec fields lower to provider wire requests", () => {
+  const responses = new ContextBuilder("OpenAiResponses", "gpt-6.2-sol", {
+    includeEncryptedReasoning: true,
+    reasoningSummary: "Concise",
+  })
+    .system("sys", "Be concise.")
+    .user("Think briefly.")
+    .compile();
+  const responsesBody = JSON.parse(responses.body) as {
+    include?: string[];
+    reasoning?: { summary?: string };
+  };
+  assert.deepEqual(responsesBody.include, ["reasoning.encrypted_content"]);
+  assert.equal(responsesBody.reasoning?.summary, "concise");
+
+  const pixel = Image.fromBytes(Buffer.from(png, "base64"), "image/png");
+  const buildGemini = (multimodalToolResponses: boolean) =>
+    new ContextBuilder("Gemini", "gemini-4-neon", {
+      includeThoughts: true,
+      multimodalToolResponses,
+    })
+      .system("sys", "Be concise.")
+      .tool("screenshot", "Capture the screen.", { type: "object", properties: {} })
+      .user("Show it.")
+      .toolCall("call_1", "screenshot", {})
+      .toolResult("call_1", "screenshot", pixel)
+      .compile();
+  const gemTextOnly = JSON.parse(buildGemini(false).body) as {
+    generationConfig: { thinkingConfig?: { includeThoughts?: boolean } };
+    contents: { parts: { functionResponse?: { parts?: unknown[] } }[] }[];
+  };
+  const gemMultimodal = JSON.parse(buildGemini(true).body) as {
+    generationConfig: { thinkingConfig?: { includeThoughts?: boolean } };
+    contents: { parts: { functionResponse?: { parts?: unknown[] } }[] }[];
+  };
+  assert.equal(gemMultimodal.generationConfig.thinkingConfig?.includeThoughts, true);
+  assert.equal(
+    gemTextOnly.contents.flatMap((c) => c.parts).find((p) => p.functionResponse)?.functionResponse
+      ?.parts,
+    undefined,
+  );
+  const multimodalParts = gemMultimodal.contents
+    .flatMap((c) => c.parts)
+    .find((p) => p.functionResponse)?.functionResponse?.parts;
+  assert.ok(Array.isArray(multimodalParts) && multimodalParts.length > 0);
+
+  const caps = new ContextBuilder("Anthropic", "claude-sonnet-5-5", {
+    capabilities: {
+      provider: "Anthropic",
+      max_cache_breakpoints: 4,
+      reserved_tail_breakpoints: 1,
+      cache_lookback_blocks: 20,
+      min_cacheable_tokens: 1024,
+      cache_key_param: false,
+      replays_reasoning: true,
+      thinking: "Adaptive",
+      omit_model_field: true,
+      anthropic_version_body: "bedrock-2023-05-31",
+    },
+  })
+    .system("sys", "Be concise.")
+    .user("Hi")
+    .compile();
+  const capsBody = JSON.parse(caps.body) as Record<string, unknown>;
+  assert.equal("model" in capsBody, false);
+  assert.equal(capsBody["anthropic_version"], "bedrock-2023-05-31");
 });

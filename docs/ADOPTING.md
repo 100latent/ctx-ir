@@ -150,8 +150,7 @@ This does not protect against:
 - wrong labels, such as a model reply left at the builder's default label;
 - a tool wrongly marked safe. The limits cover what may influence a call, not what the
   call sends out: a "safe" fetch can still leak private data in its URL;
-- tools the provider runs itself (for example ones enabled with `extra_param`), which run
-  before you see a response;
+- tools the provider runs itself (use `ServerTool` so `ctx-ir` validates egress and taints replies when external web or remote MCP content is reachable), which run before you see a response;
 - web text misleading a person who reads the answer;
 - the little a redacted stub keeps: digests, sizes, field counts and listed tool names.
 
@@ -166,10 +165,11 @@ This does not protect against:
 
 A new group starts at each user message with text; tool results join the group of the
 call they answer. Anthropic `thinking` and `redacted_thinking` blocks, OpenAI Responses
-reasoning items, and Gemini thought signatures become reasoning parts. Mixed text+image
-tool results and unmodeled server-tool items are refused with
-`ImportError::UnsupportedContent` rather than silently dropped. Images keep their data or
-URL and are re-sent as the target provider's native image block.
+reasoning items, and Gemini thought signatures become reasoning parts. Supported image,
+PDF, and audio blocks are kept as validated `ContentAtom::MediaRef` atoms; other
+unmodeled items are refused with `ImportError::UnsupportedContent` rather than silently
+dropped. Images keep their data or URL and are re-sent as the target provider's native
+image block.
 
 ## Images, PDFs, and audio
 
@@ -181,9 +181,10 @@ user_audio}` (all honor `.disclosure(...)`), or pass it to `retrieved`, `memory`
 gets its own image block; Chat Completions tool messages and Gemini function responses
 take text only, so an image returned by a tool reaches those two as its descriptor — on
 Gemini 3 and later, enable `ContextBuilder::multimodal_tool_responses(true)` to send
-images inside function responses natively. `MediaSource::Base64WithOptions` and
-`MediaSource::UrlWithOptions` carry optional `ImageDetail` (`Auto`, `Low`, `High`) and
-PDF `page_count` metadata.
+images inside function responses natively. `MediaSource::Base64` and
+`MediaSource::Url` carry optional `ImageDetail` (`Auto`, `Low`, `High`) and PDF
+`page_count` metadata (constructed with `MediaSource::base64` / `url` and
+`with_detail` / `with_page_count`).
 
 PDFs and audio clips are attached with `ContentAtom::pdf_bytes(bytes, page_count)` and
 `ContentAtom::audio_bytes(mime, bytes)` (`audio/mpeg`, `audio/wav`, `audio/ogg`,
@@ -604,9 +605,9 @@ and load it with `stored::from_json`, then resume with `Session::from_layout`. T
 the full session state (last cache fingerprint, usage `Calibration`, and `l0_digest`), use
 `stored::to_session_json(&session.snapshot())`, `stored::from_session_json`, and
 `Session::from_snapshot` (`SessionSnapshot`). When you need authentication across an
-untrusted storage boundary, wrap the layout with `stored::to_signed_json` and verify it
-before loading with `stored::from_signed_json` (supplying your own sign/verify callbacks,
-since ctx-ir does no I/O).
+untrusted storage boundary, wrap the layout or session with `stored::to_hmac_signed_json` /
+`stored::to_hmac_signed_session_json` (or callback-verified `stored::to_signed_json`) and
+verify it before loading with the matching `from_*signed*_json` helper.
 
 The stored form carries a version. A release reads the older versions it still supports,
 and returns `StoredLayoutError::UnsupportedVersion` for any other: compile the context

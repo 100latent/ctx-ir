@@ -156,7 +156,7 @@ pub(crate) struct StructuredOutputDto {
     #[serde(default)]
     description: Option<String>,
     schema: Value,
-    #[serde(default)]
+    #[serde(default = "enabled")]
     strict: bool,
 }
 
@@ -853,13 +853,7 @@ impl ContextSpec {
                     "mixed_tool_rule does nothing without tool_permissions",
                 ))
             }
-            (None, None) => {
-                if self.max_disclosure.is_some() {
-                    return Err(BindingError::request(
-                        "max_disclosure requires tool_permissions",
-                    ));
-                }
-            }
+            (None, None) => {}
         }
         if let Some(profile) = self.context_profile {
             b = b.context_profile(match profile.as_str() {

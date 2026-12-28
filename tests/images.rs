@@ -264,14 +264,14 @@ fn image_bytes_must_match_their_descriptor() {
         unreachable!()
     };
     // Wrong digest.
-    let forged = ContentAtom::MediaRef {
-        mime_type: mime_type.clone(),
-        digest_sha256: "ab".repeat(32),
+    let forged = ContentAtom::media_ref(
+        mime_type.clone(),
+        "ab".repeat(32),
         byte_len,
         image_dims,
         media_tokens_estimate,
-        source: source.clone(),
-    };
+        source.clone(),
+    );
     let err = base(ProviderTarget::Anthropic)
         .user("x")
         .user_image(forged)
@@ -290,7 +290,7 @@ fn image_bytes_must_match_their_descriptor() {
     assert!(ContentAtom::image_base64("image/png", &PNG_1X1[..PNG_1X1.len() - 2]).is_err());
     assert!(matches!(
         source,
-        Some(MediaSource::Base64 { ref data }) if data == PNG_1X1
+        Some(MediaSource::Base64 { ref data, .. }) if data == PNG_1X1
     ));
 }
 
@@ -366,14 +366,8 @@ fn a_low_caller_estimate_is_raised_to_the_pixel_floor() {
     else {
         unreachable!()
     };
-    let lowballed = ContentAtom::MediaRef {
-        mime_type,
-        digest_sha256,
-        byte_len,
-        image_dims,
-        media_tokens_estimate: 1,
-        source,
-    };
+    let lowballed =
+        ContentAtom::media_ref(mime_type, digest_sha256, byte_len, image_dims, 1, source);
     assert_eq!(billed_media_tokens(&lowballed), 2_691);
     // A URL of unknown size is budgeted at the ceiling.
     let url = ContentAtom::image_url("https://example.com/a.png", None, None).unwrap();

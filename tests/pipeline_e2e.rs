@@ -67,13 +67,13 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
             {
                 let mut unit = SourceUnit::new(
                     "org-policy",
-                    SecurityLabel {
-                        authority: AuthorityTier::OrgPolicy,
-                        disclosure: DisclosureScope::Public,
-                        provenance: ProvenanceOrigin::TrustedDeterministic,
-                        content_key_ids: vec![],
-                        encryption_scope: EncryptionScope::Tenant,
-                    },
+                    SecurityLabel::new(
+                        AuthorityTier::OrgPolicy,
+                        DisclosureScope::Public,
+                        ProvenanceOrigin::TrustedDeterministic,
+                        vec![],
+                        EncryptionScope::Tenant,
+                    ),
                     Retention::Required(RequiredReason::OrgPolicy),
                     "Verify invoice totals before disbursement.",
                 );
@@ -84,13 +84,13 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
             {
                 let mut unit = SourceUnit::new(
                     "role-auditor",
-                    SecurityLabel {
-                        authority: AuthorityTier::RolePlaybook,
-                        disclosure: DisclosureScope::Public,
-                        provenance: ProvenanceOrigin::TrustedDeterministic,
-                        content_key_ids: vec![],
-                        encryption_scope: EncryptionScope::Tenant,
-                    },
+                    SecurityLabel::new(
+                        AuthorityTier::RolePlaybook,
+                        DisclosureScope::Public,
+                        ProvenanceOrigin::TrustedDeterministic,
+                        vec![],
+                        EncryptionScope::Tenant,
+                    ),
                     Retention::Required(RequiredReason::SystemLayer),
                     "Check all disputed facts carefully.",
                 );
@@ -101,13 +101,13 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
             {
                 let mut unit = SourceUnit::new(
                     "disputed-claim",
-                    SecurityLabel {
-                        authority: AuthorityTier::AuthoritativeFact,
-                        disclosure: DisclosureScope::Internal,
-                        provenance: ProvenanceOrigin::TrustedDeterministic,
-                        content_key_ids: vec!["key-fin-44".into()],
-                        encryption_scope: EncryptionScope::Tenant,
-                    },
+                    SecurityLabel::new(
+                        AuthorityTier::AuthoritativeFact,
+                        DisclosureScope::Internal,
+                        ProvenanceOrigin::TrustedDeterministic,
+                        vec!["key-fin-44".into()],
+                        EncryptionScope::Tenant,
+                    ),
                     Retention::Required(RequiredReason::DisputedFact),
                     ContentAtom::Fact({
                         let mut fact = FactBlock::new(
@@ -127,13 +127,13 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
             {
                 let mut unit = SourceUnit::new(
                     "web-capture",
-                    SecurityLabel {
-                        authority: AuthorityTier::ExternalObservation,
-                        disclosure: DisclosureScope::Internal,
-                        provenance: ProvenanceOrigin::ExternalWeb,
-                        content_key_ids: vec!["key-web-1".into()],
-                        encryption_scope: EncryptionScope::Execution,
-                    },
+                    SecurityLabel::new(
+                        AuthorityTier::ExternalObservation,
+                        DisclosureScope::Internal,
+                        ProvenanceOrigin::ExternalWeb,
+                        vec!["key-web-1".into()],
+                        EncryptionScope::Execution,
+                    ),
                     Retention::Optional {
                         tier: PriorityTier::P1High,
                         score_bp: 750,
@@ -149,13 +149,13 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
             {
                 let mut unit = SourceUnit::new(
                     "web-json",
-                    SecurityLabel {
-                        authority: AuthorityTier::ExternalObservation,
-                        disclosure: DisclosureScope::Internal,
-                        provenance: ProvenanceOrigin::ExternalWeb,
-                        content_key_ids: vec!["key-web-json".into()],
-                        encryption_scope: EncryptionScope::Execution,
-                    },
+                    SecurityLabel::new(
+                        AuthorityTier::ExternalObservation,
+                        DisclosureScope::Internal,
+                        ProvenanceOrigin::ExternalWeb,
+                        vec!["key-web-json".into()],
+                        EncryptionScope::Execution,
+                    ),
                     Retention::Optional {
                         tier: PriorityTier::P1High,
                         score_bp: 720,
@@ -172,26 +172,26 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
             {
                 let mut unit = SourceUnit::new(
                     "web-screenshot",
-                    SecurityLabel {
-                        authority: AuthorityTier::ExternalObservation,
-                        disclosure: DisclosureScope::Internal,
-                        provenance: ProvenanceOrigin::ExternalWeb,
-                        content_key_ids: vec!["key-img-2".into()],
-                        encryption_scope: EncryptionScope::Execution,
-                    },
+                    SecurityLabel::new(
+                        AuthorityTier::ExternalObservation,
+                        DisclosureScope::Internal,
+                        ProvenanceOrigin::ExternalWeb,
+                        vec!["key-img-2".into()],
+                        EncryptionScope::Execution,
+                    ),
                     Retention::Optional {
                         tier: PriorityTier::P2Normal,
                         score_bp: 600,
                         zone_hint: OptionalZone::MissionMemory,
                     },
-                    ContentAtom::MediaRef {
-                        mime_type: "image/png".into(),
-                        digest_sha256: "99887766".into(),
-                        byte_len: 120_000,
-                        image_dims: Some((1920, 1080)),
-                        media_tokens_estimate: 1200,
-                        source: None,
-                    },
+                    ContentAtom::media_ref(
+                        "image/png",
+                        "99887766",
+                        120_000,
+                        Some((1920, 1080)),
+                        1200,
+                        None,
+                    ),
                 );
                 unit.display_name = "External Screenshot".into();
                 unit
@@ -203,39 +203,35 @@ fn realistic_l0(provider: ProviderTarget, irreversible_actions: bool) -> L0Conte
                 TurnPartNode::new(
                     "t0-user",
                     TurnPartRole::UserText,
-                    SecurityLabel {
-                        authority: AuthorityTier::UserInput,
-                        disclosure: DisclosureScope::Internal,
-                        provenance: ProvenanceOrigin::SenderSupplied,
-                        content_key_ids: vec![],
-                        encryption_scope: EncryptionScope::Execution,
-                    },
+                    SecurityLabel::new(
+                        AuthorityTier::UserInput,
+                        DisclosureScope::Internal,
+                        ProvenanceOrigin::SenderSupplied,
+                        vec![],
+                        EncryptionScope::Execution,
+                    ),
                     "Review invoice PO-889.",
                 ),
                 TurnPartNode::new(
                     "t0-call",
-                    TurnPartRole::AssistantToolUse {
-                        call_id: "call-a".into(),
-                        tool_name: "query_ledger".into(),
-                        arguments: serde_json::json!({"invoice_id": "INV-889"}),
-                    },
+                    TurnPartRole::assistant_tool_use(
+                        "call-a",
+                        "query_ledger",
+                        serde_json::json!({"invoice_id": "INV-889"}),
+                    ),
                     SecurityLabel::bottom(),
                     "calling tool",
                 ),
                 TurnPartNode::new(
                     "t0-res",
-                    TurnPartRole::ToolResult {
-                        call_id: "call-a".into(),
-                        tool_name: "query_ledger".into(),
-                        is_error: false,
-                    },
-                    SecurityLabel {
-                        authority: AuthorityTier::ToolOutput,
-                        disclosure: DisclosureScope::Internal,
-                        provenance: ProvenanceOrigin::ToolSupplied,
-                        content_key_ids: vec!["key-ledger-9".into()],
-                        encryption_scope: EncryptionScope::Subjects(["vendor-42".into()].into()),
-                    },
+                    TurnPartRole::tool_result("call-a", "query_ledger", false),
+                    SecurityLabel::new(
+                        AuthorityTier::ToolOutput,
+                        DisclosureScope::Internal,
+                        ProvenanceOrigin::ToolSupplied,
+                        vec!["key-ledger-9".into()],
+                        EncryptionScope::Subjects(["vendor-42".into()].into()),
+                    ),
                     "{\"status\":\"disputed\"}",
                 ),
             ],
@@ -325,26 +321,26 @@ fn e2e_delta_and_compaction_round_trip_through_l3_lens() {
             vec![TurnPartNode::new(
                 "t1-user",
                 TurnPartRole::UserText,
-                SecurityLabel {
-                    authority: AuthorityTier::UserInput,
-                    disclosure: DisclosureScope::Internal,
-                    provenance: ProvenanceOrigin::SenderSupplied,
-                    content_key_ids: vec![],
-                    encryption_scope: EncryptionScope::Execution,
-                },
+                SecurityLabel::new(
+                    AuthorityTier::UserInput,
+                    DisclosureScope::Internal,
+                    ProvenanceOrigin::SenderSupplied,
+                    vec![],
+                    EncryptionScope::Execution,
+                ),
                 "Proceed with summary.",
             )],
         )),
         vec![{
             let mut delta = TailDeltaInput::new(
                 "delta-rev-13",
-                SecurityLabel {
-                    authority: AuthorityTier::AuthoritativeFact,
-                    disclosure: DisclosureScope::TenantRestricted,
-                    provenance: ProvenanceOrigin::TrustedDeterministic,
-                    content_key_ids: vec!["key-delta-13".into()],
-                    encryption_scope: EncryptionScope::Tenant,
-                },
+                SecurityLabel::new(
+                    AuthorityTier::AuthoritativeFact,
+                    DisclosureScope::TenantRestricted,
+                    ProvenanceOrigin::TrustedDeterministic,
+                    vec!["key-delta-13".into()],
+                    EncryptionScope::Tenant,
+                ),
                 ContentAtom::TypedJson(serde_json::json!({"approved_ceiling": 1000})),
             );
             delta.display_name = "StateRevision".into();

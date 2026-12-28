@@ -12,7 +12,7 @@ use crate::l0::{
     RequiredReason, Retention, SecurityLabel, SourceUnit, TargetModelSpec, ToolDefinition,
     TurnGroup, TurnPartRole,
 };
-use crate::l1::{verify_projected_part, CompileError, L1Plan, MeasureOracle};
+use crate::l1::{CompileError, L1Plan, MeasureOracle};
 use crate::lineage::{self, Lineage, LineageState, StaleReport};
 use crate::render::{render_atom_payload, render_turn_part, wire_unit_id};
 use serde::{Deserialize, Serialize};
@@ -275,15 +275,21 @@ impl L2Layout {
     /// label in the layout, and no stale item is left undealt with.
     /// `append_delta`, `compact_turns` and L3 lowering run this first.
     ///
-    /// Like [`L1Plan::verify`] this checks consistency, not authenticity.
+    /// Like `L1Plan::verify` this checks consistency, not authenticity.
     pub fn verify(&self) -> Result<(), CompileError> {
         self.verify_prefix_and_labels()?;
+        let known_tools: HashSet<&str> = self
+            .zone0_tool_catalog
+            .iter()
+            .map(|t| t.tool.name.as_str())
+            .collect();
         let mut seen_call_ids = HashSet::new();
         for entry in &self.zone5_history_and_deltas.entries {
             verify_tail_entry(
                 entry,
                 &self.policy,
                 self.target_model.provider,
+                &known_tools,
                 &mut seen_call_ids,
             )?;
         }
@@ -319,15 +325,28 @@ impl L2Layout {
         if self.usable_input_budget > max_usable {
             return bad("usable_input_budget exceeds model maximum");
         }
-        if self.context_profile.sort_tools
-            && self
+        if self.context_profile.sort_tools {
+            if self
                 .zone0_tool_catalog
                 .windows(2)
                 .any(|w| w[0].tool.name > w[1].tool.name)
-        {
-            return bad(
-                "Zone 0 tool catalog is not sorted as required by context_profile.sort_tools",
-            );
+            {
+                return bad(
+                    "Zone 0 tool catalog is not sorted as required by context_profile.sort_tools",
+                );
+            }
+            if self.server_tools.len() > 1 {
+                let keys: Vec<String> = self
+                    .server_tools
+                    .iter()
+                    .map(canonical_server_tool_key)
+                    .collect::<Result<_, _>>()?;
+                if keys.windows(2).any(|w| w[0] > w[1]) {
+                    return bad(
+                        "server_tools is not sorted as required by context_profile.sort_tools",
+                    );
+                }
+            }
         }
         if let Some(crate::l0::ToolChoice::Tool(ref name)) = self.request_params.tool_choice {
             if !self.zone0_tool_catalog.iter().any(|t| t.tool.name == *name) {
@@ -411,6 +430,7 @@ impl L2Layout {
             &self.zone2_role_playbook,
             &self.zone3_frozen_facts,
             &self.zone4_mission_memory,
+            &self.server_tools,
         )?;
         if digest != self.frozen_prefix_digest {
             return bad("frozen_prefix_digest does not match Zones 0-4");
@@ -488,6 +508,11 @@ impl L2Layout {
         check_attempt_taint(&self.policy, &self.attempt_taint)
             .map_err(CompileError::AttemptRefusedByPolicy)?;
         crate::l1::validate_server_tools(&self.policy, &self.server_tools)?;
+        crate::l1::validate_server_tools_against_taint(
+            &self.policy,
+            &self.server_tools,
+            &self.attempt_taint,
+        )?;
         Ok(())
     }
 
@@ -608,7 +633,7 @@ impl L2Layout {
     }
 
     /// Records new lineage and source versions, then drops or flags what is stale now (see
-    /// [`crate::lineage`]). Call it when a source changes, and after [`append_delta`] to
+    /// [`crate::lineage`]). Call it when a source changes, and after `append_delta` to
     /// record where the new parts came from. The report lists what this call changed.
     ///
     /// Recording an item again means it has a new version: whatever was derived from the
@@ -646,6 +671,7 @@ impl L2Layout {
                 &next.zone2_role_playbook,
                 &next.zone3_frozen_facts,
                 &next.zone4_mission_memory,
+                &next.server_tools,
                 oracle,
             )?;
             next.frozen_prefix_digest = compute_frozen_prefix_digest(
@@ -655,6 +681,7 @@ impl L2Layout {
                 &next.zone2_role_playbook,
                 &next.zone3_frozen_facts,
                 &next.zone4_mission_memory,
+                &next.server_tools,
             )?;
         }
         next.tail_tokens_used =
@@ -857,16 +884,13 @@ impl L2Layout {
             for entry in &self.zone5_history_and_deltas.entries {
                 match entry {
                     TailEntry::Delta(d) => {
-                        if label_matches(&d.label, &erased_keys) {
+                        if d.delta_id != lineage::STALE_NOTICE_ID
+                            && label_matches(&d.label, &erased_keys)
+                        {
                             erased_keys.extend(d.label.content_key_ids.iter().cloned());
                         }
                     }
                     TailEntry::Turn(t) => {
-                        if label_matches(&t.original_turn.aggregated_label, &erased_keys) {
-                            erased_keys.extend(
-                                t.original_turn.aggregated_label.content_key_ids.iter().cloned(),
-                            );
-                        }
                         for p in &t.original_turn.parts {
                             if label_matches(&p.label, &erased_keys) {
                                 erased_keys.extend(p.label.content_key_ids.iter().cloned());
@@ -1102,6 +1126,7 @@ impl L2Layout {
             &next.zone2_role_playbook,
             &next.zone3_frozen_facts,
             &next.zone4_mission_memory,
+            &next.server_tools,
             oracle,
         )?;
         next.frozen_prefix_digest = compute_frozen_prefix_digest(
@@ -1111,9 +1136,17 @@ impl L2Layout {
             &next.zone2_role_playbook,
             &next.zone3_frozen_facts,
             &next.zone4_mission_memory,
+            &next.server_tools,
         )?;
         next.tail_tokens_used =
             measure_tail_tokens(&next.zone5_history_and_deltas.entries, oracle)?;
+        let total = next.prefix_tokens_used.saturating_add(next.tail_tokens_used);
+        if total > next.usable_input_budget {
+            return Err(CompileError::TailBudgetExceeded {
+                required_tokens: total,
+                usable_budget: next.usable_input_budget,
+            });
+        }
         next.verify()?;
         Ok((next, report))
     }
@@ -1156,6 +1189,12 @@ pub struct KeptPrefixReport {
     pub omitted_deltas: Vec<String>,
 }
 
+fn canonical_server_tool_key(st: &crate::l0::ServerTool) -> Result<String, CompileError> {
+    let val = serde_json::to_value(st)
+        .map_err(|e| CompileError::InconsistentState(format!("server_tools serialize: {e}")))?;
+    canonicalize_json_value(&val).map_err(CompileError::from)
+}
+
 fn compute_frozen_prefix_digest(
     z0: &[ToolSegment],
     z1_hdr: &TenantIsolationHeader,
@@ -1163,8 +1202,9 @@ fn compute_frozen_prefix_digest(
     z2: &[InstructionSegment],
     z3: &[FactSegment],
     z4: &[DataSegment],
+    server_tools: &[crate::l0::ServerTool],
 ) -> Result<String, CompileError> {
-    let val = serde_json::json!({
+    let mut val = serde_json::json!({
         "z0": z0,
         "z1_hdr": z1_hdr,
         "z1_pol": z1_pol,
@@ -1172,6 +1212,11 @@ fn compute_frozen_prefix_digest(
         "z3": z3,
         "z4": z4,
     });
+    if !server_tools.is_empty() {
+        val["server_tools"] = serde_json::to_value(server_tools).map_err(|e| {
+            CompileError::InconsistentState(format!("server_tools serialize: {e}"))
+        })?;
+    }
     let canonical = canonicalize_json_value(&val)?;
     Ok(sha256_hex(canonical.as_bytes()))
 }
@@ -1182,6 +1227,7 @@ fn verify_tail_entry(
     entry: &TailEntry,
     policy: &AttemptPolicy,
     target_provider: crate::l0::ProviderTarget,
+    known_tools: &HashSet<&str>,
     seen_call_ids: &mut HashSet<String>,
 ) -> Result<(), CompileError> {
     let bad = |id: &str, why: &str| {
@@ -1201,7 +1247,7 @@ fn verify_tail_entry(
                         "carries reasoning that is not replayable for the target provider",
                     );
                 }
-                verify_projected_part(policy, part)?;
+                crate::l1::verify_projected_part_with_tools(policy, part, Some(known_tools))?;
             }
             let mut expected = lower_turn_group(source, seen_call_ids)?;
             // A compaction summary is always wrapped as data, whatever its label.
@@ -1308,6 +1354,7 @@ fn collect_existing_call_ids(entries: &[TailEntry]) -> HashSet<String> {
     ids
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure_prefix_tokens(
     target: &TargetModelSpec,
     z0: &[ToolSegment],
@@ -1315,10 +1362,25 @@ fn measure_prefix_tokens(
     z2: &[InstructionSegment],
     z3: &[FactSegment],
     z4: &[DataSegment],
+    server_tools: &[crate::l0::ServerTool],
     oracle: &dyn MeasureOracle,
 ) -> Result<u32, CompileError> {
     let mut total = u64::from(oracle.measure_fixed_overhead(target))
-        + u64::from(oracle.measure_tool_catalog(target, z0.len()));
+        + u64::from(oracle.measure_tool_catalog(target, z0.len().saturating_add(server_tools.len())));
+    for st in server_tools {
+        let val = serde_json::to_value(st).map_err(|e| {
+            CompileError::InconsistentState(format!("server_tools serialize: {e}"))
+        })?;
+        let atom = ContentAtom::TypedJson(val);
+        total = total
+            .checked_add(u64::from(oracle.measure_unit(
+                &atom,
+                "server_tool",
+                None,
+                ProvenanceOrigin::TrustedDeterministic,
+            )))
+            .ok_or_else(|| CompileError::CompactionError("prefix token overflow".into()))?;
+    }
     for t in z0 {
         let atom = ContentAtom::Text(t.tool.description.clone());
         total = total
@@ -1542,8 +1604,15 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         )?));
     }
 
+    let mut server_tools = plan.server_tools.clone();
     if plan.context_profile.sort_tools {
         zone0_tool_catalog.sort_by(|a, b| a.tool.name.cmp(&b.tool.name));
+        let mut keyed: Vec<(String, crate::l0::ServerTool)> = server_tools
+            .into_iter()
+            .map(|st| Ok((canonical_server_tool_key(&st)?, st)))
+            .collect::<Result<_, CompileError>>()?;
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        server_tools = keyed.into_iter().map(|(_, st)| st).collect();
     }
 
     let frozen_prefix_digest = compute_frozen_prefix_digest(
@@ -1553,6 +1622,7 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         &zone2_role_playbook,
         &zone3_frozen_facts,
         &zone4_mission_memory,
+        &server_tools,
     )?;
 
     let mut layout = L2Layout {
@@ -1565,7 +1635,7 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         context_profile: plan.context_profile.clone(),
         opening_turn: plan.opening_turn.clone(),
         lineage,
-        server_tools: plan.server_tools.clone(),
+        server_tools,
         usable_input_budget: plan.budget.usable_input_budget,
         prefix_tokens_used: u32::try_from(prefix_units_cost).unwrap_or(u32::MAX),
         tail_tokens_used: u32::try_from(tail_tokens_sum).unwrap_or(u32::MAX),
@@ -1707,6 +1777,7 @@ pub fn append_delta(
         &next.zone2_role_playbook,
         &next.zone3_frozen_facts,
         &next.zone4_mission_memory,
+        &next.server_tools,
     )?;
     next.frozen_prefix_digest = new_prefix_digest.clone();
 
@@ -2053,6 +2124,7 @@ pub fn compact_turns_with_sources(
         &next.zone2_role_playbook,
         &next.zone3_frozen_facts,
         &next.zone4_mission_memory,
+        &next.server_tools,
         oracle,
     )?;
     let tail_tokens = measure_tail_tokens(&next.zone5_history_and_deltas.entries, oracle)?;
@@ -2073,6 +2145,7 @@ pub fn compact_turns_with_sources(
         &next.zone2_role_playbook,
         &next.zone3_frozen_facts,
         &next.zone4_mission_memory,
+        &next.server_tools,
     )?;
 
     Ok(next)
@@ -2323,6 +2396,12 @@ pub fn fork_subagent(
             child.request_params.tool_choice = None;
         }
         _ => {}
+    }
+    // `fork_subagent` never copies `parent.server_tools`, so clear tool selection controls
+    // whenever no child client tools survive.
+    if surviving_tools.is_empty() {
+        child.request_params.tool_choice = None;
+        child.request_params.parallel_tool_calls = None;
     }
     child.context_profile = parent.context_profile.clone();
     child.opening_turn = parent.opening_turn.clone();

@@ -721,3 +721,170 @@ fn stream_deltas_exposes_text_and_tool_call_deltas() {
         ])
     );
 }
+
+#[test]
+fn erase_scrubs_rendered_layout_and_does_not_over_erase_shared_turn() {
+    let compiled = call(json!({
+        "call": "compile",
+        "context": {
+            "provider": "Anthropic",
+            "model": "claude-sonnet-5-5",
+            "units": [
+                {"op": "system", "id": "sys", "text": "Be concise."},
+                {"op": "tool", "name": "read_note", "description": "Read.", "input_schema": {"type": "object"}},
+                {"op": "tool", "name": "send_email", "description": "Send.", "input_schema": {"type": "object"}}
+            ],
+            "tool_permissions": {"read_note": "safe", "send_email": "risky"},
+            "mixed_tool_rule": "RefuseCalls",
+            "history": [
+                {
+                    "op": "user",
+                    "text": "ALICE_PRIVATE_TOKEN",
+                    "label": {
+                        "authority": "UserInput",
+                        "disclosure": "Internal",
+                        "provenance": "ExternalWeb",
+                        "content_key_ids": ["k-alice"],
+                        "encryption_scope": {"Subjects": ["alice"]}
+                    }
+                },
+                {
+                    "op": "user",
+                    "text": "BOB_PUBLIC_NOTE",
+                    "label": {
+                        "authority": "UserInput",
+                        "disclosure": "Internal",
+                        "provenance": "SenderSupplied",
+                        "content_key_ids": ["k-bob"],
+                        "encryption_scope": {"Subjects": ["bob"]}
+                    }
+                }
+            ]
+        }
+    }));
+
+    let layout = compiled["layout"].as_str().unwrap();
+    let erased = call(json!({
+        "call": "erase",
+        "layout": layout,
+        "key_ids": ["k-alice"],
+        "subjects": ["alice"],
+    }));
+
+    let erased_layout = erased["layout"].as_str().unwrap();
+    assert!(!erased_layout.contains("ALICE_PRIVATE_TOKEN"));
+    assert!(!erased_layout.contains("k-alice"));
+    assert!(erased_layout.contains("BOB_PUBLIC_NOTE"));
+
+    let erased_keys: Vec<&str> = erased["report"]["erased_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(erased_keys.contains(&"k-alice"));
+    assert!(!erased_keys.contains(&"k-bob"));
+
+    let auth_err = call_err(json!({
+        "call": "authorize_tool_call",
+        "layout": erased_layout,
+        "tool": "send_email",
+    }));
+    assert_eq!(auth_err.kind, "tool_refused");
+}
+
+#[test]
+fn wrapper_version_and_signed_layout_kid_domain_checks() {
+    let compiled = call(json!({
+        "call": "compile",
+        "context": {
+            "provider": "Anthropic",
+            "model": "claude-sonnet-5-5",
+            "units": [{"op": "system", "id": "sys", "text": "Be concise."}],
+            "history": [{"op": "user", "text": "Hi."}]
+        }
+    }));
+    let layout = compiled["layout"].as_str().unwrap();
+    let mut parsed_layout: Value = serde_json::from_str(layout).unwrap();
+    assert_eq!(parsed_layout["version"], 1);
+    parsed_layout["version"] = json!(99);
+    let err = call_err(json!({
+        "call": "provider",
+        "layout": parsed_layout.to_string(),
+    }));
+    assert_eq!(err.kind, "state");
+    assert!(err
+        .message
+        .contains("unsupported layout wrapper version 99"));
+
+    let key_b64 = ctx_ir::media::base64_encode(b"0123456789abcdef0123456789abcdef");
+    let env = call(json!({
+        "call": "sign_layout",
+        "layout": layout,
+        "key_b64": key_b64,
+    }));
+    assert_eq!(env["version"], 1);
+    let mut forged = env.clone();
+    forged["kid"] = json!("");
+    let verify_err = call_err(json!({
+        "call": "verify_signed_layout",
+        "envelope": forged.to_string(),
+        "key_b64": key_b64,
+    }));
+    assert_eq!(verify_err.kind, "state");
+
+    let env_nul = call(json!({
+        "call": "sign_layout",
+        "layout": layout,
+        "key_b64": key_b64,
+        "key_id": "k\u{0000}1",
+    }));
+    let verified = call(json!({
+        "call": "verify_signed_layout",
+        "envelope": env_nul.to_string(),
+        "key_b64": key_b64,
+    }));
+    assert_eq!(verified.as_str().unwrap(), layout);
+}
+
+#[test]
+fn redact_content_max_disclosure_and_server_tool_confidential_refusal() {
+    let err = call_err(json!({
+        "call": "compile",
+        "context": {
+            "provider": "Anthropic",
+            "model": "claude-sonnet-5-5",
+            "units": [
+                {"op": "system", "id": "sys", "text": "Internal instructions."},
+                {"op": "tool", "name": "pub_tool", "description": "Pub.", "input_schema": {"type": "object"}}
+            ],
+            "tool_permissions": {"pub_tool": "safe"},
+            "mixed_tool_rule": "RedactContent",
+            "max_disclosure": {"pub_tool": "Public"},
+            "history": [{"op": "user", "text": "Internal request."}]
+        }
+    }));
+    assert_eq!(err.kind, "policy");
+
+    let ws_err = call_err(json!({
+        "call": "compile",
+        "context": {
+            "provider": "OpenAiResponses",
+            "model": "gpt-6.2-sol",
+            "units": [{"op": "system", "id": "sys", "text": "Public instructions."}],
+            "server_tools": [{"WebSearch": {}}],
+            "history": [{
+                "op": "user",
+                "text": "Top secret.",
+                "label": {
+                    "authority": "UserInput",
+                    "disclosure": "Confidential",
+                    "provenance": "SenderSupplied",
+                    "content_key_ids": [],
+                    "encryption_scope": "Tenant"
+                }
+            }]
+        }
+    }));
+    assert_eq!(ws_err.kind, "policy");
+}

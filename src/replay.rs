@@ -20,7 +20,7 @@
 //! goes for reasoning from Chat Completions, which has no field to return it in.
 //!
 //! [`crate::response`] builds these parts from provider replies, and
-//! [`crate::ifc::project_turn_group`] drops every part that [`is_replayable`] refuses.
+//! `ifc::project_turn_group` drops every part that [`is_replayable`] refuses.
 
 use crate::l0::{ContentAtom, ProviderTarget, TargetModelSpec, TurnPartRole};
 use crate::profile::ThinkingMode;

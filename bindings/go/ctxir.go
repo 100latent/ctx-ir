@@ -324,6 +324,18 @@ var (
 // ReasoningBudget lets the model reason for up to this many tokens.
 func ReasoningBudget(tokens uint32) Reasoning { return Reasoning{tokens} }
 
+// ReasoningSummary selects OpenAI Responses reasoning-summary verbosity.
+// It is a type alias for string so existing callers remain source-compatible.
+// Values match the Rust ReasoningSummary serde variant names ("Auto", "Concise",
+// "Detailed"), which lower to "auto", "concise", and "detailed" on the wire.
+type ReasoningSummary = string
+
+const (
+	ReasoningSummaryAuto     ReasoningSummary = "Auto"
+	ReasoningSummaryConcise  ReasoningSummary = "Concise"
+	ReasoningSummaryDetailed ReasoningSummary = "Detailed"
+)
+
 // ToolLimit is what a tool may act on: [ToolSafe], [ToolRisky], or the most tainted
 // provenance, as in ToolLimit(SenderSupplied).
 type ToolLimit string
@@ -385,7 +397,7 @@ type Settings struct {
 	ToolChoice                any                   `json:"tool_choice,omitempty"`
 	ParallelToolCalls         *bool                 `json:"parallel_tool_calls,omitempty"`
 	IncludeEncryptedReasoning bool                  `json:"include_encrypted_reasoning,omitempty"`
-	ReasoningSummary          string                `json:"reasoning_summary,omitempty"`
+	ReasoningSummary          ReasoningSummary      `json:"reasoning_summary,omitempty"`
 	IncludeThoughts           bool                  `json:"include_thoughts,omitempty"`
 	MultimodalToolResponses   bool                  `json:"multimodal_tool_responses,omitempty"`
 	Stream                    bool                  `json:"stream,omitempty"`
@@ -395,7 +407,13 @@ type Settings struct {
 	// Lineage says which source versions are current and what to do with stale items.
 	Lineage *Lineage `json:"lineage,omitempty"`
 	// TokenScale corrects the token estimate, in thousandths. See [CalibrationPermille].
+	// Zero means omitted (unscaled default) so Settings{} remains valid; to pass an
+	// explicit scale (where 0 is rejected by ctx-ir as [KindRequest]), use TokenScalePtr.
 	TokenScale uint32 `json:"-"`
+	// TokenScalePtr sets an explicit token scale pointer, distinguishing unset (nil)
+	// from an explicit 0 (rejected by ctx-ir as [KindRequest]). Setting both
+	// TokenScalePtr and a non-zero TokenScale with different values returns [KindRequest].
+	TokenScalePtr *uint32 `json:"-"`
 }
 
 // Context is everything that could go into a request. It embeds [Turn] for the history.
@@ -497,7 +515,19 @@ func (c *Context) Compile() (*Compiled, error) {
 	context["provider"], context["model"] = c.provider, c.model
 	context["units"], context["history"] = c.units, historyOf(&c.Turn)
 	args := map[string]any{"context": context}
-	if c.settings.TokenScale != 0 {
+	switch {
+	case c.settings.TokenScalePtr != nil:
+		if c.settings.TokenScale != 0 && *c.settings.TokenScalePtr != c.settings.TokenScale {
+			return nil, &Error{
+				Kind: KindRequest,
+				Message: fmt.Sprintf(
+					"conflicting TokenScale (%d) and TokenScalePtr (%d)",
+					c.settings.TokenScale, *c.settings.TokenScalePtr,
+				),
+			}
+		}
+		args["token_scale"] = *c.settings.TokenScalePtr
+	case c.settings.TokenScale != 0:
 		args["token_scale"] = c.settings.TokenScale
 	}
 	return compiled("compile", args)
@@ -782,6 +812,7 @@ func (l Layout) TightenPolicy(policy map[string]any) (*Compiled, error) {
 }
 
 // CompileL0 compiles a raw L0ContextInput JSON object (e.g. returned by [Layout.ForkSubagent]).
+// A tokenScale of 0 omits the override and uses the unscaled default oracle.
 func CompileL0(input json.RawMessage, tokenScale uint32) (*Compiled, error) {
 	args := map[string]any{"input": input}
 	if tokenScale != 0 {

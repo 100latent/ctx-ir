@@ -94,7 +94,7 @@ pub enum AuthorityTier {
 }
 
 impl AuthorityTier {
-    pub const ALL: [AuthorityTier; 9] = [
+    pub const ALL: &'static [AuthorityTier] = &[
         AuthorityTier::SystemInstruction,
         AuthorityTier::OrgPolicy,
         AuthorityTier::RolePlaybook,
@@ -134,7 +134,7 @@ pub enum DisclosureScope {
 
 impl DisclosureScope {
     /// Every tier, in lattice order.
-    pub const ALL: [DisclosureScope; 5] = [
+    pub const ALL: &'static [DisclosureScope] = &[
         DisclosureScope::Public,
         DisclosureScope::Internal,
         DisclosureScope::TenantRestricted,
@@ -173,7 +173,7 @@ pub enum ProvenanceOrigin {
 
 impl ProvenanceOrigin {
     /// Every origin, in lattice order.
-    pub const ALL: [ProvenanceOrigin; 5] = [
+    pub const ALL: &'static [ProvenanceOrigin] = &[
         ProvenanceOrigin::TrustedDeterministic,
         ProvenanceOrigin::SenderSupplied,
         ProvenanceOrigin::ToolSupplied,
@@ -233,6 +233,7 @@ impl EncryptionScope {
 
 /// Information-flow security label attached to every context unit and turn group.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SecurityLabel {
     pub authority: AuthorityTier,
     pub disclosure: DisclosureScope,
@@ -289,6 +290,53 @@ impl SecurityLabel {
         }
     }
 
+    /// Creates a label with all fields specified.
+    pub fn new(
+        authority: AuthorityTier,
+        disclosure: DisclosureScope,
+        provenance: ProvenanceOrigin,
+        content_key_ids: Vec<String>,
+        encryption_scope: EncryptionScope,
+    ) -> Self {
+        Self {
+            authority,
+            disclosure,
+            provenance,
+            content_key_ids,
+            encryption_scope,
+        }
+    }
+
+    /// Sets the disclosure tier on this label.
+    pub fn with_disclosure(mut self, disclosure: DisclosureScope) -> Self {
+        self.disclosure = disclosure;
+        self
+    }
+
+    /// Sets the provenance origin on this label.
+    pub fn with_provenance(mut self, provenance: ProvenanceOrigin) -> Self {
+        self.provenance = provenance;
+        self
+    }
+
+    /// Sets the authority tier on this label.
+    pub fn with_authority(mut self, authority: AuthorityTier) -> Self {
+        self.authority = authority;
+        self
+    }
+
+    /// Sets the content encryption key IDs on this label.
+    pub fn with_key_ids(mut self, content_key_ids: Vec<String>) -> Self {
+        self.content_key_ids = content_key_ids;
+        self
+    }
+
+    /// Sets the encryption scope on this label.
+    pub fn with_encryption_scope(mut self, encryption_scope: EncryptionScope) -> Self {
+        self.encryption_scope = encryption_scope;
+        self
+    }
+
     /// Bottom element of the security label lattice.
     pub fn bottom() -> Self {
         Self {
@@ -330,7 +378,7 @@ impl SecurityLabel {
 ///
 /// A caveat holds for the whole attempt: every unit, history part, incremental delta,
 /// alternate form, compaction summary and reconciled fact is judged against it, and
-/// [`crate::l1::L1Plan::verify`] and [`crate::l2::L2Layout::verify`] judge stored plans
+/// `l1::L1Plan::verify` and `l2::L2Layout::verify` judge stored plans
 /// and layouts again before they are lowered. A refused required item fails the
 /// compile; a refused optional item is omitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -448,7 +496,7 @@ pub enum OptionalZone {
 }
 
 impl OptionalZone {
-    pub const ALL: [OptionalZone; 3] = [
+    pub const ALL: &'static [OptionalZone] = &[
         OptionalZone::DurableFacts,
         OptionalZone::MissionMemory,
         OptionalZone::SupplementalHistory,
@@ -465,6 +513,7 @@ impl OptionalZone {
 
 /// Retention requirement for a `SourceUnit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Retention {
     Required(RequiredReason),
     Optional {
@@ -501,6 +550,7 @@ pub enum ContentAtom {
     Text(String),
     TypedJson(serde_json::Value),
     Fact(FactBlock),
+    #[non_exhaustive]
     MediaRef {
         mime_type: String,
         digest_sha256: String,
@@ -512,11 +562,46 @@ pub enum ContentAtom {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<crate::media::MediaSource>,
     },
+    #[non_exhaustive]
     DigestOnlyRef {
         digest_sha256: String,
         byte_len: u64,
         summary_hint: Option<String>,
     },
+}
+
+impl ContentAtom {
+    /// Creates a [`ContentAtom::MediaRef`] atom.
+    pub fn media_ref(
+        mime_type: impl Into<String>,
+        digest_sha256: impl Into<String>,
+        byte_len: u64,
+        image_dims: Option<(u32, u32)>,
+        media_tokens_estimate: u32,
+        source: Option<crate::media::MediaSource>,
+    ) -> Self {
+        Self::MediaRef {
+            mime_type: mime_type.into(),
+            digest_sha256: digest_sha256.into(),
+            byte_len,
+            image_dims,
+            media_tokens_estimate,
+            source,
+        }
+    }
+
+    /// Creates a [`ContentAtom::DigestOnlyRef`] atom.
+    pub fn digest_only_ref(
+        digest_sha256: impl Into<String>,
+        byte_len: u64,
+        summary_hint: Option<String>,
+    ) -> Self {
+        Self::DigestOnlyRef {
+            digest_sha256: digest_sha256.into(),
+            byte_len,
+            summary_hint,
+        }
+    }
 }
 
 /// Deterministic representation form for narrow boxes-and-glue degradation.
@@ -571,11 +656,13 @@ pub struct SourceUnit {
 pub enum TurnPartRole {
     UserText,
     AssistantText,
+    #[non_exhaustive]
     AssistantToolUse {
         call_id: String,
         tool_name: String,
         arguments: serde_json::Value,
     },
+    #[non_exhaustive]
     ToolResult {
         call_id: String,
         tool_name: String,
@@ -587,6 +674,7 @@ pub enum TurnPartRole {
     /// it is never rewritten: it is replayed verbatim to a target whose provider equals
     /// `origin`, and dropped for any other target or when IFC would redact it. See
     /// [`crate::replay`] for the shape each provider uses.
+    #[non_exhaustive]
     AssistantReasoning {
         origin: ProviderTarget,
         signature: Option<String>,
@@ -595,6 +683,45 @@ pub enum TurnPartRole {
 }
 
 impl TurnPartRole {
+    /// Creates an [`TurnPartRole::AssistantToolUse`] role.
+    pub fn assistant_tool_use(
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        arguments: serde_json::Value,
+    ) -> Self {
+        Self::AssistantToolUse {
+            call_id: call_id.into(),
+            tool_name: tool_name.into(),
+            arguments,
+        }
+    }
+
+    /// Creates a [`TurnPartRole::ToolResult`] role.
+    pub fn tool_result(
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        is_error: bool,
+    ) -> Self {
+        Self::ToolResult {
+            call_id: call_id.into(),
+            tool_name: tool_name.into(),
+            is_error,
+        }
+    }
+
+    /// Creates an [`TurnPartRole::AssistantReasoning`] role.
+    pub fn assistant_reasoning(
+        origin: ProviderTarget,
+        signature: Option<String>,
+        redacted: bool,
+    ) -> Self {
+        Self::AssistantReasoning {
+            origin,
+            signature,
+            redacted,
+        }
+    }
+
     /// Whether a part's text is sent inside a `<retrieved-data>` wrapper: tool results,
     /// and other text from tools or outside. Reasoning goes back exactly as it came. So
     /// does the assistant's own text, whatever the model had read when it wrote it: the
@@ -918,6 +1045,10 @@ pub enum ServerTool {
         server_url: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allowed_tools: Vec<String>,
+        /// Approval policy for remote MCP calls (e.g., `"never"` or `"always"` on OpenAI
+        /// Responses). When `None`, the provider's default applies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        require_approval: Option<String>,
     },
     /// Provider-hosted URL fetching/grounding.
     UrlContext,
@@ -930,6 +1061,36 @@ impl ServerTool {
             blocked_domains: Vec::new(),
             max_uses: None,
         }
+    }
+
+    /// Sets `allowed_domains` when this tool is [`ServerTool::WebSearch`].
+    pub fn with_allowed_domains(mut self, domains: Vec<String>) -> Self {
+        if let Self::WebSearch {
+            allowed_domains, ..
+        } = &mut self
+        {
+            *allowed_domains = domains;
+        }
+        self
+    }
+
+    /// Sets `blocked_domains` when this tool is [`ServerTool::WebSearch`].
+    pub fn with_blocked_domains(mut self, domains: Vec<String>) -> Self {
+        if let Self::WebSearch {
+            blocked_domains, ..
+        } = &mut self
+        {
+            *blocked_domains = domains;
+        }
+        self
+    }
+
+    /// Sets `max_uses` when this tool is [`ServerTool::WebSearch`].
+    pub fn with_max_uses(mut self, max_uses: u32) -> Self {
+        if let Self::WebSearch { max_uses: m, .. } = &mut self {
+            *m = Some(max_uses);
+        }
+        self
     }
 
     pub fn code_execution() -> Self {
@@ -949,7 +1110,20 @@ impl ServerTool {
             server_label: server_label.into(),
             server_url: server_url.into(),
             allowed_tools,
+            require_approval: None,
         }
+    }
+
+    /// Sets `require_approval` (e.g., `"never"` or `"always"`) when this tool is
+    /// [`ServerTool::RemoteMcp`].
+    pub fn with_require_approval(mut self, mode: impl Into<String>) -> Self {
+        if let Self::RemoteMcp {
+            require_approval, ..
+        } = &mut self
+        {
+            *require_approval = Some(mode.into());
+        }
+        self
     }
 
     pub fn url_context() -> Self {
@@ -966,6 +1140,10 @@ impl ServerTool {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Structured JSON Schema output constraint lowered across all 4 providers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -974,7 +1152,7 @@ pub struct StructuredOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub schema: serde_json::Value,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub strict: bool,
 }
 
@@ -1082,9 +1260,12 @@ impl RequestParams {
     }
 }
 
-/// The [`L0ContextInput::schema_version`] this release reads. It goes up when a field changes
-/// meaning; adding an optional field does not change it.
-pub const L0_SCHEMA_VERSION: u32 = 1;
+/// The oldest [`L0ContextInput::schema_version`] this release reads.
+pub const OLDEST_L0_SCHEMA_VERSION: u32 = 1;
+
+/// The [`L0ContextInput::schema_version`] this release writes. It goes up when a field changes
+/// meaning or when new security/wire fields are added that older readers could silently ignore.
+pub const L0_SCHEMA_VERSION: u32 = 2;
 
 /// Errors arising during L0 validation or canonical digest computation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1093,6 +1274,7 @@ pub enum L0Error {
     /// `schema_version` is not [`L0_SCHEMA_VERSION`].
     UnsupportedSchemaVersion(u32),
     DuplicateUnitId(String),
+    #[non_exhaustive]
     AuthorityMismatch {
         unit_id: String,
         unit_authority: AuthorityTier,
@@ -1100,21 +1282,25 @@ pub enum L0Error {
     },
     NonFiniteFloat,
     SerializationFailed(String),
+    #[non_exhaustive]
     DuplicateCallId {
         turn_index: u32,
         call_id: String,
     },
+    #[non_exhaustive]
     UnpairedToolCalls {
         turn_index: u32,
         detail: String,
     },
     /// A `TurnGroup` with no parts lowers to an empty provider message, which every
     /// provider rejects.
+    #[non_exhaustive]
     EmptyTurnGroup {
         turn_index: u32,
     },
     /// An image attached to a unit, part or alternate failed its checks (see
     /// [`crate::media::validate_media_atom`]). `id` names the unit or part.
+    #[non_exhaustive]
     InvalidMedia {
         id: String,
         detail: String,
@@ -1137,7 +1323,7 @@ impl fmt::Display for L0Error {
         match self {
             Self::UnsupportedSchemaVersion(v) => write!(
                 f,
-                "L0 schema_version {v} is not supported; this release reads {L0_SCHEMA_VERSION}"
+                "L0 schema_version {v} is not supported; this release reads {OLDEST_L0_SCHEMA_VERSION} to {L0_SCHEMA_VERSION}"
             ),
             Self::DuplicateUnitId(id) => write!(f, "duplicate L0 unit id: {id}"),
             Self::AuthorityMismatch {
@@ -1214,7 +1400,7 @@ pub fn canonical_atom_digest(atom: &ContentAtom) -> Result<String, L0Error> {
 /// - strict ordered 1:1 tool exchanges with globally unique `call_id`s across `history`
 /// - a non-blank `opening_turn` when one is set.
 pub fn validate_l0_input(input: &L0ContextInput) -> Result<(), L0Error> {
-    if input.schema_version != L0_SCHEMA_VERSION {
+    if !(OLDEST_L0_SCHEMA_VERSION..=L0_SCHEMA_VERSION).contains(&input.schema_version) {
         return Err(L0Error::UnsupportedSchemaVersion(input.schema_version));
     }
     if input

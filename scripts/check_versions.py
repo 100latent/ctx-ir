@@ -29,6 +29,24 @@ def read_versions() -> dict[str, str]:
 
     lock_json = json.loads((ROOT / "bindings/js/package-lock.json").read_text())
     versions["bindings/js/package-lock.json"] = lock_json["version"]
+    root_pkg = lock_json.get("packages", {}).get("", {})
+    if "version" in root_pkg:
+        versions["bindings/js/package-lock.json:packages[\"\"]"] = root_pkg["version"]
+
+    cargo_lock = (ROOT / "bindings/Cargo.lock").read_text()
+    for crate in (
+        "ctx-ir",
+        "ctx-ir-bindings-core",
+        "ctx-ir-python",
+        "ctx-ir-wasm",
+        "ctx-ir-elixir",
+    ):
+        m = re.search(
+            rf'\[\[package\]\]\s*\nname\s*=\s*"{re.escape(crate)}"\s*\nversion\s*=\s*"([^"]+)"',
+            cargo_lock,
+        )
+        assert m, f"bindings/Cargo.lock missing package {crate}"
+        versions[f"bindings/Cargo.lock:{crate}"] = m.group(1)
 
     pom_xml = (ROOT / "bindings/java/pom.xml").read_text()
     m = re.search(r"<artifactId>ctx-ir</artifactId>\s*<version>([^<]+)</version>", pom_xml)

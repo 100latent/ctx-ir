@@ -1,8 +1,8 @@
-//! Compaction guidance: when to call [`compact_turns`](crate::l2::compact_turns), and
+//! Compaction guidance: when to call `l2::compact_turns` (or `Session::compact`), and
 //! how many turns to pass it.
 //!
 //! [`compaction_advice`] reads a layout and answers both questions from the same token
-//! counts [`append_delta`](crate::l2::append_delta) checks, so a loop can compact before
+//! counts `l2::append_delta` checks, so a loop can compact before
 //! an append runs out of budget. It only reports: writing the summary and compacting stay
 //! with the caller.
 //!
@@ -40,8 +40,9 @@ use serde::{Deserialize, Serialize};
 /// Basis points in a whole.
 const FULL_BP: u16 = 10_000;
 
-/// Stand-in for the caller's summary ID, as long as an opaque handle.
-const SUMMARY_ID_PLACEHOLDER: &str = "h-0123456789abcdef0123456789abcdef";
+/// Stand-in for the caller's summary ID: worst-case alternating hex opaque handle so
+/// `project_atom`'s opaque-handle idempotency keeps `projected_tokens` an upper bound.
+const SUMMARY_ID_PLACEHOLDER: &str = "h-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
 
 /// Allowance for a redacted summary, which holds up to three opaque handles. A handle's
 /// token count depends on its random digits, by up to 10 tokens above the placeholder's.
@@ -128,7 +129,7 @@ pub enum SummaryOutcome {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionPlan {
-    /// The `compact_count` to pass to [`compact_turns`](crate::l2::compact_turns): this
+    /// The `compact_count` to pass to `l2::compact_turns` / `Session::compact`: this
     /// many of the oldest turns, with the state deltas between them.
     pub compact_count: usize,
     /// Tokens those turns and deltas use now.
@@ -151,8 +152,8 @@ pub struct CompactionPlan {
     /// loop that answers a single message.
     pub covers_latest_user_turn: bool,
     /// Compacting removes thinking blocks from the kept turns, because this model refuses
-    /// them once the history before them has changed (see
-    /// [`compact_turns`](crate::l2::compact_turns)). Inside an open tool loop the model
+    /// them once the history before them has changed (see `l2::compact_turns` /
+    /// `Session::compact`). Inside an open tool loop the model
     /// continues without that reasoning, so prefer to compact between user requests.
     pub drops_reasoning: bool,
 }

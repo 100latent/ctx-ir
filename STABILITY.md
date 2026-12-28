@@ -87,14 +87,19 @@ or when a supported version stops loading. `bindings/core` builds without
    `python3 scripts/bump_version.py X.Y.Z` to update all 7 manifests in lockstep
    (`Cargo.toml`, `bindings/Cargo.toml`, `bindings/js/package.json`,
    `bindings/js/package-lock.json`, `bindings/java/pom.xml`,
-   `bindings/csharp/src/CtxIr.csproj`, and `bindings/elixir/mix.exs`). Refresh
-   `bindings/Cargo.lock` with `cargo check --manifest-path bindings/Cargo.toml`.
-2. Run `python3 scripts/check_versions.py` and `scripts/check_compatibility.sh`.
+   `bindings/csharp/src/CtxIr.csproj`, and `bindings/elixir/mix.exs`) and refresh
+   `bindings/Cargo.lock`.
+2. Run `python3 scripts/check_versions.py` and `scripts/check_compatibility.sh`, or trigger
+   `.github/workflows/release-test.yml` via `workflow_dispatch` to execute the full
+   repeatable pre-release matrix (Rust features/docs/package/MSRV/deny, chat templates,
+   compatibility check, all 6 SDK suites + examples, and nightly fuzz gate).
 3. Merge, then tag the merge commit `vX.Y.Z`. Go needs its own tag, `bindings/go/vX.Y.Z`, on
    a commit that includes the built `ctx_ir.wasm`.
 
-Pushing a `vX.Y.Z` tag triggers `.github/workflows/release.yml`, which validates versions,
-builds the shared `ctx_ir.wasm`, produces cross-platform wheels, packages, Elixir builds,
-and SHA-256 checksums, and publishes to registries when credentials are configured (and
-never on `workflow_dispatch` with `dry_run: true`). Otherwise, depend on a release with
+Pushing a `vX.Y.Z` tag (or dispatching with `dry_run: true`, the default) triggers
+`.github/workflows/release.yml`. It runs `.github/workflows/release-test.yml` first, builds
+the shared `ctx_ir.wasm`, produces cross-platform wheels, packages, Elixir builds, and
+`SHA256SUMS.txt`, creates the GitHub Release on tagged/non-dry-run runs, and publishes to
+`crates.io` plus any other registry whose token secret is configured and whose package is
+not guarded as private. Otherwise, depend on a release with
 `ctx-ir = { git = "https://github.com/100latent/ctx-ir", tag = "vX.Y.Z" }`.
