@@ -78,16 +78,16 @@ jobs:
           python scripts/chat_template_check.py
 
   msrv:
-    name: MSRV (Rust 1.75)
+    name: MSRV (Rust 1.85)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust 1.75.0
-        uses: dtolnay/rust-toolchain@1.75.0
+      - name: Install Rust 1.85.0
+        uses: dtolnay/rust-toolchain@1.85.0
 
-      - name: Check compilation on MSRV 1.75
+      - name: Check compilation on MSRV 1.85
         run: cargo check --all-targets
 
   bindings:

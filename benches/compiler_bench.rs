@@ -1,4 +1,4 @@
-//! Zero-dependency latency & wire-size benchmark for `ctx-ir` (MSRV 1.75 compatible).
+//! Zero-dependency latency & wire-size benchmark for `ctx-ir` (MSRV 1.85 compatible).
 //!
 //! Run with:
 //!   cargo bench --bench compiler_bench
