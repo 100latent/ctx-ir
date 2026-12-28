@@ -31,13 +31,21 @@ fn base_name(model: &str) -> &str {
     model.rsplit('/').next().unwrap_or(model)
 }
 
-fn is_o_series(model: &str) -> bool {
-    ["o1", "o3", "o4"].iter().any(|p| model.starts_with(p))
+/// Matches `prefix` at the start of `model` followed by end-of-string or a delimiter.
+fn matches_prefix(model: &str, prefix: &str) -> bool {
+    model.strip_prefix(prefix).is_some_and(|rest| {
+        rest.is_empty() || matches!(rest.as_bytes()[0], b'-' | b'.' | b':' | b'@')
+    })
 }
 
-/// GPT-5 itself (`gpt-5`, `gpt-5-mini`), not a later point release such as `gpt-5.4`.
+fn is_o_series(model: &str) -> bool {
+    ["o1", "o3", "o4"].iter().any(|p| matches_prefix(model, p))
+}
+
+/// GPT-5 itself (`gpt-5`, `gpt-5-mini`), not a later point release such as `gpt-5.4`
+/// or a `-chat` variant.
 fn is_first_gpt_5(model: &str) -> bool {
-    model == "gpt-5" || model.starts_with("gpt-5-")
+    (model == "gpt-5" || model.starts_with("gpt-5-")) && !model.contains("-chat")
 }
 
 /// Effort levels by model (checked 2026-12-23). Chat Completions rejects `max`.
@@ -48,7 +56,7 @@ fn effort_levels(provider: ProviderTarget, model: &str) -> Vec<ReasoningEffort> 
         vec![Low, Medium, High]
     } else if is_first_gpt_5(model) {
         vec![Minimal, Low, Medium, High]
-    } else if provider == ProviderTarget::OpenAiResponses && model.starts_with("gpt-6") {
+    } else if provider == ProviderTarget::OpenAiResponses && matches_prefix(model, "gpt-6") {
         vec![Low, Medium, High, XHigh, Max]
     } else {
         vec![Low, Medium, High, XHigh]
@@ -58,9 +66,12 @@ fn effort_levels(provider: ProviderTarget, model: &str) -> Vec<ReasoningEffort> 
 /// Models that reject effort `none` (checked 2026-12-23).
 fn always_reasons(model: &str) -> bool {
     let model = base_name(model);
+    if model.contains("-chat") {
+        return false;
+    }
     is_o_series(model)
         || is_first_gpt_5(model)
         || ["gpt-6-astra", "gpt-6.1", "gpt-6.2", "gpt-6.3"]
             .iter()
-            .any(|p| model.starts_with(p))
+            .any(|p| matches_prefix(model, p))
 }

@@ -9,7 +9,7 @@ use crate::l3::{L3Error, L3WireArtifact};
 use crate::profile::TargetCapabilities;
 use crate::providers::wire::*;
 use crate::reasoning::ReasoningPlan;
-use crate::replay::bound_state;
+use crate::replay::{bound_state_for, is_encrypted_reasoning_item, is_replayable};
 
 /// Top-level request keys the Chat Completions lowering writes itself; `RequestParams::extra` may
 /// not set them.
@@ -225,6 +225,10 @@ fn parts_to_send(
     mode: OpenAiWireMode,
     replays_reasoning: bool,
 ) -> Vec<&LoweredTurnPart> {
+    let target = match mode {
+        OpenAiWireMode::ChatCompletions => ProviderTarget::OpenAI,
+        OpenAiWireMode::Responses => ProviderTarget::OpenAiResponses,
+    };
     let replays = replays_reasoning && mode == OpenAiWireMode::Responses;
     let mut out: Vec<&LoweredTurnPart> = Vec::with_capacity(turn.parts.len());
     // Where the current run of calls starts in `out`.
@@ -232,7 +236,7 @@ fn parts_to_send(
     for (i, part) in turn.parts.iter().enumerate() {
         match &part.role {
             TurnPartRole::AssistantReasoning { .. } => {
-                if replays && sends_reasoning(part, turn.parts.get(i + 1)) {
+                if replays && sends_reasoning(part, turn.parts.get(i + 1), target) {
                     out.push(part);
                 }
                 continue;
@@ -323,12 +327,14 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
         }
     }
 
+    let mut conversation_emitted = false;
     // A trusted opening user message when there is no conversation to send.
     if let Some(text) = opening_turn_to_send(layout) {
         if msg_emitted {
             b.push_literal(",");
         }
         msg_emitted = true;
+        conversation_emitted = true;
         b.push_literal("{\"content\":");
         b.push_json_string_slot(
             text,
@@ -348,13 +354,14 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
             b.push_literal(",");
         }
         msg_emitted = true;
+        conversation_emitted = true;
         let meta = SlotMeta {
             origin: d.label.provenance,
             producer_ref: d.unit_id.clone(),
             security_label: d.label.clone(),
         };
         b.push_literal("{\"content\":");
-        if let Some(img) = wire_image(&d.atom, &d.unit_id)? {
+        if let Some(img) = wire_image(&d.atom, &d.unit_id, provider)? {
             emit_openai_image_content(&mut b, mode, Some(&d.escaped_xml), &img, meta)?;
         } else {
             b.push_json_string_slot(&d.escaped_xml, meta)?;
@@ -373,7 +380,7 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
                 let mut idx = 0;
                 while idx < parts.len() {
                     let part = parts[idx];
-                    if let Some(s) = bound_state(&part.role) {
+                    if let Some(s) = bound_state_for(&part.role, provider) {
                         state = Some(s);
                         idx += 1;
                         continue;
@@ -383,16 +390,29 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
                         b.push_literal(",");
                     }
                     msg_emitted = true;
+                    conversation_emitted = true;
 
                     match &part.role {
                         // A reasoning item goes back whole.
                         TurnPartRole::AssistantReasoning { .. } => {
+                            if !is_replayable(&part.role, &part.atom, provider) {
+                                return Err(L3Error::ValidationFailed(format!(
+                                    "reasoning part '{}' is not replayable for {provider:?}",
+                                    part.part_id
+                                )));
+                            }
                             let ContentAtom::TypedJson(item) = &part.atom else {
                                 return Err(L3Error::ValidationFailed(format!(
                                     "reasoning part '{}' has no OpenAI item to replay",
                                     part.part_id
                                 )));
                             };
+                            if !is_encrypted_reasoning_item(item) {
+                                return Err(L3Error::ValidationFailed(format!(
+                                    "reasoning part '{}' is not a valid encrypted reasoning item",
+                                    part.part_id
+                                )));
+                            }
                             b.push_raw_json_slot(
                                 item,
                                 SlotMeta {
@@ -410,7 +430,7 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
                                 security_label: part.label.clone(),
                             };
                             b.push_literal("{\"content\":");
-                            if let Some(img) = wire_image(&part.atom, &part.part_id)? {
+                            if let Some(img) = wire_image(&part.atom, &part.part_id, provider)? {
                                 let caption =
                                     part_is_wrapped(part).then_some(part.rendered_content.as_str());
                                 emit_openai_image_content(&mut b, mode, caption, &img, meta)?;
@@ -587,7 +607,9 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
                                     // Responses takes images in a function call's output;
                                     // Chat Completions tool messages take only text, so
                                     // there the model gets the descriptor.
-                                    if let Some(img) = wire_image(&part.atom, &part.part_id)? {
+                                    if let Some(img) =
+                                        wire_image(&part.atom, &part.part_id, provider)?
+                                    {
                                         emit_openai_image_content(
                                             &mut b,
                                             mode,
@@ -611,13 +633,14 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
                     b.push_literal(",");
                 }
                 msg_emitted = true;
+                conversation_emitted = true;
                 let meta = SlotMeta {
                     origin: delta.label.provenance,
                     producer_ref: delta.delta_id.clone(),
                     security_label: delta.label.clone(),
                 };
                 b.push_literal("{\"content\":");
-                if let Some(img) = wire_image(&delta.atom, &delta.delta_id)? {
+                if let Some(img) = wire_image(&delta.atom, &delta.delta_id, provider)? {
                     emit_openai_image_content(
                         &mut b,
                         mode,
@@ -631,6 +654,9 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
                 b.push_literal(",\"role\":\"user\"}");
             }
         }
+    }
+    if !conversation_emitted {
+        return Err(L3Error::EmptyConversation);
     }
 
     b.push_literal("],\"model\":");
@@ -648,6 +674,7 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
     // routing to the same cache when their facts or data differ.
     let plan = crate::cache::plan_cache(layout, &caps)
         .map_err(|e| L3Error::ValidationFailed(format!("cache plan: {e}")))?;
+    let has_cache_key = plan.reuse_key.is_some();
     // No key when the target's capabilities say it takes none.
     if let Some(cache_key) = plan.reuse_key {
         b.push_literal(",\"prompt_cache_key\":");
@@ -714,7 +741,13 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
         b.push_literal(",\"include\":[\"reasoning.encrypted_content\"]");
     }
 
+    let has_any_tools = !layout.zone0_tool_catalog.is_empty() || !layout.server_tools.is_empty();
     if let Some(par) = layout.request_params.parallel_tool_calls {
+        if !has_any_tools {
+            return Err(L3Error::ValidationFailed(
+                "OpenAI parallel_tool_calls requires at least one declared or server tool".into(),
+            ));
+        }
         if layout
             .request_params
             .extra
@@ -787,6 +820,11 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
     }
 
     if let Some(tc) = &layout.request_params.tool_choice {
+        if !has_any_tools {
+            return Err(L3Error::ValidationFailed(
+                "OpenAI tool_choice requires at least one declared or server tool".into(),
+            ));
+        }
         if layout.request_params.extra.contains_key("tool_choice") {
             return Err(L3Error::ValidationFailed(
                 "request_params.extra may not set `tool_choice` when typed tool_choice is set"
@@ -884,8 +922,25 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
         }
         for (si, st) in layout.server_tools.iter().enumerate() {
             let entry = match st {
-                crate::l0::ServerTool::WebSearch { .. } => {
-                    serde_json::json!({"type": "web_search"})
+                crate::l0::ServerTool::WebSearch {
+                    allowed_domains,
+                    blocked_domains,
+                    max_uses,
+                } => {
+                    if !blocked_domains.is_empty() || max_uses.is_some() {
+                        return Err(L3Error::ValidationFailed(
+                            "OpenAI Responses web_search does not support blocked_domains or max_uses".into(),
+                        ));
+                    }
+                    let mut m = serde_json::Map::new();
+                    if !allowed_domains.is_empty() {
+                        m.insert(
+                            "filters".into(),
+                            serde_json::json!({ "allowed_domains": allowed_domains }),
+                        );
+                    }
+                    m.insert("type".into(), serde_json::json!("web_search"));
+                    serde_json::Value::Object(m)
                 }
                 crate::l0::ServerTool::CodeExecution => {
                     serde_json::json!({"container": {"type": "auto"}, "type": "code_interpreter"})
@@ -951,5 +1006,5 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
     emit_sampling_params(&mut b, &layout.request_params, sampling_keys)?;
     emit_extra_params(&mut b, &layout.request_params, provider, reserved_keys)?;
     b.push_literal("}");
-    Ok(b.finish(layout.attempt_taint.clone(), 1))
+    Ok(b.finish(layout.attempt_taint.clone(), usize::from(has_cache_key)))
 }

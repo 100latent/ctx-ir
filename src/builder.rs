@@ -546,7 +546,6 @@ impl ContextBuilder {
         zone: OptionalZone,
     ) -> Self {
         let id = id.into();
-        let label = self.labelled(label);
         let score_bp = match priority {
             PriorityTier::P0Critical => 9_000,
             PriorityTier::P1High => 7_000,

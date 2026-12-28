@@ -132,18 +132,18 @@ pub fn water_fill_integer(remaining: u32, demands: [u32; 4], weights: [u32; 4]) 
 
     loop {
         let mut active = [false; 4];
-        let mut active_weight_sum = 0u32;
+        let mut active_weight_sum = 0u64;
         for z in 0..4 {
             if alloc[z] < demands[z] && weights[z] > 0 {
                 active[z] = true;
-                active_weight_sum = active_weight_sum.saturating_add(weights[z]);
+                active_weight_sum = active_weight_sum.saturating_add(u64::from(weights[z]));
             }
         }
         if rem == 0 || active_weight_sum == 0 {
             break;
         }
 
-        let mut min_full_rounds = rem / active_weight_sum;
+        let mut min_full_rounds = (u64::from(rem) / active_weight_sum) as u32;
         for z in 0..4 {
             if active[z] {
                 let rounds_to_cap = (demands[z] - alloc[z]) / weights[z];
@@ -163,21 +163,15 @@ pub fn water_fill_integer(remaining: u32, demands: [u32; 4], weights: [u32; 4]) 
         }
 
         let mut progressed = false;
-        'cycle: for z in 0..4 {
-            if !active[z] {
+        for z in 0..4 {
+            if !active[z] || rem == 0 {
                 continue;
             }
-            for _ in 0..weights[z] {
-                if rem == 0 {
-                    break 'cycle;
-                }
-                if alloc[z] < demands[z] {
-                    alloc[z] += 1;
-                    rem -= 1;
-                    progressed = true;
-                } else {
-                    break;
-                }
+            let take = weights[z].min(demands[z] - alloc[z]).min(rem);
+            if take > 0 {
+                alloc[z] += take;
+                rem -= take;
+                progressed = true;
             }
         }
         if !progressed {

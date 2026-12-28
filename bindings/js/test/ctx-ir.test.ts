@@ -487,3 +487,151 @@ test("adoption readiness upgrades", () => {
   });
   assert.equal(reply.citations.length, 1);
 });
+
+test("receipt cache_change is populated on append and compact", () => {
+  const first = agent().compile();
+  const appended = first.layout.append(new Turn().assistant("Shipped.").user("When?"));
+  const appendChange = appended.receipt["cache_change"] as { first_break: unknown } | null;
+  assert.ok(appendChange !== null && appendChange !== undefined);
+  assert.equal(appendChange.first_break, null);
+  assert.equal(explainCache(first.cache, appended.cache).prefixPreserved, true);
+
+  const compacted = appended.layout.compact(1, "s1", "Asked about order 7.");
+  const compactChange = compacted.receipt["cache_change"] as { first_break: unknown } | null;
+  assert.ok(compactChange !== null && compactChange !== undefined);
+  assert.notEqual(compactChange.first_break, null);
+  assert.equal(explainCache(appended.cache, compacted.cache).prefixPreserved, false);
+});
+
+test("maxDisclosure refuses authorizeToolCall with detail and rejects missing toolPermissions", () => {
+  assert.throws(
+    () =>
+      new ContextBuilder("Anthropic", "claude-sonnet-5-5", {
+        maxDisclosure: { publish: "Public" },
+      })
+        .system("sys", "Be concise.")
+        .tool("publish", "Publish text.", { type: "object" })
+        .user("hello")
+        .compile(),
+    (e) => e instanceof CtxIrError && e.kind === "request",
+  );
+
+  const { layout } = new ContextBuilder("Anthropic", "claude-sonnet-5-5", {
+    toolPermissions: { publish: "safe" },
+    maxDisclosure: { publish: "Public" },
+  })
+    .system("sys", "Be concise.")
+    .tool("publish", "Publish text.", { type: "object" })
+    .user("internal note")
+    .compile();
+
+  assert.throws(
+    () => layout.authorizeToolCall("publish"),
+    (e) =>
+      e instanceof CtxIrError &&
+      e.kind === "tool_refused" &&
+      typeof e.detail === "string" &&
+      e.detail.includes("DisclosureAboveLimit"),
+  );
+});
+
+test("forkSubagent accepts object caveats", () => {
+  const compiled = agent().compile();
+  const child = compiled.layout.forkSubagent("child-obj", {
+    extraCaveats: [
+      "NoExternalContent",
+      { MaxDisclosure: "Internal" },
+      { MaxProvenance: "SenderSupplied" },
+    ],
+  });
+  assert.equal(child["execution_id"], "child-obj");
+  const caveats = (child["policy"] as { disclosure_caveats: unknown[] }).disclosure_caveats;
+  assert.ok(
+    caveats.some((c) => JSON.stringify(c) === JSON.stringify({ MaxDisclosure: "Internal" })),
+  );
+  assert.ok(
+    caveats.some((c) => JSON.stringify(c) === JSON.stringify({ MaxProvenance: "SenderSupplied" })),
+  );
+});
+
+test("erase removes content tagged with matching key IDs and subjects from re-lowered body", () => {
+  const first = agent().compile();
+  const appended = first.layout.append(undefined, {
+    deltas: [
+      {
+        id: "d-key",
+        content: "KEY_TAGGED_SECRET",
+        label: {
+          authority: "UserInput",
+          provenance: "SenderSupplied",
+          content_key_ids: ["key-42"],
+        },
+      },
+      {
+        id: "d-subj",
+        content: "SUBJECT_TAGGED_SECRET",
+        label: {
+          authority: "UserInput",
+          provenance: "SenderSupplied",
+          encryption_scope: { Subjects: ["alice"] },
+        },
+      },
+      { id: "d-keep", content: "KEEP_THIS_VALUE", label: "app_state" },
+    ],
+  });
+  assert.ok(appended.body.includes("KEY_TAGGED_SECRET"));
+  assert.ok(appended.body.includes("SUBJECT_TAGGED_SECRET"));
+  assert.ok(appended.body.includes("KEEP_THIS_VALUE"));
+
+  const erased = appended.layout.erase({ keyIds: ["key-42"], subjects: ["alice"] });
+  assert.ok((erased.report["erased_keys"] as string[]).includes("key-42"));
+  const relowered = erased.layout.lower();
+  assert.ok(!relowered.body.includes("KEY_TAGGED_SECRET"));
+  assert.ok(!relowered.body.includes("SUBJECT_TAGGED_SECRET"));
+  assert.ok(relowered.body.includes("KEEP_THIS_VALUE"));
+});
+
+test("wave 1-2 controls lower into the request body", () => {
+  const compiled = new ContextBuilder("Anthropic", "claude-sonnet-5-5", {
+    structuredOutput: {
+      name: "ans",
+      schema: { type: "object", properties: { ok: { type: "boolean" } } },
+      strict: true,
+    },
+    toolChoice: "Auto",
+    serverTools: ["CodeExecution"],
+    parallelToolCalls: false,
+  })
+    .system("sys", "Be concise.")
+    .tool("lookup", "Fetch an order.", { type: "object" })
+    .user("Where is order 7?")
+    .compile();
+
+  const parsed = JSON.parse(compiled.body) as {
+    output_config: { format: { type: string } };
+    tool_choice: { type: string; disable_parallel_tool_use: boolean };
+    tools: { type?: string }[];
+  };
+  assert.equal(parsed.output_config.format.type, "json_schema");
+  assert.deepEqual(parsed.tool_choice, { type: "auto", disable_parallel_tool_use: true });
+  assert.ok(parsed.tools.some((t) => t.type === "code_execution_20250522"));
+});
+
+test("ReplyStream.push handles invalid UTF-8 byte 0xFF before event boundary", () => {
+  const layout = agent().compile().layout;
+  const stream = layout.streamReply();
+  const prefix = new Uint8Array([0x3a, 0x20, 0xff, 0x0a, 0x0a, 0x3a, 0x20, 0x70, 0x0a]);
+  const first = stream.push(prefix);
+  assert.deepEqual(first, []);
+  const rest = sse(events);
+  const tail = new Uint8Array(1 + rest.length);
+  tail[0] = 0x0a;
+  tail.set(rest, 1);
+  const deltas = stream.push(tail);
+  assert.deepEqual(deltas, [
+    { kind: "reasoning", text: "Hm." },
+    { kind: "text", text: "Let me " },
+    { kind: "text", text: "look 📦" },
+  ]);
+  assert.equal(stream.finish().toJson(), layout.parseReply(body).toJson());
+});

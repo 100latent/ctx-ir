@@ -110,13 +110,20 @@ pub fn plan_cache_with(
     }
     static_breakpoints.sort_by_key(|b| b.zone);
 
-    let stable_zones: Vec<serde_json::Value> = profile
+    let mut stable_zones: Vec<serde_json::Value> = profile
         .segments
         .iter()
         .filter(|s| s.stable)
         .flat_map(|s| s.first_zone..=s.last_zone.min(4))
         .map(|z| zone_value(layout, z))
         .collect();
+    let stable_includes_z0 = profile
+        .segments
+        .iter()
+        .any(|s| s.stable && s.first_zone == 0);
+    if stable_includes_z0 && !layout.server_tools().is_empty() {
+        stable_zones.push(serde_json::json!(layout.server_tools()));
+    }
     let stable_prefix_digest =
         sha256_hex(canonicalize_json_value(&serde_json::Value::Array(stable_zones))?.as_bytes());
 
@@ -136,6 +143,7 @@ pub fn plan_cache_with(
         static_breakpoints,
         tail_breakpoints: if caps.max_cache_breakpoints > 0 {
             caps.reserved_tail_breakpoints
+                .min(caps.max_cache_breakpoints)
         } else {
             0
         },

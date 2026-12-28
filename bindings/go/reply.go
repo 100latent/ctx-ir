@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+	"unicode/utf8"
 )
 
 // StopReason is why the model stopped. More can be added.
@@ -200,7 +201,7 @@ func (s *ReplyStream) Push(data []byte) ([]StreamDelta, error) {
 	err := call("stream_deltas", map[string]any{
 		"provider": s.provider, "data": lines,
 	}, &r)
-	if len(lines) == len(raw) {
+	if utf8.Valid(raw) {
 		s.read += r.Consumed
 	} else if r.Consumed >= len(lines) {
 		s.read = end

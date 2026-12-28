@@ -207,6 +207,7 @@ impl WireImage<'_> {
 pub(crate) fn wire_image<'a>(
     atom: &'a ContentAtom,
     id: &str,
+    provider: ProviderTarget,
 ) -> Result<Option<WireImage<'a>>, L3Error> {
     match atom {
         ContentAtom::MediaRef {
@@ -219,7 +220,7 @@ pub(crate) fn wire_image<'a>(
             Ok(Some(WireImage {
                 mime_type,
                 source,
-                billed_tokens: crate::media::billed_media_tokens(atom),
+                billed_tokens: crate::media::billed_media_tokens_for(atom, provider),
             }))
         }
         _ => Ok(None),
@@ -238,6 +239,7 @@ pub(crate) fn part_is_wrapped(part: &LoweredTurnPart) -> bool {
 /// and assistant parts are handled by each lowering.
 pub(crate) fn user_item_image<'a>(
     item: &UserOrTurnPart<'a>,
+    provider: ProviderTarget,
 ) -> Result<Option<(WireImage<'a>, Option<&'a str>)>, L3Error> {
     match item {
         UserOrTurnPart::Zone4Data {
@@ -245,16 +247,16 @@ pub(crate) fn user_item_image<'a>(
             text,
             atom,
             ..
-        } => Ok(wire_image(atom, unit_id)?.map(|img| (img, Some(*text)))),
+        } => Ok(wire_image(atom, unit_id, provider)?.map(|img| (img, Some(*text)))),
         UserOrTurnPart::Delta {
             delta_id,
             text,
             atom,
             ..
-        } => Ok(wire_image(atom, delta_id)?.map(|img| (img, Some(*text)))),
+        } => Ok(wire_image(atom, delta_id, provider)?.map(|img| (img, Some(*text)))),
         UserOrTurnPart::TurnPart(part) if part.role == TurnPartRole::UserText => {
             let caption = part_is_wrapped(part).then_some(part.rendered_content.as_str());
-            Ok(wire_image(&part.atom, &part.part_id)?.map(|img| (img, caption)))
+            Ok(wire_image(&part.atom, &part.part_id, provider)?.map(|img| (img, caption)))
         }
         UserOrTurnPart::TurnPart(_) => Ok(None),
     }
@@ -539,12 +541,17 @@ pub(crate) fn strip_cache_control_from_schema(node: &serde_json::Value) -> serde
 
 /// Whether a reasoning part goes into the request, given the part after it in its turn:
 /// state bound to the next part needs an assistant part there to carry it.
-pub(crate) fn sends_reasoning(part: &LoweredTurnPart, next: Option<&LoweredTurnPart>) -> bool {
-    crate::replay::bound_state(&part.role).is_none()
-        || next.is_some_and(|n| {
-            matches!(
-                n.role,
-                TurnPartRole::AssistantText | TurnPartRole::AssistantToolUse { .. }
-            )
-        })
+pub(crate) fn sends_reasoning(
+    part: &LoweredTurnPart,
+    next: Option<&LoweredTurnPart>,
+    target: ProviderTarget,
+) -> bool {
+    crate::replay::is_replayable(&part.role, &part.atom, target)
+        && (crate::replay::bound_state_for(&part.role, target).is_none()
+            || next.is_some_and(|n| {
+                matches!(
+                    n.role,
+                    TurnPartRole::AssistantText | TurnPartRole::AssistantToolUse { .. }
+                )
+            }))
 }

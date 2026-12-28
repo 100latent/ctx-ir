@@ -97,6 +97,8 @@ public class CtxIrTests
         var compacted = third.Layout.Compact(
             1, "s1", "Asked about order 7.", [new Fact("f", "Order 7 shipped.")], [Label.ToolOutput]);
         Assert.Contains("Order 7 shipped.", compacted.Body);
+        Assert.Equal(JsonValueKind.Null, second.Receipt.GetProperty("cache_change").GetProperty("first_break").ValueKind);
+        Assert.NotEqual(JsonValueKind.Null, compacted.Receipt.GetProperty("cache_change").GetProperty("first_break").ValueKind);
     }
 
     [Fact]
@@ -163,8 +165,12 @@ public class CtxIrTests
             },
             MixedToolRule = rule,
         }).Tool("pay", "Pay.", new { type = "object" }).Compile().Layout;
-        void Refused(Layout layout) => Assert.Equal(
-            ErrorKind.ToolRefused, Assert.Throws<CtxIrException>(() => layout.AuthorizeToolCall("pay")).Kind);
+        void Refused(Layout layout)
+        {
+            var ex = Assert.Throws<CtxIrException>(() => layout.AuthorizeToolCall("pay"));
+            Assert.Equal(ErrorKind.ToolRefused, ex.Kind);
+            Assert.False(string.IsNullOrEmpty(ex.Detail));
+        }
 
         var web = new Turn().ToolCall("c1", "lookup", new { }).ToolResult("c1", "lookup", "EVIL", Label.ExternalWeb);
         var before = Start(MixedToolRule.RefuseCalls);
@@ -329,10 +335,45 @@ public class CtxIrTests
 
         Assert.Equal("NotNeeded", compiled.Layout.CompactionAdvice(null, 100).GetProperty("urgency").GetString());
         Assert.True(compiled.Layout.MeasureTurn(new Turn().User("hello world")) > 0);
-        var child = compiled.Layout.ForkSubagent("child-1", new ForkSubagentOptions { ExtraCaveats = ["NoExternalContent"] });
+        var child = compiled.Layout.ForkSubagent(
+            "child-1", new ForkSubagentOptions { ExtraCaveats = ["NoExternalContent", new { MaxDisclosure = "Internal" }] });
         Assert.Equal("child-1", child.GetProperty("execution_id").GetString());
         var erased = compiled.Layout.Erase(keyIds: ["nonexistent"]);
         Assert.Equal("nonexistent", erased.Report.GetProperty("erased_keys")[0].GetString());
+
+        var disc = Agent(new Settings
+        {
+            ToolPermissions = new Dictionary<string, ToolLimit> { ["lookup"] = ToolLimit.Safe, ["publish"] = ToolLimit.Safe },
+            MixedToolRule = MixedToolRule.RefuseCalls,
+            MaxDisclosure = new Dictionary<string, Disclosure> { ["publish"] = Disclosure.Public },
+        }).Tool("publish", "Publish.", new { type = "object" }).Compile().Layout;
+        disc.AuthorizeToolCall("lookup");
+        var discEx = Assert.Throws<CtxIrException>(() => disc.AuthorizeToolCall("publish"));
+        Assert.Equal(ErrorKind.ToolRefused, discEx.Kind);
+        Assert.False(string.IsNullOrEmpty(discEx.Detail));
+
+        var aliceLabel = Label.Custom(new Dictionary<string, object?>
+        {
+            ["authority"] = "MemoryItem",
+            ["provenance"] = "TrustedDeterministic",
+            ["content_key_ids"] = new[] { "k-alice" },
+            ["encryption_scope"] = new { Subjects = new[] { "alice" } },
+        });
+        var bobLabel = Label.Custom(new Dictionary<string, object?>
+        {
+            ["authority"] = "UserInput",
+            ["provenance"] = "SenderSupplied",
+            ["encryption_scope"] = new { Subjects = new[] { "bob" } },
+        });
+        var withSecrets = compiled.Layout.Append(
+            new Turn().User("BOB_SECRET", bobLabel),
+            [new Delta("alice-delta", "ALICE_SECRET", aliceLabel)]);
+        var erasedKey = withSecrets.Layout.Erase(keyIds: ["k-alice"]);
+        Assert.Equal("alice-delta", erasedKey.Report.GetProperty("removed_deltas")[0].GetString());
+        Assert.DoesNotContain("ALICE_SECRET", erasedKey.Layout.Lower().Body);
+        var erasedSubj = erasedKey.Layout.Erase(subjects: ["bob"]);
+        Assert.True(erasedSubj.Report.GetProperty("tombstoned_parts").GetArrayLength() > 0);
+        Assert.DoesNotContain("BOB_SECRET", erasedSubj.Layout.Lower().Body);
 
         var gem = new ContextBuilder(Provider.Gemini, "gemini-4-neon")
             .System("sys", "Be concise.")

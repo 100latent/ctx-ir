@@ -68,7 +68,7 @@ pub(super) fn select(
                 true
             } else {
                 stopped = true;
-                degrade_to_alternate(&mut unit, &alternates, &input.policy, oracle, cap_left)
+                degrade_to_alternate(&mut unit, &alternates, &input.policy, oracle, cap_left)?
             };
             if fits {
                 cap_left -= unit.token_cost;
@@ -135,11 +135,15 @@ pub(super) fn select(
     if !dropped_turns.is_empty() && crate::replay::needs_unchanged_history(&input.target_model) {
         // The budget keeps counting what is removed here, so what is kept never depends on
         // how much reasoning a dropped turn takes with it.
-        for turn in &mut kept_rev {
+        kept_rev.retain_mut(|turn| {
             if let Some(stripped) = without_reasoning(&turn.group) {
+                if stripped.parts.is_empty() {
+                    return false;
+                }
                 turn.group = stripped;
             }
-        }
+            true
+        });
     }
     dropped_turns.sort_by_key(|o| o.score_bp);
     omissions.extend(dropped_turns);
@@ -170,9 +174,9 @@ fn degrade_to_alternate(
     policy: &AttemptPolicy,
     oracle: &dyn MeasureOracle,
     cap_left: u32,
-) -> bool {
+) -> Result<bool, CompileError> {
     if unit.verifiable_claim || unit.redacted {
-        return false;
+        return Ok(false);
     }
     let mut richest_first: Vec<&AlternateForm> = alternates.iter().collect();
     richest_first.sort_by_key(|a| Reverse(a.form));
@@ -186,9 +190,9 @@ fn degrade_to_alternate(
         // An alternate is a degraded copy of the same content under the same label, so it
         // gets the same verdict as the unit: admitted in full. Should a rule ever judge it
         // differently, the alternate is skipped rather than passed through unprojected.
-        if !matches!(decision, IfcDecision::AdmitFull { .. }) {
+        let IfcDecision::AdmitFull { elide_standing } = decision else {
             continue;
-        }
+        };
         let projected = project_atom(&alt.atom, &unit.unit_id, &unit.display_name, decision);
         let cost = oracle.measure_unit(
             &projected,
@@ -198,11 +202,12 @@ fn degrade_to_alternate(
         );
         if cost <= cap_left {
             unit.selected_form = alt.form;
+            unit.producer_digest_sha256 = Some(canonical_atom_digest(&projected)?);
             unit.effective_atom = projected;
             unit.token_cost = cost;
-            unit.producer_digest_sha256 = Some(alt.producer_digest_sha256.clone());
-            return true;
+            unit.elided_standing = elide_standing;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }

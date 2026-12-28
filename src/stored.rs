@@ -291,6 +291,14 @@ pub fn from_session_json(json: &str) -> Result<SessionSnapshot, StoredLayoutErro
         .layout
         .verify()
         .map_err(StoredLayoutError::Inconsistent)?;
+    if let Some(ref rendered) = body.snapshot.rendered_layout {
+        rendered.verify().map_err(StoredLayoutError::Inconsistent)?;
+    }
+    if body.snapshot.calibration.has_zero_permille() {
+        return Err(StoredLayoutError::Malformed(
+            "calibration has observations > 0 with max_permille == 0".into(),
+        ));
+    }
     Ok(body.snapshot)
 }
 
@@ -318,17 +326,29 @@ pub fn from_signed_json(
     json: &str,
     verify: impl FnOnce(&[u8], &str) -> bool,
 ) -> Result<L2Layout, StoredLayoutError> {
-    let env: SignedEnvelope =
-        serde_json::from_str(json).map_err(|e| StoredLayoutError::Malformed(e.to_string()))?;
-    if env.layout_version < OLDEST_LAYOUT_VERSION || env.layout_version > LAYOUT_VERSION {
-        return Err(StoredLayoutError::UnsupportedVersion {
-            found: Some(env.layout_version),
-            oldest: OLDEST_LAYOUT_VERSION,
-            newest: LAYOUT_VERSION,
-        });
+    let malformed = |e: serde_json::Error| StoredLayoutError::Malformed(e.to_string());
+    let header: Header = serde_json::from_str(json).map_err(malformed)?;
+    match header.layout_version {
+        Some(OLDEST_LAYOUT_VERSION..=LAYOUT_VERSION) => {}
+        found => {
+            return Err(StoredLayoutError::UnsupportedVersion {
+                found,
+                oldest: OLDEST_LAYOUT_VERSION,
+                newest: LAYOUT_VERSION,
+            })
+        }
     }
+    let env: SignedEnvelope = serde_json::from_str(json).map_err(malformed)?;
     if !verify(env.payload.as_bytes(), &env.signature) {
         return Err(StoredLayoutError::InvalidSignature);
+    }
+    let inner_header: Header = serde_json::from_str(&env.payload).map_err(malformed)?;
+    if inner_header.layout_version != Some(env.layout_version) {
+        return Err(StoredLayoutError::UnsupportedVersion {
+            found: inner_header.layout_version,
+            oldest: env.layout_version,
+            newest: env.layout_version,
+        });
     }
     from_json(&env.payload)
 }
@@ -359,15 +379,19 @@ pub fn from_hmac_signed_json(
     json: &str,
     resolve_key: impl FnOnce(Option<&str>) -> Option<Vec<u8>>,
 ) -> Result<L2Layout, StoredLayoutError> {
-    let env: SignedEnvelope =
-        serde_json::from_str(json).map_err(|e| StoredLayoutError::Malformed(e.to_string()))?;
-    if env.layout_version < OLDEST_LAYOUT_VERSION || env.layout_version > LAYOUT_VERSION {
-        return Err(StoredLayoutError::UnsupportedVersion {
-            found: Some(env.layout_version),
-            oldest: OLDEST_LAYOUT_VERSION,
-            newest: LAYOUT_VERSION,
-        });
+    let malformed = |e: serde_json::Error| StoredLayoutError::Malformed(e.to_string());
+    let header: Header = serde_json::from_str(json).map_err(malformed)?;
+    match header.layout_version {
+        Some(OLDEST_LAYOUT_VERSION..=LAYOUT_VERSION) => {}
+        found => {
+            return Err(StoredLayoutError::UnsupportedVersion {
+                found,
+                oldest: OLDEST_LAYOUT_VERSION,
+                newest: LAYOUT_VERSION,
+            })
+        }
     }
+    let env: SignedEnvelope = serde_json::from_str(json).map_err(malformed)?;
     if env.alg.as_deref() != Some("HS256") {
         return Err(StoredLayoutError::InvalidSignature);
     }
@@ -380,6 +404,14 @@ pub fn from_hmac_signed_json(
     );
     if !verify_hmac_sha256_hex(&key, &signing_input, &env.signature) {
         return Err(StoredLayoutError::InvalidSignature);
+    }
+    let inner_header: Header = serde_json::from_str(&env.payload).map_err(malformed)?;
+    if inner_header.layout_version != Some(env.layout_version) {
+        return Err(StoredLayoutError::UnsupportedVersion {
+            found: inner_header.layout_version,
+            oldest: env.layout_version,
+            newest: env.layout_version,
+        });
     }
     from_json(&env.payload)
 }
@@ -406,17 +438,29 @@ pub fn from_signed_session_json(
     json: &str,
     verify: impl FnOnce(&[u8], &str) -> bool,
 ) -> Result<SessionSnapshot, StoredLayoutError> {
-    let env: SignedSessionEnvelope =
-        serde_json::from_str(json).map_err(|e| StoredLayoutError::Malformed(e.to_string()))?;
-    if env.session_version != SESSION_VERSION {
-        return Err(StoredLayoutError::UnsupportedVersion {
-            found: Some(env.session_version),
-            oldest: SESSION_VERSION,
-            newest: SESSION_VERSION,
-        });
+    let malformed = |e: serde_json::Error| StoredLayoutError::Malformed(e.to_string());
+    let header: SessionHeader = serde_json::from_str(json).map_err(malformed)?;
+    match header.session_version {
+        Some(SESSION_VERSION) => {}
+        found => {
+            return Err(StoredLayoutError::UnsupportedVersion {
+                found,
+                oldest: SESSION_VERSION,
+                newest: SESSION_VERSION,
+            })
+        }
     }
+    let env: SignedSessionEnvelope = serde_json::from_str(json).map_err(malformed)?;
     if !verify(env.payload.as_bytes(), &env.signature) {
         return Err(StoredLayoutError::InvalidSignature);
+    }
+    let inner_header: SessionHeader = serde_json::from_str(&env.payload).map_err(malformed)?;
+    if inner_header.session_version != Some(env.session_version) {
+        return Err(StoredLayoutError::UnsupportedVersion {
+            found: inner_header.session_version,
+            oldest: env.session_version,
+            newest: env.session_version,
+        });
     }
     from_session_json(&env.payload)
 }
@@ -447,15 +491,19 @@ pub fn from_hmac_signed_session_json(
     json: &str,
     resolve_key: impl FnOnce(Option<&str>) -> Option<Vec<u8>>,
 ) -> Result<SessionSnapshot, StoredLayoutError> {
-    let env: SignedSessionEnvelope =
-        serde_json::from_str(json).map_err(|e| StoredLayoutError::Malformed(e.to_string()))?;
-    if env.session_version != SESSION_VERSION {
-        return Err(StoredLayoutError::UnsupportedVersion {
-            found: Some(env.session_version),
-            oldest: SESSION_VERSION,
-            newest: SESSION_VERSION,
-        });
+    let malformed = |e: serde_json::Error| StoredLayoutError::Malformed(e.to_string());
+    let header: SessionHeader = serde_json::from_str(json).map_err(malformed)?;
+    match header.session_version {
+        Some(SESSION_VERSION) => {}
+        found => {
+            return Err(StoredLayoutError::UnsupportedVersion {
+                found,
+                oldest: SESSION_VERSION,
+                newest: SESSION_VERSION,
+            })
+        }
     }
+    let env: SignedSessionEnvelope = serde_json::from_str(json).map_err(malformed)?;
     if env.alg.as_deref() != Some("HS256") {
         return Err(StoredLayoutError::InvalidSignature);
     }
@@ -468,6 +516,14 @@ pub fn from_hmac_signed_session_json(
     );
     if !verify_hmac_sha256_hex(&key, &signing_input, &env.signature) {
         return Err(StoredLayoutError::InvalidSignature);
+    }
+    let inner_header: SessionHeader = serde_json::from_str(&env.payload).map_err(malformed)?;
+    if inner_header.session_version != Some(env.session_version) {
+        return Err(StoredLayoutError::UnsupportedVersion {
+            found: inner_header.session_version,
+            oldest: env.session_version,
+            newest: env.session_version,
+        });
     }
     from_session_json(&env.payload)
 }

@@ -12,6 +12,7 @@ use std::collections::HashSet;
 /// them.
 const RESERVED_REQUEST_KEYS: &[&str] = &[
     "max_tokens",
+    "mcp_servers",
     "messages",
     "model",
     "stop_sequences",
@@ -79,6 +80,44 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     b.push_literal("{\"max_tokens\":");
     b.push_literal(&max_tokens.to_string());
 
+    let mcp_servers: Vec<(usize, serde_json::Value)> = layout
+        .server_tools
+        .iter()
+        .enumerate()
+        .filter_map(|(si, st)| match st {
+            crate::l0::ServerTool::RemoteMcp {
+                server_label,
+                server_url,
+                ..
+            } => Some((
+                si,
+                serde_json::json!({
+                    "name": server_label,
+                    "type": "url",
+                    "url": server_url,
+                }),
+            )),
+            _ => None,
+        })
+        .collect();
+    if !mcp_servers.is_empty() {
+        b.push_literal(",\"mcp_servers\":[");
+        for (i, (si, entry)) in mcp_servers.iter().enumerate() {
+            if i > 0 {
+                b.push_literal(",");
+            }
+            b.push_raw_json_slot(
+                entry,
+                SlotMeta {
+                    origin: ProvenanceOrigin::TrustedDeterministic,
+                    producer_ref: format!("server_tool:{si}:mcp_server"),
+                    security_label: SecurityLabel::bottom(),
+                },
+            )?;
+        }
+        b.push_literal("]");
+    }
+
     // Group Zone 4 data (user role) + Zone 5 chronological entries into alternating user/assistant messages.
     let mut grouped_messages: Vec<(&'static str, Vec<UserOrTurnPart<'_>>)> = Vec::new();
 
@@ -108,12 +147,28 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     }
     // (message index, part index, blocks contributed) at the end of each Zone 5 entry.
     let mut zone5_entry_ends: Vec<(usize, usize, usize)> = Vec::new();
+    let has_pixels = |atom: &ContentAtom| {
+        matches!(
+            atom,
+            ContentAtom::MediaRef {
+                source: Some(_),
+                ..
+            }
+        )
+    };
     for entry in &layout.zone5_history_and_deltas.entries {
+        let mut emitted_blocks = 0usize;
+        let mut emitted_parts = 0usize;
         match entry {
             TailEntry::Turn(turn) => {
                 for part in &turn.parts {
-                    if !caps.replays_reasoning
-                        && matches!(part.role, TurnPartRole::AssistantReasoning { .. })
+                    if matches!(part.role, TurnPartRole::AssistantReasoning { .. })
+                        && (!caps.replays_reasoning
+                            || !crate::replay::is_replayable(
+                                &part.role,
+                                &part.atom,
+                                ProviderTarget::Anthropic,
+                            ))
                     {
                         continue;
                     }
@@ -123,6 +178,12 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                         "user"
                     };
                     push_grouped_part(&mut grouped_messages, role, UserOrTurnPart::TurnPart(part));
+                    emitted_parts += 1;
+                    emitted_blocks += 1 + usize::from(
+                        part.role == TurnPartRole::UserText
+                            && has_pixels(&part.atom)
+                            && part_is_wrapped(part),
+                    );
                 }
             }
             TailEntry::Delta(delta) => {
@@ -136,36 +197,22 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                         atom: &delta.atom,
                     },
                 );
+                emitted_parts += 1;
+                emitted_blocks += 1 + usize::from(has_pixels(&delta.atom));
             }
         }
-        // Content blocks this entry adds: one per part, plus the wrapper text in front of
-        // a wrapped user image or a delta image.
-        let has_pixels = |atom: &ContentAtom| {
-            matches!(
-                atom,
-                ContentAtom::MediaRef {
-                    source: Some(_),
-                    ..
-                }
-            )
-        };
-        let blocks = match entry {
-            TailEntry::Turn(turn) => turn
-                .parts
-                .iter()
-                .map(|p| {
-                    1 + usize::from(
-                        p.role == TurnPartRole::UserText
-                            && has_pixels(&p.atom)
-                            && part_is_wrapped(p),
-                    )
-                })
-                .sum(),
-            TailEntry::Delta(d) => 1 + usize::from(has_pixels(&d.atom)),
-        };
-        if let Some((_, parts)) = grouped_messages.last() {
-            zone5_entry_ends.push((grouped_messages.len() - 1, parts.len() - 1, blocks));
+        if emitted_parts > 0 {
+            if let Some((_, parts)) = grouped_messages.last() {
+                zone5_entry_ends.push((
+                    grouped_messages.len() - 1,
+                    parts.len() - 1,
+                    emitted_blocks,
+                ));
+            }
         }
+    }
+    if grouped_messages.is_empty() {
+        return Err(L3Error::EmptyConversation);
     }
 
     let system_blocks = collect_trusted_system_blocks(layout)?;
@@ -212,9 +259,9 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     } else {
         "\"cache_control\":{\"type\":\"ephemeral\"},"
     };
-    let tail_bp = zone5_entry_ends.last().and_then(|&(m, p, _)| {
-        // Thinking blocks cannot carry `cache_control`; fall back to the preceding
-        // non-reasoning block inside the same message when present.
+    // Thinking blocks cannot carry `cache_control`; fall back to the preceding
+    // non-reasoning block inside the same message when present.
+    let fallback_non_reasoning = |m: usize, p: usize| -> Option<(usize, usize)> {
         let (_, parts) = grouped_messages.get(m)?;
         let is_reasoning_at = |idx: usize| {
             matches!(
@@ -231,20 +278,27 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         } else {
             Some((m, p))
         }
-    });
+    };
+    let tail_bp = if caps.reserved_tail_breakpoints > 0 && static_used < max_anthropic_breakpoints {
+        zone5_entry_ends
+            .last()
+            .and_then(|&(m, p, _)| fallback_non_reasoning(m, p))
+    } else {
+        None
+    };
     let lookback_bp = match zone5_entry_ends.as_slice() {
         [.., (pm, pp, _), (_, _, last_blocks)]
             if *last_blocks > cache_lookback_blocks
                 && static_used + 2 <= max_anthropic_breakpoints =>
         {
-            Some((*pm, *pp))
+            fallback_non_reasoning(*pm, *pp)
         }
         _ => None,
     };
 
     // Track last Zone4 part index inside grouped_messages[0] if any
     let z4_bp_part_idx = if place_z4_msg_bp {
-        Some(layout.zone4_mission_memory.len() - 1)
+        layout.zone4_mission_memory.len().checked_sub(1)
     } else {
         None
     };
@@ -264,7 +318,7 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 tail_bp == Some((msg_idx, p_idx)) || lookback_bp == Some((msg_idx, p_idx));
             // An image goes as an `image` block, after its `<retrieved-data>` wrapper text
             // when it has one. A breakpoint goes on the image, the item's last block.
-            if let Some((img, caption)) = user_item_image(item)? {
+            if let Some((img, caption)) = user_item_image(item, ProviderTarget::Anthropic)? {
                 let meta = item_meta(item);
                 if let Some(text) = caption {
                     b.push_literal("{\"text\":");
@@ -423,7 +477,9 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                         b.push_literal("\"content\":");
                         // A tool result's image goes inside its content, after the
                         // wrapper text.
-                        if let Some(img) = wire_image(&part.atom, &part.part_id)? {
+                        if let Some(img) =
+                            wire_image(&part.atom, &part.part_id, ProviderTarget::Anthropic)?
+                        {
                             b.push_literal("[{\"text\":");
                             b.push_json_string_slot(&part.rendered_content, meta.clone())?;
                             b.push_literal(",\"type\":\"text\"},{");
@@ -594,8 +650,13 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
         b.push_literal(&format!(",\"output_config\":{config}"));
     }
 
-    if params.tool_choice.is_some()
-        || (params.parallel_tool_calls == Some(false) && !layout.zone0_tool_catalog.is_empty())
+    let has_any_tools = !layout.zone0_tool_catalog.is_empty() || !layout.server_tools.is_empty();
+    if params.tool_choice.is_some() && !has_any_tools {
+        return Err(L3Error::ValidationFailed(
+            "Anthropic tool_choice requires at least one declared or server tool".into(),
+        ));
+    }
+    if params.tool_choice.is_some() || (params.parallel_tool_calls == Some(false) && has_any_tools)
     {
         if params.extra.contains_key("tool_choice") {
             return Err(L3Error::ValidationFailed(
@@ -685,6 +746,11 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                     blocked_domains,
                     max_uses,
                 } => {
+                    if !allowed_domains.is_empty() && !blocked_domains.is_empty() {
+                        return Err(L3Error::ValidationFailed(
+                            "Anthropic web_search cannot specify both allowed_domains and blocked_domains".into(),
+                        ));
+                    }
                     let mut m = serde_json::Map::new();
                     if !allowed_domains.is_empty() {
                         m.insert("allowed_domains".into(), serde_json::json!(allowed_domains));
@@ -705,14 +771,25 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
                 }),
                 crate::l0::ServerTool::RemoteMcp {
                     server_label,
-                    server_url,
                     allowed_tools,
-                } => serde_json::json!({
-                    "allowed_tools": allowed_tools,
-                    "name": server_label,
-                    "type": "mcp_toolset",
-                    "url": server_url
-                }),
+                    ..
+                } => {
+                    let mut m = serde_json::Map::new();
+                    if !allowed_tools.is_empty() {
+                        let mut configs = serde_json::Map::new();
+                        for tool in allowed_tools {
+                            configs.insert(tool.clone(), serde_json::json!({"enabled": true}));
+                        }
+                        m.insert("configs".into(), serde_json::Value::Object(configs));
+                        m.insert(
+                            "default_config".into(),
+                            serde_json::json!({"enabled": false}),
+                        );
+                    }
+                    m.insert("mcp_server_name".into(), serde_json::json!(server_label));
+                    m.insert("type".into(), serde_json::json!("mcp_toolset"));
+                    serde_json::Value::Object(m)
+                }
                 other => {
                     return Err(L3Error::ValidationFailed(format!(
                         "Anthropic does not support server tool {other:?}"

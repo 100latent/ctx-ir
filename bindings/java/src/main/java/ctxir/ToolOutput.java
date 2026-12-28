@@ -13,6 +13,10 @@ import java.util.Map;
  * @param sources the version of each source the tool read
  */
 public record ToolOutput(String callId, Object content, Label label, boolean isError, Map<String, String> sources) {
+    public ToolOutput {
+        sources = sources == null ? Map.of() : Map.copyOf(sources);
+    }
+
     public ToolOutput(String callId, Object content) {
         this(callId, content, null, false, Map.of());
     }

@@ -33,21 +33,31 @@ if TYPE_CHECKING:
 __all__ = [
     "CacheExplanation",
     "Compiled",
+    "Content",
     "ContextBuilder",
     "CtxIrError",
     "Delta",
+    "Disclosure",
     "EraseResult",
     "ErrorKind",
     "Fact",
+    "FactStatus",
     "GeminiCachedSplit",
     "Image",
+    "ImageMime",
+    "Label",
     "Layout",
     "Lineage",
+    "Priority",
+    "Provenance",
+    "Provider",
+    "Reasoning",
     "Reply",
     "ReplyStream",
     "Stale",
     "StreamDelta",
     "ToolCall",
+    "ToolLimit",
     "ToolOutput",
     "Turn",
     "Usage",
@@ -558,15 +568,22 @@ class Reply:
 
     @classmethod
     def _from(cls, result: dict[str, Any]) -> Reply:
-        usage = result.pop("usage")
-        calls = [ToolCall(**call) for call in result.pop("tool_calls")]
+        usage = result.get("usage")
+        calls = [ToolCall(**call) for call in result["tool_calls"]]
         return cls(
+            text=result["text"],
+            reasoning=result["reasoning"],
             tool_calls=calls,
+            stop_reason=result["stop_reason"],
+            other_stop_reason=result["other_stop_reason"],
             usage=Usage(**usage) if usage else None,
-            citations=result.pop("citations", []),
-            server_tool_exchanges=result.pop("server_tool_exchanges", []),
-            _json=result.pop("reply"),
-            **result,
+            discarded_tool_calls=result["discarded_tool_calls"],
+            label=result["label"],
+            id=result["id"],
+            model=result["model"],
+            _json=result["reply"],
+            citations=list(result.get("citations") or ()),
+            server_tool_exchanges=list(result.get("server_tool_exchanges") or ()),
         )
 
 

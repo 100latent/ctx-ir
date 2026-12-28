@@ -291,6 +291,8 @@ impl ServerToolExchange {
                 | "web_search_call"
                 | "mcp_call"
                 | "mcp_list_tools"
+                | "mcp_tool_use"
+                | "mcp_tool_result"
                 | "grounding"
                 | "url_context"
         )
@@ -327,7 +329,11 @@ pub(crate) fn parse_arguments(raw: &str) -> Result<Value, String> {
     if raw.trim().is_empty() {
         return Ok(Value::Object(Default::default()));
     }
-    serde_json::from_str(raw).map_err(|e| format!("tool arguments are not JSON: {e}"))
+    match serde_json::from_str::<Value>(raw) {
+        Ok(v @ Value::Object(_)) => Ok(v),
+        Ok(_) => Err("tool arguments must be a JSON object".into()),
+        Err(e) => Err(format!("tool arguments are not JSON: {e}")),
+    }
 }
 
 // ----- Labels ----------------------------------------------------------------------------
@@ -370,7 +376,7 @@ pub fn label_model_output(history: &mut [TurnGroup]) {
     let mut read: Option<SecurityLabel> = None;
     for group in history {
         for part in &mut group.parts {
-            if part.role.is_assistant() {
+            if part.role.is_assistant() || matches!(part.role, TurnPartRole::ToolResult { .. }) {
                 if let Some(read) = &read {
                     part.label = part.label.join(read);
                 }
@@ -860,8 +866,12 @@ impl Calibration {
         if self.observations == 0 {
             1_000
         } else {
-            self.max_permille
+            self.max_permille.max(1)
         }
+    }
+
+    pub(crate) fn has_zero_permille(&self) -> bool {
+        self.observations > 0 && self.max_permille == 0
     }
 
     /// How many requests were recorded.

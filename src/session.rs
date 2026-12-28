@@ -193,9 +193,9 @@ impl<O: MeasureOracle> Session<O> {
     ) -> Result<Self, CompilePipelineError> {
         snapshot.layout.verify()?;
         let rendered_layout = match snapshot.rendered_layout {
-            Some(rendered) => {
-                rendered.verify()?;
-                rendered
+            Some(r) => {
+                r.verify()?;
+                r
             }
             None => snapshot.layout.clone(),
         };
@@ -358,30 +358,45 @@ impl<O: MeasureOracle> Session<O> {
                 .into());
             }
             for (tool, old_max) in &old_tp.max_provenance {
-                if let Some(new_max) = new_tp.max_provenance.get(tool) {
-                    if new_max > old_max {
-                        return Err(CompileError::InconsistentState(format!(
-                            "tighten_policy cannot widen max_provenance for tool '{tool}'"
-                        ))
-                        .into());
+                let Some(new_max) = new_tp.max_provenance.get(tool) else {
+                    return Err(CompileError::InconsistentState(format!(
+                        "tighten_policy cannot remove max_provenance entry for tool '{tool}'"
+                    ))
+                    .into());
+                };
+                if new_max > old_max {
+                    return Err(CompileError::InconsistentState(format!(
+                        "tighten_policy cannot widen max_provenance for tool '{tool}'"
+                    ))
+                    .into());
+                }
+            }
+            if old_tp.when_mixed == crate::permissions::MixedToolRule::RedactContent {
+                if let Some(old_strictest) = old_tp.max_provenance.values().min() {
+                    match new_tp.max_provenance.values().min() {
+                        Some(new_strictest) if new_strictest <= old_strictest => {}
+                        _ => {
+                            return Err(CompileError::InconsistentState(
+                                "tighten_policy cannot loosen strictest RedactContent max_provenance"
+                                    .into(),
+                            )
+                            .into());
+                        }
                     }
                 }
             }
             for (tool, old_disc) in &old_tp.max_disclosure {
-                match new_tp.max_disclosure.get(tool) {
-                    None => {
-                        return Err(CompileError::InconsistentState(format!(
-                            "tighten_policy cannot remove max_disclosure for tool '{tool}'"
-                        ))
-                        .into());
-                    }
-                    Some(new_disc) if new_disc > old_disc => {
-                        return Err(CompileError::InconsistentState(format!(
-                            "tighten_policy cannot widen max_disclosure for tool '{tool}'"
-                        ))
-                        .into());
-                    }
-                    Some(_) => {}
+                let Some(new_disc) = new_tp.max_disclosure.get(tool) else {
+                    return Err(CompileError::InconsistentState(format!(
+                        "tighten_policy cannot remove max_disclosure entry for tool '{tool}'"
+                    ))
+                    .into());
+                };
+                if new_disc > old_disc {
+                    return Err(CompileError::InconsistentState(format!(
+                        "tighten_policy cannot widen max_disclosure for tool '{tool}'"
+                    ))
+                    .into());
                 }
             }
         }

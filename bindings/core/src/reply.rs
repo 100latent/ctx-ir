@@ -9,7 +9,7 @@ use ctx_ir::{
     lineage::Lineage,
     receipt::CacheFingerprint,
     replay::needs_unchanged_history,
-    response::{ModelResponse, StopReason, TokenUsage, ToolOutput},
+    response::{Citation, ModelResponse, ServerToolExchange, StopReason, TokenUsage, ToolOutput},
     FramingAwareOracle, L2Layout, Session,
 };
 use serde::{Deserialize, Serialize};
@@ -61,9 +61,9 @@ pub(crate) struct ReplyJson {
     other_stop_reason: Option<String>,
     usage: Option<TokenUsage>,
     discarded_tool_calls: usize,
+    citations: Vec<Citation>,
+    server_tool_exchanges: Vec<ServerToolExchange>,
     label: SecurityLabel,
-    citations: Vec<Value>,
-    server_tool_exchanges: Vec<Value>,
     /// [`StoredReply`], kept as a string so no host JSON parser rewrites its numbers.
     reply: String,
 }
@@ -140,17 +140,9 @@ impl ReplyJson {
             other_stop_reason,
             usage: response.usage,
             discarded_tool_calls: response.discarded_tool_calls,
+            citations: response.citations.clone(),
+            server_tool_exchanges: response.server_tool_exchanges.clone(),
             label: response.label().clone(),
-            citations: response
-                .citations
-                .iter()
-                .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
-                .collect(),
-            server_tool_exchanges: response
-                .server_tool_exchanges
-                .iter()
-                .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
-                .collect(),
             reply: to_json(&stored)?,
         })
     }

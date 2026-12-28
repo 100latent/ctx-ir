@@ -265,7 +265,7 @@ impl CacheFingerprint {
         if !spec.instruction_role.is_default() {
             settings["instruction_role"] = serde_json::json!(spec.instruction_role);
         }
-        if let Some(opening) = layout.opening_turn() {
+        if let Some(opening) = crate::providers::wire::opening_turn_to_send(layout) {
             settings["opening_turn"] = serde_json::json!(opening);
         }
         if !layout.context_profile().is_standard() {

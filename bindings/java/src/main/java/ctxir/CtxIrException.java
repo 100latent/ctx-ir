@@ -52,6 +52,10 @@ public final class CtxIrException extends RuntimeException {
         this(kind, message, null, null);
     }
 
+    CtxIrException(String kind, String message, String detail) {
+        this(kind, message, detail, null);
+    }
+
     CtxIrException(String kind, String message, String detail, BudgetShortfall budgetShortfall) {
         super(kind + ": " + message);
         Kind parsed;

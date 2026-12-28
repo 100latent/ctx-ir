@@ -2,10 +2,17 @@
 
 use ctx_ir::builder::ContextBuilder;
 use ctx_ir::l0::ProviderTarget;
-use ctx_ir::response::ResponseContext;
+use ctx_ir::response::{stream_deltas, ResponseContext};
 use ctx_ir::{compile_to_l2, FramingAwareOracle};
 use libfuzzer_sys::fuzz_target;
 use std::sync::OnceLock;
+
+const PROVIDERS: [ProviderTarget; 4] = [
+    ProviderTarget::Anthropic,
+    ProviderTarget::OpenAI,
+    ProviderTarget::OpenAiResponses,
+    ProviderTarget::Gemini,
+];
 
 fn contexts() -> &'static [ResponseContext; 4] {
     static CTXS: OnceLock<[ResponseContext; 4]> = OnceLock::new();
@@ -38,9 +45,23 @@ fuzz_target!(|data: &[u8]| {
             let _ = ctx.parse(&val);
         }
     }
+    for provider in PROVIDERS {
+        let _ = stream_deltas(provider, data);
+    }
     for ctx in ctxs {
         let mut parser = ctx.stream();
         let _ = parser.push(data);
         let _ = parser.finish();
+    }
+    if let Some((&selector, rest)) = data.split_first() {
+        let raw_chunk = (selector as usize % 16) + 1;
+        let chunk_size = raw_chunk.max(rest.len().div_ceil(64)).max(1);
+        for ctx in ctxs {
+            let mut parser = ctx.stream();
+            for chunk in rest.chunks(chunk_size) {
+                let _ = parser.push(chunk);
+            }
+            let _ = parser.finish();
+        }
     }
 });

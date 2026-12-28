@@ -346,8 +346,8 @@ pub fn compile_l2_to_gemini_cached_split(
     providers::gemini::lower_cached_split(layout, cached_content_name, ttl_seconds)
 }
 
-/// Like [`compile_l2_to_gemini_cached_split`], then validates the suffix and checks that
-/// its measured tokens fit within `layout.usable_input_budget`.
+/// Like [`compile_l2_to_gemini_cached_split`], then validates both artifacts and checks
+/// that their combined measured tokens fit within `layout.usable_input_budget`.
 pub fn compile_l2_to_gemini_cached_split_checked(
     layout: &L2Layout,
     cached_content_name: &str,
@@ -355,8 +355,10 @@ pub fn compile_l2_to_gemini_cached_split_checked(
     oracle: &dyn MeasureOracle,
 ) -> Result<GeminiCachedSplitArtifact, L3Error> {
     let split = compile_l2_to_gemini_cached_split(layout, cached_content_name, ttl_seconds)?;
+    validate_wire_artifact(&split.create_cached_content)?;
     validate_wire_artifact(&split.generate_content_suffix)?;
-    let measured_tokens = measure_artifact(&split.generate_content_suffix, oracle);
+    let measured_tokens = measure_artifact(&split.create_cached_content, oracle)
+        .saturating_add(measure_artifact(&split.generate_content_suffix, oracle));
     if measured_tokens > layout.usable_input_budget {
         return Err(L3Error::FinalBudgetExceeded {
             measured_tokens,
@@ -401,7 +403,10 @@ pub fn measure_artifact(artifact: &L3WireArtifact, oracle: &dyn MeasureOracle) -
         let Some(span) = artifact.segment_map.get(m.slot_index) else {
             return u32::MAX;
         };
-        if span.wire_start < pos || span.wire_end > artifact.wire_body.len() {
+        if span.wire_start < pos
+            || span.wire_end < span.wire_start
+            || span.wire_end > artifact.wire_body.len()
+        {
             return u32::MAX;
         }
         body.extend_from_slice(&artifact.wire_body[pos..span.wire_start]);
@@ -492,6 +497,15 @@ pub fn materialize(
                 out.extend_from_slice(&encoded);
             }
             SlotEncoding::RawJson => {
+                if raw.first().is_some_and(u8::is_ascii_whitespace)
+                    || raw.last().is_some_and(u8::is_ascii_whitespace)
+                {
+                    return Err(L3Error::InvalidJsonSegment {
+                        slot_index: idx,
+                        detail: "RawJson segment must not have leading or trailing ASCII whitespace"
+                            .into(),
+                    });
+                }
                 let _: serde_json::Value =
                     serde_json::from_slice(raw).map_err(|e| L3Error::InvalidJsonSegment {
                         slot_index: idx,
@@ -657,6 +671,13 @@ pub fn lift_envelope(
 
 /// Verifies Translation Validation Laws 1-3 and provider-specific wire invariants.
 pub fn validate_wire_artifact(artifact: &L3WireArtifact) -> Result<ValidationReport, L3Error> {
+    if artifact.envelope.provider != artifact.provider {
+        return Err(L3Error::ValidationFailed(format!(
+            "envelope provider ({:?}) does not match artifact provider ({:?})",
+            artifact.envelope.provider, artifact.provider
+        )));
+    }
+
     let actual_digest = sha256_hex(&artifact.wire_body);
     if actual_digest != artifact.whole_request_digest {
         return Err(L3Error::ValidationFailed(format!(
@@ -717,6 +738,17 @@ pub fn validate_wire_artifact(artifact: &L3WireArtifact) -> Result<ValidationRep
     if lifted.spans != artifact.segment_map {
         return Err(L3Error::ValidationFailed(
             "lifted SegmentSpans do not match artifact.segment_map".into(),
+        ));
+    }
+
+    let taint = artifact.attempt_taint.normalized();
+    let mut span_taint = SecurityLabel::bottom();
+    for span in &artifact.segment_map {
+        span_taint = span_taint.join(&span.security_label);
+    }
+    if taint.join(&span_taint) != taint {
+        return Err(L3Error::ValidationFailed(
+            "attempt_taint does not cover the lattice join of all segment security labels".into(),
         ));
     }
 

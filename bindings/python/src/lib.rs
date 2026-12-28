@@ -3,7 +3,7 @@
 
 use pyo3::prelude::*;
 
-/// Runs one JSON request. Raises `CtxIrError(kind, message)`.
+/// Runs one JSON request. Raises `CtxIrError(kind, message, detail)`.
 #[pyfunction]
 fn handle(py: Python<'_>, request: &str) -> PyResult<String> {
     match py.detach(|| ctx_ir_bindings_core::handle(request)) {

@@ -3,6 +3,7 @@
 use crate::{overlay, BindingError};
 use ctx_ir::{
     builder::ContextBuilder,
+    compaction::CompactionSettings,
     import::{
         import_anthropic_messages, import_gemini_contents, import_openai_chat,
         import_openai_responses, ImportLabels,
@@ -10,11 +11,12 @@ use ctx_ir::{
     l0::{
         AttemptPolicy, AuthorityTier, ContentAtom, DisclosureScope, FactBlock, FactStatus,
         InstructionRole, L0ContextInput, PriorityTier, ProvenanceOrigin, ProviderTarget,
-        ReasoningSummary, SecurityLabel, ServerTool, StructuredOutput, ToolChoice, TurnGroup,
+        ReasoningSummary, SecurityLabel, ServerTool, StructuredOutput, TargetModelSpec, ToolChoice,
+        TurnGroup,
     },
     lineage::{Lineage, StaleAction},
     permissions::{MixedToolRule, ToolPermissions},
-    profile::{ContextProfile, TargetCapabilities},
+    profile::{CacheSegment, CacheTtl, ContextProfile, TargetCapabilities, ThinkingMode},
     reasoning::{Reasoning, ReasoningEffort},
     TailDeltaInput,
 };
@@ -71,7 +73,7 @@ pub(crate) struct ContextSpec {
     #[serde(default)]
     extra_params: BTreeMap<String, Value>,
     #[serde(default)]
-    structured_output: Option<StructuredOutput>,
+    structured_output: Option<StructuredOutputDto>,
     #[serde(default)]
     tool_choice: Option<ToolChoice>,
     #[serde(default)]
@@ -87,9 +89,9 @@ pub(crate) struct ContextSpec {
     #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
-    capabilities: Option<TargetCapabilities>,
+    capabilities: Option<TargetCapabilitiesDto>,
     #[serde(default)]
-    server_tools: Vec<ServerTool>,
+    server_tools: Vec<ServerToolDto>,
     #[serde(default)]
     max_disclosure: Option<BTreeMap<String, DisclosureScope>>,
     #[serde(default)]
@@ -98,6 +100,225 @@ pub(crate) struct ContextSpec {
     units: Vec<UnitOp>,
     #[serde(default)]
     history: Vec<HistoryOp>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CompactionSettingsDto {
+    #[serde(default = "default_trigger_bp")]
+    trigger_bp: u16,
+    #[serde(default = "default_target_bp")]
+    target_bp: u16,
+    #[serde(default = "default_keep_recent_turns")]
+    keep_recent_turns: usize,
+    #[serde(default = "default_summary_tokens")]
+    summary_tokens: u32,
+    #[serde(default = "default_min_saving_bp")]
+    min_saving_bp: u16,
+}
+
+fn default_trigger_bp() -> u16 {
+    CompactionSettings::default().trigger_bp
+}
+
+fn default_target_bp() -> u16 {
+    CompactionSettings::default().target_bp
+}
+
+fn default_keep_recent_turns() -> usize {
+    CompactionSettings::default().keep_recent_turns
+}
+
+fn default_summary_tokens() -> u32 {
+    CompactionSettings::default().summary_tokens
+}
+
+fn default_min_saving_bp() -> u16 {
+    CompactionSettings::default().min_saving_bp
+}
+
+impl From<CompactionSettingsDto> for CompactionSettings {
+    fn from(dto: CompactionSettingsDto) -> Self {
+        let mut s = CompactionSettings::default();
+        s.trigger_bp = dto.trigger_bp;
+        s.target_bp = dto.target_bp;
+        s.keep_recent_turns = dto.keep_recent_turns;
+        s.summary_tokens = dto.summary_tokens;
+        s.min_saving_bp = dto.min_saving_bp;
+        s
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StructuredOutputDto {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    schema: Value,
+    #[serde(default)]
+    strict: bool,
+}
+
+impl From<StructuredOutputDto> for StructuredOutput {
+    fn from(dto: StructuredOutputDto) -> Self {
+        let mut out = StructuredOutput::new(dto.name, dto.schema);
+        out.description = dto.description;
+        out.strict = dto.strict;
+        out
+    }
+}
+
+fn enabled() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TargetCapabilitiesDto {
+    provider: ProviderTarget,
+    max_cache_breakpoints: u8,
+    reserved_tail_breakpoints: u8,
+    cache_lookback_blocks: u16,
+    min_cacheable_tokens: u32,
+    cache_key_param: bool,
+    replays_reasoning: bool,
+    thinking: ThinkingMode,
+    #[serde(default)]
+    effort_levels: Vec<ReasoningEffort>,
+    #[serde(default = "enabled")]
+    can_disable_reasoning: bool,
+    #[serde(default)]
+    use_max_tokens_field: bool,
+    #[serde(default)]
+    omit_false_tool_strict: bool,
+    #[serde(default)]
+    omit_model_field: bool,
+    #[serde(default)]
+    anthropic_version_body: Option<String>,
+}
+
+impl From<TargetCapabilitiesDto> for TargetCapabilities {
+    fn from(dto: TargetCapabilitiesDto) -> Self {
+        let mut caps = TargetCapabilities::for_target(&TargetModelSpec::new(dto.provider, ""));
+        caps.provider = dto.provider;
+        caps.max_cache_breakpoints = dto.max_cache_breakpoints;
+        caps.reserved_tail_breakpoints = dto.reserved_tail_breakpoints;
+        caps.cache_lookback_blocks = dto.cache_lookback_blocks;
+        caps.min_cacheable_tokens = dto.min_cacheable_tokens;
+        caps.cache_key_param = dto.cache_key_param;
+        caps.replays_reasoning = dto.replays_reasoning;
+        caps.thinking = dto.thinking;
+        caps.effort_levels = dto.effort_levels;
+        caps.can_disable_reasoning = dto.can_disable_reasoning;
+        caps.use_max_tokens_field = dto.use_max_tokens_field;
+        caps.omit_false_tool_strict = dto.omit_false_tool_strict;
+        caps.omit_model_field = dto.omit_model_field;
+        caps.anthropic_version_body = dto.anthropic_version_body;
+        caps
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) enum ServerToolDto {
+    WebSearch {
+        #[serde(default)]
+        allowed_domains: Vec<String>,
+        #[serde(default)]
+        blocked_domains: Vec<String>,
+        #[serde(default)]
+        max_uses: Option<u32>,
+    },
+    CodeExecution,
+    FileSearch {
+        #[serde(default)]
+        vector_store_ids: Vec<String>,
+    },
+    RemoteMcp {
+        server_label: String,
+        server_url: String,
+        #[serde(default)]
+        allowed_tools: Vec<String>,
+    },
+    UrlContext,
+}
+
+impl From<ServerToolDto> for ServerTool {
+    fn from(dto: ServerToolDto) -> Self {
+        match dto {
+            ServerToolDto::WebSearch {
+                allowed_domains,
+                blocked_domains,
+                max_uses,
+            } => {
+                let mut st = ServerTool::web_search();
+                if let ServerTool::WebSearch {
+                    allowed_domains: a,
+                    blocked_domains: b,
+                    max_uses: m,
+                    ..
+                } = &mut st
+                {
+                    *a = allowed_domains;
+                    *b = blocked_domains;
+                    *m = max_uses;
+                }
+                st
+            }
+            ServerToolDto::CodeExecution => ServerTool::code_execution(),
+            ServerToolDto::FileSearch { vector_store_ids } => {
+                ServerTool::file_search(vector_store_ids)
+            }
+            ServerToolDto::RemoteMcp {
+                server_label,
+                server_url,
+                allowed_tools,
+            } => ServerTool::remote_mcp(server_label, server_url, allowed_tools),
+            ServerToolDto::UrlContext => ServerTool::url_context(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CacheSegmentDto {
+    name: String,
+    first_zone: u8,
+    last_zone: u8,
+    breakpoint_rank: Option<u8>,
+    stable: bool,
+}
+
+impl From<CacheSegmentDto> for CacheSegment {
+    fn from(dto: CacheSegmentDto) -> Self {
+        let mut seg = CacheSegment::new(dto.name, dto.first_zone, dto.last_zone);
+        seg.breakpoint_rank = dto.breakpoint_rank;
+        seg.stable = dto.stable;
+        seg
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContextProfileDto {
+    name: String,
+    segments: Vec<CacheSegmentDto>,
+    #[serde(default)]
+    sort_tools: bool,
+    #[serde(default)]
+    cache_ttl: CacheTtl,
+}
+
+impl From<ContextProfileDto> for ContextProfile {
+    fn from(dto: ContextProfileDto) -> Self {
+        ContextProfile::new(
+            dto.name,
+            dto.segments.into_iter().map(CacheSegment::from).collect(),
+        )
+        .with_sort_tools(dto.sort_tools)
+        .with_cache_ttl(dto.cache_ttl)
+    }
 }
 
 /// `"safe"`, `"risky"`, or the most tainted provenance the tool may act on.
@@ -585,7 +806,6 @@ impl ContextSpec {
             temperature => temperature,
             top_p => top_p,
             stop_sequences => stop_sequences,
-            structured_output => structured_output,
             tool_choice => tool_choice,
             parallel_tool_calls => parallel_tool_calls,
             include_encrypted_reasoning => include_encrypted_reasoning,
@@ -593,13 +813,23 @@ impl ContextSpec {
             include_thoughts => include_thoughts,
             multimodal_tool_responses => multimodal_tool_responses,
             stream => stream,
-            capabilities => capabilities,
+        }
+        if let Some(so) = self.structured_output {
+            b = b.structured_output(so.into());
+        }
+        if let Some(caps) = self.capabilities {
+            b = b.capabilities(caps.into());
         }
         for st in self.server_tools {
-            b = b.server_tool(st);
+            b = b.server_tool(st.into());
         }
         if let Some(reasoning) = self.reasoning {
             b = b.reasoning_mode(reasoning.into());
+        }
+        if self.max_disclosure.is_some() && self.tool_permissions.is_none() {
+            return Err(BindingError::request(
+                "max_disclosure does nothing without tool_permissions",
+            ));
         }
         match (self.tool_permissions, self.mixed_tool_rule) {
             (Some(tools), rule) => {
@@ -636,7 +866,8 @@ impl ContextSpec {
                 Some("standard") => ContextProfile::standard(),
                 Some("two_segment") => ContextProfile::two_segment(),
                 Some("mcp_stable") => ContextProfile::mcp_stable(),
-                _ => serde_json::from_value(profile)
+                _ => serde_json::from_value::<ContextProfileDto>(profile)
+                    .map(ContextProfile::from)
                     .map_err(|e| BindingError::request(format!("context_profile: {e}")))?,
             });
         }

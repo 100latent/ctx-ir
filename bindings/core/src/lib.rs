@@ -17,7 +17,7 @@ mod reply;
 mod spec;
 
 use ctx_ir::{
-    compaction::{compaction_advice, CompactionSettings},
+    compaction::compaction_advice,
     import::ImportError,
     l0::{
         AuthorityTier, DisclosureScope, L0Error, ProviderTarget, SecurityLabel, TargetModelSpec,
@@ -37,7 +37,7 @@ use ctx_ir::{
 use reply::{OutputSpec, ReplyJson};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
-use spec::{ContextSpec, DeltaSpec, FactSpec, HistoryOp, LineageOp};
+use spec::{CompactionSettingsDto, ContextSpec, DeltaSpec, FactSpec, HistoryOp, LineageOp};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -282,7 +282,7 @@ enum Request {
     /// Compute compaction advice before appending `incoming_tokens`.
     CompactionAdvice {
         layout: String,
-        settings: CompactionSettings,
+        settings: CompactionSettingsDto,
         incoming_tokens: u32,
     },
     /// Spawn a privilege-attenuated child L0 input from `layout`.
@@ -499,6 +499,7 @@ struct StaleJson {
 #[derive(Serialize)]
 struct DeltasJson {
     deltas: Vec<DeltaJson>,
+    tool_deltas: Vec<ToolDeltaJson>,
     /// Bytes of UTF-8 used.
     consumed: usize,
 }
@@ -508,6 +509,13 @@ struct DeltaJson {
     /// `text` or `reasoning`.
     kind: &'static str,
     text: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ToolDeltaJson {
+    ToolCallStart { id: String, name: String },
+    ToolCallArguments { id: String, arguments_delta: String },
 }
 
 /// A provider request and what is needed to continue from it.
@@ -642,16 +650,37 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
         ),
         Request::StreamDeltas { provider, data } => {
             let decoded = stream_deltas(provider, data.as_bytes())?;
-            let deltas = decoded.deltas.into_iter().filter_map(|delta| match delta {
-                StreamDelta::Text(text) => Some(DeltaJson { kind: "text", text }),
-                StreamDelta::Reasoning(text) => Some(DeltaJson {
-                    kind: "reasoning",
-                    text,
-                }),
-                _ => None,
-            });
+            let mut deltas = Vec::new();
+            let mut tool_deltas = Vec::new();
+            for delta in decoded.deltas {
+                match delta {
+                    StreamDelta::Text(text) if !text.is_empty() => {
+                        deltas.push(DeltaJson { kind: "text", text });
+                    }
+                    StreamDelta::Reasoning(text) if !text.is_empty() => {
+                        deltas.push(DeltaJson {
+                            kind: "reasoning",
+                            text,
+                        });
+                    }
+                    StreamDelta::ToolCallStart { id, name } => {
+                        tool_deltas.push(ToolDeltaJson::ToolCallStart { id, name });
+                    }
+                    StreamDelta::ToolCallArguments {
+                        id,
+                        arguments_delta,
+                    } => {
+                        tool_deltas.push(ToolDeltaJson::ToolCallArguments {
+                            id,
+                            arguments_delta,
+                        });
+                    }
+                    _ => {}
+                }
+            }
             to_json(&DeltasJson {
-                deltas: deltas.filter(|d| !d.text.is_empty()).collect(),
+                deltas,
+                tool_deltas,
                 consumed: decoded.consumed,
             })
         }
@@ -725,6 +754,7 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             incoming_tokens,
         } => {
             let stored = Stored::parse(&layout)?;
+            let settings = settings.into();
             let advice = compaction_advice(
                 stored.session.layout(),
                 &settings,

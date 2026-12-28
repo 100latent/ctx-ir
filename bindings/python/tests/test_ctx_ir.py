@@ -605,3 +605,156 @@ def test_adoption_readiness_upgrades():
         }
     )
     assert len(reply.citations) == 1
+
+
+def test_public_type_aliases_in_all():
+    import ctx_ir
+
+    expected = {
+        "Provider",
+        "Priority",
+        "Provenance",
+        "Disclosure",
+        "FactStatus",
+        "Reasoning",
+        "ToolLimit",
+        "Label",
+        "ImageMime",
+        "Content",
+    }
+    assert expected.issubset(ctx_ir.__all__)
+    for name in expected:
+        assert hasattr(ctx_ir, name)
+
+
+def test_receipt_cache_change():
+    first = agent().compile()
+    appended = first.layout.append(Turn().assistant("Shipped.").user("When?"))
+    assert appended.receipt["cache_change"] is not None
+    assert appended.receipt["cache_change"]["first_break"] is None
+    assert explain_cache(first.cache, appended.cache)["prefix_preserved"] is True
+
+    compacted = appended.layout.compact(1, "s1", "Asked about order 7.")
+    assert compacted.receipt["cache_change"] is not None
+    assert compacted.receipt["cache_change"]["first_break"] is not None
+    assert explain_cache(appended.cache, compacted.cache)["prefix_preserved"] is False
+
+
+def test_max_disclosure_and_error_detail():
+    assert (
+        kind(
+            ContextBuilder(
+                "Anthropic",
+                "claude-sonnet-5-5",
+                max_disclosure={"publish": "Public"},
+            )
+            .system("sys", "Be concise.")
+            .tool("publish", "Publish text.", {"type": "object"})
+            .user("hello")
+            .compile
+        )
+        == "request"
+    )
+
+    layout = (
+        ContextBuilder(
+            "Anthropic",
+            "claude-sonnet-5-5",
+            tool_permissions={"publish": "safe"},
+            max_disclosure={"publish": "Public"},
+        )
+        .system("sys", "Be concise.")
+        .tool("publish", "Publish text.", {"type": "object"})
+        .user("internal note")
+        .compile()
+        .layout
+    )
+    with pytest.raises(CtxIrError) as exc:
+        layout.authorize_tool_call("publish")
+    assert exc.value.kind == "tool_refused"
+    assert exc.value.detail is not None
+    assert "DisclosureAboveLimit" in exc.value.detail
+
+
+def test_fork_subagent_with_object_caveats():
+    compiled = agent().compile()
+    caveats = [
+        "NoExternalContent",
+        {"MaxDisclosure": "Internal"},
+        {"MaxProvenance": "SenderSupplied"},
+    ]
+    child = compiled.layout.fork_subagent("child-obj", extra_caveats=caveats)
+    assert child["execution_id"] == "child-obj"
+    assert {"MaxDisclosure": "Internal"} in child["policy"]["disclosure_caveats"]
+    assert {"MaxProvenance": "SenderSupplied"} in child["policy"]["disclosure_caveats"]
+
+
+def test_erase_removes_tagged_content_from_relowered_body():
+    first = agent().compile()
+    key_label = {
+        "authority": "UserInput",
+        "provenance": "SenderSupplied",
+        "content_key_ids": ["key-42"],
+    }
+    subj_label = {
+        "authority": "UserInput",
+        "provenance": "SenderSupplied",
+        "encryption_scope": {"Subjects": ["alice"]},
+    }
+    appended = first.layout.append(
+        deltas=[
+            Delta("d-key", "KEY_TAGGED_SECRET", key_label),
+            Delta("d-subj", "SUBJECT_TAGGED_SECRET", subj_label),
+            Delta("d-keep", "KEEP_THIS_VALUE", "app_state"),
+        ]
+    )
+    assert b"KEY_TAGGED_SECRET" in appended.body
+    assert b"SUBJECT_TAGGED_SECRET" in appended.body
+    assert b"KEEP_THIS_VALUE" in appended.body
+
+    erased = appended.layout.erase(key_ids=["key-42"], subjects=["alice"])
+    assert "key-42" in erased.report["erased_keys"]
+    relowered = erased.layout.lower()
+    assert b"KEY_TAGGED_SECRET" not in relowered.body
+    assert b"SUBJECT_TAGGED_SECRET" not in relowered.body
+    assert b"KEEP_THIS_VALUE" in relowered.body
+
+
+def test_wave1_wave2_controls():
+    compiled = (
+        ContextBuilder(
+            "Anthropic",
+            "claude-sonnet-5-5",
+            structured_output={
+                "name": "ans",
+                "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+                "strict": True,
+            },
+            tool_choice="Auto",
+            server_tools=["CodeExecution"],
+            parallel_tool_calls=False,
+        )
+        .system("sys", "Be concise.")
+        .tool("lookup", "Fetch an order.", {"type": "object"})
+        .user("Where is order 7?")
+        .compile()
+    )
+    body = json.loads(compiled.body)
+    assert body["output_config"]["format"]["type"] == "json_schema"
+    assert body["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+    assert any(t.get("type") == "code_execution_20250522" for t in body["tools"])
+
+
+def test_reply_stream_invalid_utf8_before_event_boundary():
+    layout = agent().compile().layout
+    stream = layout.stream_reply()
+    # Invalid 0xFF byte before \n\n followed by an incomplete comment line forces offset remapping.
+    deltas = stream.push(b": \xff\n\n: partial\n")
+    assert deltas == []
+    deltas.extend(stream.push(b"\n" + sse(ANTHROPIC_EVENTS)))
+    assert [(d.kind, d.text) for d in deltas] == [
+        ("reasoning", "Hm."),
+        ("text", "Let me "),
+        ("text", "look 📦"),
+    ]
+    assert stream.finish() == layout.parse_reply(ANTHROPIC_BODY)

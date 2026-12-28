@@ -66,10 +66,20 @@ pub(crate) fn parse_chat(body: &Value) -> Result<Reply, ResponseError> {
             Some("function") | None => {}
             Some(other) => return Err(unsupported(path, other)),
         }
+        let raw = match &call["function"]["arguments"] {
+            Value::Null => "",
+            Value::String(s) => s.as_str(),
+            _ => {
+                return Err(malformed(
+                    format!("{path}.function.arguments"),
+                    "expected a string",
+                ))
+            }
+        };
         parts.push(ReplyPart::Call {
             id: owned(&call["id"]),
             name: owned(&call["function"]["name"]).unwrap_or_default(),
-            arguments: parse_arguments(call["function"]["arguments"].as_str().unwrap_or("")),
+            arguments: parse_arguments(raw),
             bound: None,
         });
     }
@@ -103,6 +113,14 @@ pub(crate) fn parse_chat(body: &Value) -> Result<Reply, ResponseError> {
     .normalize_tool_use())
 }
 
+struct PartialCall {
+    id: String,
+    kind: String,
+    name: String,
+    arguments: String,
+    started: bool,
+}
+
 /// Rebuilds the completion body from its chunks.
 #[derive(Default)]
 pub(crate) struct ChatAccumulator {
@@ -113,7 +131,7 @@ pub(crate) struct ChatAccumulator {
     content: Option<String>,
     refusal: Option<String>,
     reasoning: Option<String>,
-    calls: BTreeMap<u64, Value>,
+    calls: BTreeMap<u64, PartialCall>,
 }
 
 impl ChatAccumulator {
@@ -161,32 +179,36 @@ impl ChatAccumulator {
             take(&mut self.refusal, &delta["refusal"], false);
             for call in delta["tool_calls"].as_array().into_iter().flatten() {
                 let idx = call["index"].as_u64().unwrap_or(0);
-                let is_new = !self.calls.contains_key(&idx);
-                let slot = self.calls.entry(idx).or_insert_with(
-                    || json!({"type": "function", "function": {"name": "", "arguments": ""}}),
-                );
-                for key in ["id", "type"] {
-                    if let Some(v) = call[key].as_str().filter(|v| !v.is_empty()) {
-                        slot[key] = v.into();
-                    }
+                let slot = self.calls.entry(idx).or_insert_with(|| PartialCall {
+                    id: String::new(),
+                    kind: "function".to_string(),
+                    name: String::new(),
+                    arguments: String::new(),
+                    started: false,
+                });
+                if let Some(v) = call["id"].as_str().filter(|v| !v.is_empty()) {
+                    slot.id = v.to_string();
                 }
-                if let Some(name) = call["function"]["name"].as_str().filter(|n| !n.is_empty()) {
-                    slot["function"]["name"] = name.into();
-                    if is_new || call["id"].is_string() {
-                        out.push(StreamDelta::ToolCallStart {
-                            id: slot["id"].as_str().unwrap_or("").to_string(),
-                            name: name.to_string(),
-                        });
-                    }
+                if let Some(v) = call["type"].as_str().filter(|v| !v.is_empty()) {
+                    slot.kind = v.to_string();
                 }
-                if let (Value::String(all), Some(more)) = (
-                    &mut slot["function"]["arguments"],
-                    call["function"]["arguments"].as_str(),
-                ) {
-                    all.push_str(more);
+                if let Some(name_chunk) =
+                    call["function"]["name"].as_str().filter(|n| !n.is_empty())
+                {
+                    slot.name.push_str(name_chunk);
+                }
+                if !slot.started && !slot.name.is_empty() {
+                    out.push(StreamDelta::ToolCallStart {
+                        id: slot.id.clone(),
+                        name: slot.name.clone(),
+                    });
+                    slot.started = true;
+                }
+                if let Some(more) = call["function"]["arguments"].as_str() {
+                    slot.arguments.push_str(more);
                     if !more.is_empty() {
                         out.push(StreamDelta::ToolCallArguments {
-                            id: slot["id"].as_str().unwrap_or("").to_string(),
+                            id: slot.id.clone(),
                             arguments_delta: more.to_string(),
                         });
                     }
@@ -200,6 +222,25 @@ impl ChatAccumulator {
         if self.finish_reason.is_null() {
             return None;
         }
+        let tool_calls: Vec<Value> = self
+            .calls
+            .into_values()
+            .map(|c| {
+                let id = if c.id.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(c.id)
+                };
+                json!({
+                    "id": id,
+                    "type": c.kind,
+                    "function": {
+                        "name": c.name,
+                        "arguments": c.arguments,
+                    },
+                })
+            })
+            .collect();
         Some(json!({
             "id": self.id,
             "model": self.model,
@@ -211,7 +252,7 @@ impl ChatAccumulator {
                     "content": self.content,
                     "refusal": self.refusal,
                     "reasoning_content": self.reasoning,
-                    "tool_calls": self.calls.into_values().collect::<Vec<_>>(),
+                    "tool_calls": tool_calls,
                 },
             }],
         }))
@@ -289,7 +330,11 @@ pub(crate) fn parse_responses(body: &Value) -> Result<Reply, ResponseError> {
                         format!("function_call in namespace {ns}"),
                     ));
                 }
-                let raw = item["arguments"].as_str().unwrap_or("");
+                let raw = match &item["arguments"] {
+                    Value::Null => "",
+                    Value::String(s) => s.as_str(),
+                    _ => return Err(malformed(format!("{path}.arguments"), "expected a string")),
+                };
                 let arguments = parse_arguments(raw);
                 // Keep the model's spelling where ctx-ir would write it differently.
                 let respelled = arguments
@@ -390,15 +435,17 @@ impl ResponsesAccumulator {
             "response.function_call_arguments.delta" => {
                 let d = delta();
                 if !d.is_empty() {
-                    let id = e["item_id"]
+                    let id = e["call_id"]
                         .as_str()
-                        .or_else(|| e["call_id"].as_str())
+                        .filter(|s| !s.is_empty())
                         .or_else(|| {
                             e["output_index"]
                                 .as_u64()
                                 .and_then(|i| self.items.get(&i))
                                 .and_then(|item| item["call_id"].as_str())
+                                .filter(|s| !s.is_empty())
                         })
+                        .or_else(|| e["item_id"].as_str().filter(|s| !s.is_empty()))
                         .unwrap_or("")
                         .to_string();
                     out.push(StreamDelta::ToolCallArguments {

@@ -257,6 +257,12 @@ pub struct L2Layout {
     pub(crate) zone4_mission_memory: Vec<DataSegment>,
     pub(crate) zone5_history_and_deltas: HistoryAndTailZone,
     pub(crate) frozen_prefix_digest: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub(crate) next_turn_floor: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// Read access. The fields are private so a plan or layout can only come from the
@@ -274,7 +280,12 @@ impl L2Layout {
         self.verify_prefix_and_labels()?;
         let mut seen_call_ids = HashSet::new();
         for entry in &self.zone5_history_and_deltas.entries {
-            verify_tail_entry(entry, &self.policy, &mut seen_call_ids)?;
+            verify_tail_entry(
+                entry,
+                &self.policy,
+                self.target_model.provider,
+                &mut seen_call_ids,
+            )?;
         }
         lineage::verify_settled(self)
     }
@@ -308,6 +319,32 @@ impl L2Layout {
         if self.usable_input_budget > max_usable {
             return bad("usable_input_budget exceeds model maximum");
         }
+        if self.context_profile.sort_tools
+            && self
+                .zone0_tool_catalog
+                .windows(2)
+                .any(|w| w[0].tool.name > w[1].tool.name)
+        {
+            return bad(
+                "Zone 0 tool catalog is not sorted as required by context_profile.sort_tools",
+            );
+        }
+        if let Some(crate::l0::ToolChoice::Tool(ref name)) = self.request_params.tool_choice {
+            if !self.zone0_tool_catalog.iter().any(|t| t.tool.name == *name) {
+                return bad("tool_choice names a tool not present in Zone 0");
+            }
+        }
+        for f in &self.zone3_frozen_facts {
+            let expected_rendered = match &f.atom {
+                ContentAtom::Fact(fb) => {
+                    format!("[FACT {} ({:?})] {}", fb.fact_id, fb.status, fb.statement)
+                }
+                _ => render_atom_payload(&f.atom)?.0,
+            };
+            if f.rendered_text != expected_rendered {
+                return bad("Zone 3 fact rendered_text does not match its atom");
+            }
+        }
         if self.policy.blind_evaluation {
             for f in &self.zone3_frozen_facts {
                 if let ContentAtom::Fact(fb) = &f.atom {
@@ -318,6 +355,7 @@ impl L2Layout {
             }
         }
         for d in &self.zone4_mission_memory {
+            crate::l0::validate_media(&d.unit_id, &d.atom)?;
             let decision = evaluate_ifc(
                 &self.policy,
                 &d.label,
@@ -337,9 +375,18 @@ impl L2Layout {
                     }
                     false
                 }
-                IfcDecision::AdmitRedactedProjection { .. } => {
+                IfcDecision::AdmitRedactedProjection { elide_standing, .. } => {
                     if !is_redacted_atom(&d.atom) {
                         return bad("Zone 4 data segment is not stored redacted");
+                    }
+                    if elide_standing {
+                        if let ContentAtom::Fact(fb) = &d.atom {
+                            if fb.standing_score_bp.is_some() {
+                                return bad(
+                                    "Zone 4 fact keeps standing_score_bp under blind_evaluation",
+                                );
+                            }
+                        }
                     }
                     true
                 }
@@ -544,7 +591,8 @@ impl L2Layout {
             .turns()
             .map(|t| t.turn_index.saturating_add(1))
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(self.next_turn_floor);
         self.lineage.unused_turn_index(index)
     }
 
@@ -626,7 +674,9 @@ impl L2Layout {
     pub fn to_l0_input(&self) -> Result<L0ContextInput, CompileError> {
         self.verify()?;
         let mut units = Vec::new();
+        let mut used_ids = HashSet::new();
         for t in &self.zone0_tool_catalog {
+            used_ids.insert(t.unit_id.clone());
             let mut u = SourceUnit::new(
                 t.unit_id.clone(),
                 t.label.clone(),
@@ -639,6 +689,7 @@ impl L2Layout {
             units.push(u);
         }
         for p in &self.zone1_tenant_policy {
+            used_ids.insert(p.unit_id.clone());
             let mut u = SourceUnit::new(
                 p.unit_id.clone(),
                 p.label.clone(),
@@ -650,6 +701,7 @@ impl L2Layout {
             units.push(u);
         }
         for r in &self.zone2_role_playbook {
+            used_ids.insert(r.unit_id.clone());
             let mut u = SourceUnit::new(
                 r.unit_id.clone(),
                 r.label.clone(),
@@ -661,6 +713,7 @@ impl L2Layout {
             units.push(u);
         }
         for f in &self.zone3_frozen_facts {
+            used_ids.insert(f.unit_id.clone());
             let reason = if f.status == FactStatus::Disputed {
                 RequiredReason::DisputedFact
             } else {
@@ -676,17 +729,31 @@ impl L2Layout {
             u.verifiable_claim = true;
             units.push(u);
         }
+        let mut unique_id = |base: &str| -> String {
+            if used_ids.insert(base.to_string()) {
+                return base.to_string();
+            }
+            let mut n = 1u32;
+            loop {
+                let cand = format!("{base}#{n}");
+                if used_ids.insert(cand.clone()) {
+                    return cand;
+                }
+                n = n.saturating_add(1);
+            }
+        };
         for d in &self.zone4_mission_memory {
-            let mut u = SourceUnit::new(
-                d.unit_id.clone(),
-                d.label.clone(),
+            let retention = if self.lineage.required.contains(&d.unit_id) {
+                Retention::Required(RequiredReason::SafetyConstraint)
+            } else {
                 Retention::Optional {
                     tier: crate::l0::PriorityTier::P1High,
                     score_bp: 7_000,
                     zone_hint: crate::l0::OptionalZone::MissionMemory,
-                },
-                d.atom.clone(),
-            );
+                }
+            };
+            let id = unique_id(&d.unit_id);
+            let mut u = SourceUnit::new(id, d.label.clone(), retention, d.atom.clone());
             u.display_name = d.display_name.clone();
             units.push(u);
         }
@@ -695,9 +762,15 @@ impl L2Layout {
             match entry {
                 TailEntry::Turn(t) => history.push(t.original_turn.clone()),
                 TailEntry::Delta(d) => {
+                    if d.delta_id == lineage::STALE_NOTICE_ID {
+                        continue;
+                    }
+                    let mut delta_label = d.label.clone();
+                    delta_label.authority = delta_label.authority.max(AuthorityTier::MissionSpec);
+                    let id = unique_id(&d.delta_id);
                     let mut u = SourceUnit::new(
-                        d.delta_id.clone(),
-                        d.label.clone(),
+                        id,
+                        delta_label.normalized(),
                         Retention::Optional {
                             tier: crate::l0::PriorityTier::P1High,
                             score_bp: 7_000,
@@ -789,6 +862,11 @@ impl L2Layout {
                         }
                     }
                     TailEntry::Turn(t) => {
+                        if label_matches(&t.original_turn.aggregated_label, &erased_keys) {
+                            erased_keys.extend(
+                                t.original_turn.aggregated_label.content_key_ids.iter().cloned(),
+                            );
+                        }
                         for p in &t.original_turn.parts {
                             if label_matches(&p.label, &erased_keys) {
                                 erased_keys.extend(p.label.content_key_ids.iter().cloned());
@@ -802,30 +880,23 @@ impl L2Layout {
             }
         }
 
-        // Fail closed if erasure matches required trusted Zones 0-2.
-        for t in &self.zone0_tool_catalog {
-            if label_matches(&t.label, &erased_keys) {
-                return Err(CompileError::InconsistentState(format!(
-                    "cannot erase required Zone 0 tool '{}'",
-                    t.unit_id
-                )));
-            }
-        }
-        for p in &self.zone1_tenant_policy {
-            if label_matches(&p.label, &erased_keys) {
-                return Err(CompileError::InconsistentState(format!(
-                    "cannot erase required Zone 1 policy '{}'",
-                    p.unit_id
-                )));
-            }
-        }
-        for r in &self.zone2_role_playbook {
-            if label_matches(&r.label, &erased_keys) {
-                return Err(CompileError::InconsistentState(format!(
-                    "cannot erase required Zone 2 playbook '{}'",
-                    r.unit_id
-                )));
-            }
+        // Zones 0-2 are immutable policy/instructions/tools; fail closed if any match.
+        if self
+            .zone0_tool_catalog
+            .iter()
+            .any(|t| label_matches(&t.label, &erased_keys))
+            || self
+                .zone1_tenant_policy
+                .iter()
+                .any(|p| label_matches(&p.label, &erased_keys))
+            || self
+                .zone2_role_playbook
+                .iter()
+                .any(|r| label_matches(&r.label, &erased_keys))
+        {
+            return Err(CompileError::InconsistentState(
+                "erasure matches immutable Zone 0-2 content".into(),
+            ));
         }
 
         let scrub_label = |l: &SecurityLabel| -> SecurityLabel {
@@ -844,7 +915,7 @@ impl L2Layout {
                         next.encryption_scope = crate::l0::EncryptionScope::Execution;
                     }
                 }
-                crate::l0::EncryptionScope::Tenant | crate::l0::EncryptionScope::Execution => {}
+                _ => {}
             }
             next.normalized()
         };
@@ -872,6 +943,9 @@ impl L2Layout {
         }
         next.zone4_mission_memory = kept_z4;
 
+        let binds_reasoning = crate::replay::needs_unchanged_history(&next.target_model);
+        let mut history_changed =
+            !report.removed_zone3_facts.is_empty() || !report.removed_zone4_units.is_empty();
         let mut seen_call_ids = HashSet::new();
         let mut kept_entries = Vec::with_capacity(self.zone5_history_and_deltas.entries.len());
         for entry in &self.zone5_history_and_deltas.entries {
@@ -879,21 +953,45 @@ impl L2Layout {
                 TailEntry::Delta(d) => {
                     if label_matches(&d.label, &erased_keys) {
                         report.removed_deltas.push(d.delta_id.clone());
+                        history_changed = true;
                     } else {
                         kept_entries.push(TailEntry::Delta(d.clone()));
                     }
                 }
                 TailEntry::Turn(t) => {
                     let mut source = t.original_turn.clone();
-                    let mut changed = false;
+                    let agg_matched = label_matches(&source.aggregated_label, &erased_keys);
+                    let matched_flags: Vec<bool> = source
+                        .parts
+                        .iter()
+                        .map(|p| label_matches(&p.label, &erased_keys))
+                        .collect();
+                    let mut changed = agg_matched;
                     let mut new_parts = Vec::with_capacity(source.parts.len());
-                    for mut p in source.parts.drain(..) {
-                        let matched = label_matches(&p.label, &erased_keys);
+                    let orig_len = source.parts.len();
+                    for (idx, mut p) in source.parts.drain(..).enumerate() {
+                        let matched = matched_flags[idx];
                         if !matched {
+                            let orphan_bound = idx + 1 < orig_len
+                                && matched_flags[idx + 1]
+                                && crate::replay::bound_state(&p.role).is_some();
+                            if orphan_bound {
+                                changed = true;
+                                history_changed = true;
+                                continue;
+                            }
+                            if binds_reasoning
+                                && history_changed
+                                && matches!(p.role, TurnPartRole::AssistantReasoning { .. })
+                            {
+                                changed = true;
+                                continue;
+                            }
                             new_parts.push(p);
                             continue;
                         }
                         changed = true;
+                        history_changed = true;
                         report.tombstoned_parts.push(p.id.clone());
                         if matches!(p.role, TurnPartRole::AssistantReasoning { .. }) {
                             continue;
@@ -905,8 +1003,9 @@ impl L2Layout {
                             AtomClass::TypedJson,
                             RetentionClass::Optional,
                         );
+                        let tombstone_digest = sha256_hex(p.id.as_bytes());
                         let tombstone_atom = ContentAtom::TypedJson(serde_json::json!({
-                            "digest_sha256": sha256_hex(p.id.as_bytes()),
+                            "digest_sha256": tombstone_digest,
                             "redacted": true,
                             "redaction_reason": crate::ifc::RedactionReason::IrreversibleWebTaint.marker(),
                         }));
@@ -917,18 +1016,31 @@ impl L2Layout {
                             tombstone_atom
                         };
                         if let TurnPartRole::AssistantToolUse { arguments, .. } = &mut p.role {
-                            // Opaque tombstone: never leak unsalted digests or shapes of erased args.
-                            *arguments = serde_json::json!({"erased": true, "redacted": true});
+                            *arguments = serde_json::json!({
+                                "digest_sha256": tombstone_digest,
+                                "redacted": true,
+                                "redaction_reason": crate::ifc::RedactionReason::IrreversibleWebTaint.marker(),
+                            });
                             p.atom = ContentAtom::Text(String::new());
                         }
                         new_parts.push(p);
                     }
+                    if changed && binds_reasoning && history_changed {
+                        new_parts.retain(|p| {
+                            !matches!(p.role, TurnPartRole::AssistantReasoning { .. })
+                        });
+                    }
                     if changed {
                         if new_parts.is_empty() {
+                            next.next_turn_floor = next
+                                .next_turn_floor
+                                .max(source.turn_index.saturating_add(1));
                             continue;
                         }
                         source.parts = new_parts;
-                        source.aggregated_label = scrub_label(&source.recompute_aggregated_label());
+                        source.aggregated_label = scrub_label(&source.aggregated_label);
+                        source.aggregated_label =
+                            scrub_label(&source.recompute_aggregated_label());
                         kept_entries.push(TailEntry::Turn(lower_turn_group(
                             &source,
                             &mut seen_call_ids,
@@ -945,6 +1057,24 @@ impl L2Layout {
             }
         }
         next.zone5_history_and_deltas.entries = kept_entries;
+
+        // If a stale notice delta was removed, clear flagged state and re-run settle so
+        // remaining flagged items are re-announced.
+        if report
+            .removed_deltas
+            .iter()
+            .any(|id| id == lineage::STALE_NOTICE_ID)
+        {
+            if let Ok(mut v) = serde_json::to_value(&next.lineage) {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.remove("flagged");
+                }
+                if let Ok(cleared) = serde_json::from_value(v) {
+                    next.lineage = cleared;
+                }
+            }
+            lineage::settle(&mut next)?;
+        }
 
         // Recompute taint strictly from surviving content.
         let mut taint = SecurityLabel::bottom();
@@ -1051,6 +1181,7 @@ fn compute_frozen_prefix_digest(
 fn verify_tail_entry(
     entry: &TailEntry,
     policy: &AttemptPolicy,
+    target_provider: crate::l0::ProviderTarget,
     seen_call_ids: &mut HashSet<String>,
 ) -> Result<(), CompileError> {
     let bad = |id: &str, why: &str| {
@@ -1062,6 +1193,14 @@ fn verify_tail_entry(
         TailEntry::Turn(turn) => {
             let source = &turn.original_turn;
             for part in &source.parts {
+                if matches!(part.role, TurnPartRole::AssistantReasoning { .. })
+                    && !crate::replay::is_replayable(&part.role, &part.atom, target_provider)
+                {
+                    return bad(
+                        &part.id,
+                        "carries reasoning that is not replayable for the target provider",
+                    );
+                }
                 verify_projected_part(policy, part)?;
             }
             let mut expected = lower_turn_group(source, seen_call_ids)?;
@@ -1092,15 +1231,27 @@ fn verify_tail_entry(
                 AtomClass::from_atom(&delta.atom, false),
                 RetentionClass::Optional,
             );
-            let redacted = match decision {
-                IfcDecision::AdmitFull { .. } => false,
-                IfcDecision::AdmitRedactedProjection { .. } => true,
+            let (redacted, elide_standing) = match decision {
+                IfcDecision::AdmitFull { elide_standing } => (false, elide_standing),
+                IfcDecision::AdmitRedactedProjection { elide_standing, .. } => {
+                    (true, elide_standing)
+                }
                 IfcDecision::Omit(_) | IfcDecision::RefuseRequired(_) => {
                     return bad(&delta.delta_id, "should have been omitted")
                 }
             };
             if redacted && !is_redacted_atom(&delta.atom) {
                 return bad(&delta.delta_id, "is not stored redacted");
+            }
+            if elide_standing {
+                if let ContentAtom::Fact(fb) = &delta.atom {
+                    if fb.standing_score_bp.is_some() {
+                        return bad(
+                            &delta.delta_id,
+                            "keeps standing_score_bp under blind_evaluation",
+                        );
+                    }
+                }
             }
             let rendered = escape_marked_data(
                 &wire_unit_id(&delta.delta_id, redacted),
@@ -1379,6 +1530,7 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
             .cloned(),
     );
 
+    let next_turn_floor = 0u32;
     let mut seen_calls = HashSet::new();
     let mut entries = Vec::with_capacity(plan.admitted_turns.len());
     let mut tail_tokens_sum = 0u64;
@@ -1426,13 +1578,23 @@ pub fn compile_l1_to_l2(plan: &L1Plan) -> Result<L2Layout, CompileError> {
         zone4_mission_memory,
         zone5_history_and_deltas: HistoryAndTailZone { entries },
         frozen_prefix_digest,
+        next_turn_floor,
     };
     // Under `Flag` this appends the notice, whose cost L1 already counted in the fixed
-    // overhead. Under `Drop` L1 has removed everything stale, so nothing is left to do.
-    if !lineage::settle(&mut layout)?.report.dropped.is_empty() {
+    // overhead. Move `notice_reserve` from prefix to tail so subsequent tail re-measures
+    // do not double-count it. Under `Drop` L1 has removed everything stale, so nothing is
+    // left to do.
+    let settled = lineage::settle(&mut layout)?;
+    if !settled.report.dropped.is_empty() {
         return Err(CompileError::InconsistentState(
             "plan holds stale units that L1 should have dropped".into(),
         ));
+    }
+    if plan.notice_reserve > 0 {
+        layout.prefix_tokens_used = layout.prefix_tokens_used.saturating_sub(plan.notice_reserve);
+        if !settled.report.flagged.is_empty() {
+            layout.tail_tokens_used = layout.tail_tokens_used.saturating_add(plan.notice_reserve);
+        }
     }
     Ok(layout)
 }
@@ -1764,6 +1926,14 @@ pub fn compact_turns_with_sources(
     };
 
     let mut next = prior.clone();
+    next.next_turn_floor = prior.next_turn_floor.max(
+        prior
+            .zone5_history_and_deltas
+            .turns()
+            .map(|t| t.turn_index.saturating_add(1))
+            .max()
+            .unwrap_or(0),
+    );
     next.attempt_taint = next.attempt_taint.join(&compacted_label);
 
     let mut replaced_units = BTreeSet::new();
@@ -2053,9 +2223,9 @@ pub fn fork_subagent(
                 perms = perms.limit(name.clone(), *max);
             }
         }
-        for (name, scope) in &tp.max_disclosure {
+        for (name, disc) in &tp.max_disclosure {
             if surviving_tools.contains(name) {
-                perms = perms.max_disclosure(name.clone(), *scope);
+                perms = perms.max_disclosure(name.clone(), *disc);
             }
         }
         perms
@@ -2127,9 +2297,10 @@ pub fn fork_subagent(
                 label_authority: handover.label.authority,
             }));
         }
-        handover.authority = handover.authority.max(AuthorityTier::MissionSpec);
         let mut joined = parent.attempt_taint.join(&handover.label);
-        joined.authority = handover.authority;
+        let auth = joined.authority.max(AuthorityTier::MissionSpec);
+        handover.authority = auth;
+        joined.authority = auth;
         joined.provenance = joined.provenance.max(ProvenanceOrigin::SenderSupplied);
         handover.label = joined.normalized();
         units.push(handover);
@@ -2144,6 +2315,15 @@ pub fn fork_subagent(
     child.execution_id = spec.child_execution_id.clone();
     child.policy = policy;
     child.request_params = parent.request_params.clone();
+    match &child.request_params.tool_choice {
+        Some(crate::l0::ToolChoice::Tool(name)) if !surviving_tools.contains(name) => {
+            child.request_params.tool_choice = None;
+        }
+        Some(crate::l0::ToolChoice::Any) if surviving_tools.is_empty() => {
+            child.request_params.tool_choice = None;
+        }
+        _ => {}
+    }
     child.context_profile = parent.context_profile.clone();
     child.opening_turn = parent.opening_turn.clone();
     child.lineage = parent.lineage.declared.clone();

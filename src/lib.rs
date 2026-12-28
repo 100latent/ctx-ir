@@ -229,34 +229,48 @@ pub fn compile(
 ) -> Result<CompilationResult, CompilePipelineError> {
     let mut reserved: u32 = 0;
     let mut attempt = 0;
+    let mut base_mandatory: Option<u32> = None;
     loop {
         let reserving = ReservingOracle {
             inner: oracle,
             reserved,
         };
         let plan = compile_l0_to_l1(input, &reserving)?;
-        let layout = compile_l1_to_l2(&plan)?;
+        let usable_budget = plan.budget().usable_input_budget;
+        let base = *base_mandatory.get_or_insert_with(|| {
+            plan.budget()
+                .fixed_overhead
+                .saturating_sub(reserved)
+                .saturating_add(plan.budget().mandatory_used)
+        });
+        let max_reserve = usable_budget.saturating_sub(base);
+        let mut layout = compile_l1_to_l2(&plan)?;
         match compile_l2_to_l3_checked(&layout, oracle) {
             Err(L3Error::FinalBudgetExceeded {
                 measured_tokens,
                 usable_budget,
-            }) if attempt < MAX_BUDGET_RETRIES => {
+            }) if attempt < MAX_BUDGET_RETRIES && reserved < max_reserve => {
                 // Estimated content (excluding the current reserve) that measured as
                 // `measured_tokens`. Shrink the estimated room by the same ratio, with 5%
                 // slack so a near miss converges.
-                let estimated = u64::from(layout.prefix_tokens_used)
-                    .saturating_add(u64::from(layout.tail_tokens_used))
-                    .saturating_sub(u64::from(reserved))
+                let estimated = u128::from(layout.prefix_tokens_used)
+                    .saturating_add(u128::from(layout.tail_tokens_used))
+                    .saturating_sub(u128::from(reserved))
                     .max(1);
-                let target = estimated * u64::from(usable_budget) * 95
-                    / (u64::from(measured_tokens.max(1)) * 100);
-                let target_reserve = u64::from(usable_budget).saturating_sub(target);
+                let target = estimated
+                    .saturating_mul(u128::from(usable_budget))
+                    .saturating_mul(95)
+                    / (u128::from(measured_tokens.max(1)) * 100);
+                let target_reserve = u128::from(usable_budget).saturating_sub(target);
                 let next = u32::try_from(target_reserve).unwrap_or(u32::MAX);
-                reserved = next.max(reserved.saturating_add(usable_budget / 50).max(1));
+                reserved = next
+                    .max(reserved.saturating_add(usable_budget / 50).max(1))
+                    .min(max_reserve);
                 attempt += 1;
             }
             Err(e) => return Err(e.into()),
             Ok(artifact) => {
+                layout.prefix_tokens_used = layout.prefix_tokens_used.saturating_sub(reserved);
                 let measured = l3::measure_artifact(&artifact, oracle);
                 let mut receipt = CompilationReceipt::build(
                     &plan, &layout, &artifact, measured, attempt, reserved,

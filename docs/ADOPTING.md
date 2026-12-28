@@ -116,7 +116,10 @@ present, `when_mixed` picks what gives:
 | Rule | Web text | Risky tool | Enforced by |
 |---|---|---|---|
 | `RedactContent` (default) | redacted | callable | the compiler alone |
-| `RefuseCalls` | readable | refused | your code, by calling `authorize_tool_call` |
+| `RefuseCalls` | readable | refused | your code, by calling `authorize_tool_call` (or `Session::authorize_tool_call`) |
+
+You can also cap the highest disclosure tier visible when calling a tool with
+`ToolPermissions::max_disclosure(tool, DisclosureScope::...)`.
 
 Under `RefuseCalls`, ask before you run **every** tool call — prefer
 `session.authorized_tool_calls(&reply)` (or `session.authorize_tool_call(name)`), which
@@ -154,32 +157,48 @@ This does not protect against:
 
 ## Importing existing conversations
 
-`import::import_anthropic_messages`, `import::import_openai_chat`,
-`import::import_openai_responses`, and `import::import_gemini_contents` turn stored
-provider message lists into turn groups. A new group starts at each user message with
-text; tool results join the group of the call they answer. Anthropic `thinking` and
-`redacted_thinking` blocks become reasoning parts. Images, PDFs, and audio are supported;
-mixed text+image tool results and unmodeled server-tool items are refused with
-`ImportError::UnsupportedContent` rather than silently dropping data.
+`import` provides four provider importers that turn a stored message list into turn groups:
 
-## Media (Images, PDFs, and Audio)
+- `import::import_anthropic_messages` (with optional `system`)
+- `import::import_openai_chat`
+- `import::import_openai_responses` (with optional `instructions`)
+- `import::import_gemini_contents` (with optional `systemInstruction`)
 
-Attach media with `ContentAtom::image_bytes`, `ContentAtom::image_base64`,
-`ContentAtom::image_url`, `ContentAtom::pdf_bytes`, `ContentAtom::pdf_url`, or
-`ContentAtom::audio_bytes`, then add it via `ContextBuilder::{user_image, user_image_with_detail,
-user_pdf, user_pdf_url, user_audio}` (all honor `.disclosure(...)`), or pass it to
-`retrieved`, `memory`, or `tool_result`. PNG, JPEG, GIF, and WebP are accepted (Gemini
-takes no GIF). See [docs/COOKBOOK.md](./COOKBOOK.md) for streaming, `tiktoken-rs`,
-HMAC-signed `SessionSnapshot` persistence, subagent forking, and gateway presets
-(`TargetCapabilities::{openai_compatible, anthropic_bedrock, anthropic_vertex}`).
+A new group starts at each user message with text; tool results join the group of the
+call they answer. Anthropic `thinking` and `redacted_thinking` blocks, OpenAI Responses
+reasoning items, and Gemini thought signatures become reasoning parts. Mixed text+image
+tool results and unmodeled server-tool items are refused with
+`ImportError::UnsupportedContent` rather than silently dropped. Images keep their data or
+URL and are re-sent as the target provider's native image block.
+
+## Images, PDFs, and audio
+
+Attach an image with `ContentAtom::image_bytes(mime, &bytes)`,
+`ContentAtom::image_base64(mime, data)` or `ContentAtom::image_url(url, mime, dims)`, then
+add it via `ContextBuilder::{user_image, user_image_with_detail, user_pdf, user_pdf_url,
+user_audio}` (all honor `.disclosure(...)`), or pass it to `retrieved`, `memory` or
+`tool_result`. PNG, JPEG, GIF and WebP are accepted (Gemini takes no GIF). Each provider
+gets its own image block; Chat Completions tool messages and Gemini function responses
+take text only, so an image returned by a tool reaches those two as its descriptor — on
+Gemini 3 and later, enable `ContextBuilder::multimodal_tool_responses(true)` to send
+images inside function responses natively. `MediaSource::Base64WithOptions` and
+`MediaSource::UrlWithOptions` carry optional `ImageDetail` (`Auto`, `Low`, `High`) and
+PDF `page_count` metadata.
+
+PDFs and audio clips are attached with `ContentAtom::pdf_bytes(bytes, page_count)` and
+`ContentAtom::audio_bytes(mime, bytes)` (`audio/mpeg`, `audio/wav`, `audio/ogg`,
+`audio/mp4`, `audio/webm`, `audio/flac`), with format sniffing, size limits, and
+conservative token floors. See [docs/COOKBOOK.md](./COOKBOOK.md) for streaming,
+`tiktoken-rs`, HMAC-signed `SessionSnapshot` persistence, subagent forking, and gateway
+presets (`TargetCapabilities::{openai_compatible, anthropic_bedrock, anthropic_vertex}`).
 
 Base64 data is checked against the descriptor, so a receipt's digest names the bytes that
 were sent. Images are budgeted by size, not by base64 length: give `image_dims` for a URL
 image when you know it, or it is budgeted at 4,784 tokens. Models that bill images at
 higher rates than current Claude, GPT and Gemini models (gpt-4o-mini, gpt-4.1-mini and
 -nano, Gemini at `MEDIA_RESOLUTION_ULTRA_HIGH`) need a larger `media_tokens_estimate`.
-Under `irreversible_actions`, web images are redacted like web text: neither their bytes
-nor their URL reach the request.
+Under `irreversible_actions`, web images, PDFs, and audio are redacted like web text:
+neither their bytes nor their URL reach the request.
 
 ## Agent loops
 
@@ -206,8 +225,19 @@ loop {
   fact or unit ID, unless that version is more trusted.
 - `render` lowers, validates and measures the request. Call it only when the model should
   answer next: a conversation that ends with an assistant message is refused for Claude
-  4.6 and later. Its `StepReceipt` records the size, the taint and what the provider's
-  prompt cache can reuse from the request before.
+  4.6 and later. Its `StepReceipt` records the size, the taint, `visible_label` and what
+  the provider's prompt cache can reuse from the request before.
+- `render_gemini_cached_split(name, ttl)` lowers the layout as a Gemini explicit
+  `cachedContent` prefix/suffix split.
+- `authorize_tool_call(name)` authorizes a tool call against the exact layout snapshot
+  from the last render (preventing TOCTOU drift after subsequent appends or refreshes).
+- `erase(&key_ids, &subjects)` transitively removes encrypted/subject-scoped content from
+  the live session.
+- `tighten_policy(tighter)` monotonically strengthens flags, caveats, or tool permissions
+  and recompiles from the current layout (refusing any attempt to loosen them).
+- `fork(&spec)` spawns a privilege-attenuated `L0ContextInput` for a subagent.
+- `observe_usage` and `apply_calibration` feed billed provider `TokenUsage` back into the
+  session's oracle without compound scaling.
 
 When the conversation no longer fits, `append`, `append_response` or `render` returns an
 error whose `budget_shortfall()` is `Some`, with the tokens needed and available. Compact
@@ -231,9 +261,10 @@ model could read in it. A `Session` keeps that context for the last request it r
 - `parse(&body)` takes a whole JSON body. `stream()` takes server-sent event bytes in pieces
   of any size and returns text to show as it arrives; `finish()` gives the same result as
   `parse`, or `IncompleteStream` if the connection closed early.
-- With per-tool limits set, call `layout.authorize_tool_call(name)` just before running each
-  tool. The parser does not check them. Use the layout the
-  request was lowered from, or one extended from it.
+- With per-tool limits set, call `session.authorize_tool_call(name)` (or
+  `layout.authorize_tool_call(name)` on the layout the request was lowered from) just
+  before running each tool. The parser does not check them. `Session::authorize_tool_call`
+  checks the snapshot captured at the last render, avoiding TOCTOU drift.
 - Run the calls in `tool_calls()`, then pass one `ToolOutput` per call to `into_turn` and the
   turn to `append_delta`. Label the output of a fetch or search tool with
   `SecurityLabel::external_web()`.
@@ -246,8 +277,13 @@ model could read in it. A `Session` keeps that context for the last request it r
 - `usage` has the same meaning for every provider: `input_tokens` includes cached tokens and
   `output_tokens` includes reasoning. `Calibration::observe` turns it into a scale for
   `FramingAwareOracle::scaled`.
+- Provider-executed server-tool exchanges (`ModelResponse::server_tool_exchanges` /
+  `ServerToolExchange`) and grounding/search citations (`ModelResponse::citations` /
+  `Citation`) are captured on the parsed reply. When citations are present or an exchange
+  can read external web or remote MCP content (`ServerToolExchange::taints_external_web`),
+  the reply is automatically tainted `SecurityLabel::external_web()`.
 
-Server-side tool results, generated media and audio are refused with `UnsupportedContent`.
+Generated audio and unsupported block kinds are refused with `UnsupportedContent`.
 Only one choice or candidate per reply is supported.
 
 ### When to compact
@@ -293,7 +329,7 @@ strings: a content hash, an ETag or a commit all work.
 ```rust
 use ctx_ir::builder::ContextBuilder;
 use ctx_ir::l0::{FactStatus, PriorityTier, ProviderTarget};
-use ctx_ir::l1::FramingAwareOracle;
+use ctx_ir::FramingAwareOracle;
 use ctx_ir::lineage::Lineage;
 
 let input = ContextBuilder::new(ProviderTarget::Anthropic, "claude-opus-5-5")
@@ -394,7 +430,8 @@ counts. To tighten the estimate:
 
 - plug in an exact tokenizer with `FramingAwareOracle::with_counter(Arc::new(my_counter),
   WireFraming::for_provider(p))`, where `my_counter` implements `tokens::TokenCounter`
-  (for example over `tiktoken` for OpenAI models);
+  (for example over `tiktoken` for OpenAI models, or the built-in zero-dependency
+  `tokens::BpeCounter` given a merge table);
 - or calibrate from billing: `oracle.scaled(tokens::calibration_permille(estimated,
   usage.input_tokens))`, with `estimated = oracle.measure_wire(&artifact.wire_body)` and
   the largest ratio seen over recent requests;
@@ -470,7 +507,8 @@ which segment ends get a breakpoint and in what order, and which segments identi
 cache group. The default, `ContextProfile::standard()`, breaks at the end of the system
 prompt, the end of the instructions, the end of the data zone and the tools, in that
 priority. `ContextProfile::two_segment()` treats the whole prefix as one segment, which
-is a useful baseline when measuring cache hit rates. Set one with
+is a useful baseline when measuring cache hit rates. Extended retention durations are
+configured via `CacheTtl` (`Default`, `Anthropic1h`, `OpenAi24h`). Set a profile with
 `ContextBuilder::context_profile`.
 
 `TargetCapabilities::for_target` holds the provider facts the planner needs: how many
@@ -492,9 +530,12 @@ prefix is too short for the provider to cache at all.
 ## Request settings
 
 `temperature`, `top_p` and `stop_sequences` are mapped to each provider's field names
-(inside `generationConfig` for Gemini). Other top-level fields, such as `metadata`,
-`service_tier` or `tool_choice`, go through `extra_param`. A key ctx-ir writes itself
-(`model`, `messages`, `tools`, token limits, thinking) is rejected rather than overridden.
+(inside `generationConfig` for Gemini). Strict JSON-schema responses use
+`StructuredOutput` (`ContextBuilder::structured_output`), and tool-selection policy uses
+`ToolChoice` (`ContextBuilder::tool_choice`). Other top-level fields, such as `metadata`
+or `service_tier`, go through `extra_param`. A key ctx-ir writes itself (`model`,
+`messages`, `tools`, token limits, thinking, and format fields when `structured_output`
+is set) is rejected rather than overridden.
 
 ## OpenAI-compatible servers and open models
 
@@ -556,22 +597,36 @@ segments and where each one came from. To pass on only what is sent, use
 digest). Bodies and segments serialize as text. Artifacts stored by earlier versions, which
 wrote them as arrays of numbers, still load.
 
-## Persisting layouts
+## Persisting layouts and auditing
 
 A long-running agent can store its layout between turns with `stored::to_json(session.layout())`
-and load it with `stored::from_json`, then resume with `Session::from_layout`. The stored form
-carries a version. A release reads the older versions it still supports, and returns
-`StoredLayoutError::UnsupportedVersion` for any other: compile the context again in that case.
-Layouts saved without a version, by plain serde, also need a recompile.
+and load it with `stored::from_json`, then resume with `Session::from_layout`. To preserve
+the full session state (last cache fingerprint, usage `Calibration`, and `l0_digest`), use
+`stored::to_session_json(&session.snapshot())`, `stored::from_session_json`, and
+`Session::from_snapshot` (`SessionSnapshot`). When you need authentication across an
+untrusted storage boundary, wrap the layout with `stored::to_signed_json` and verify it
+before loading with `stored::from_signed_json` (supplying your own sign/verify callbacks,
+since ctx-ir does no I/O).
+
+The stored form carries a version. A release reads the older versions it still supports,
+and returns `StoredLayoutError::UnsupportedVersion` for any other: compile the context
+again in that case. Layouts saved without a version, by plain serde, also need a
+recompile.
 
 Every load re-checks the layout: redacted content must still be in redacted form, tool
 definitions and system zones must be trusted, the policy must match its digest, the prefix
 must match its digest, each history entry must match the source it was rendered from, the
 attempt taint must cover every label, and no stale item may be left undealt with.
 
-These checks catch accidental or partial edits. They do not authenticate: someone who can
-rewrite a stored layout wholesale can make it consistent. Keep stored layouts where you
-trust the writer, or recompile from L0.
+Unsigned checks catch accidental or partial edits. They do not authenticate: someone who
+can rewrite an unsigned stored layout wholesale can make it consistent. Use
+`to_signed_json` / `from_signed_json` or keep stored layouts where you trust the writer.
+
+For independent gateway attestation and post-erasure verification, the `audit` module
+(behind `unstable-internals`) builds canonical `AuditManifest`s (`build_audit_manifest`,
+`Session::audit_manifest`), attests forwarded bytes (`attest_gateway_forwarding`), verifies
+canonical rebuild and system trust boundaries (`verify_independent_audit`), and supports
+transitive crypto-shredding (`plan_erasure`, `shred_bundle`, `verify_shredded_audit`).
 
 ## Moving an existing pipeline over
 

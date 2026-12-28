@@ -123,7 +123,7 @@ jobs:
       - name: Build and test the Python wheel
         working-directory: bindings/python
         run: |
-          pip install maturin pytest mypy
+          pip install "maturin>=1.9,<2" pytest mypy
           maturin build --locked --out dist
           pip install dist/*.whl
           pytest

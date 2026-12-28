@@ -138,6 +138,11 @@ pub(crate) fn validate(
             }
         }
     }
+    if obj.contains_key("temperature") && obj.contains_key("top_p") {
+        return Err(L3Error::ValidationFailed(
+            "Anthropic does not accept both `temperature` and `top_p` in the same request".into(),
+        ));
+    }
     let thinks = obj
         .get("thinking")
         .is_some_and(|t| t["type"].as_str() != Some("disabled"));
@@ -151,6 +156,29 @@ pub(crate) fn validate(
         ));
     }
     if thinks {
+        if obj.contains_key("top_k") {
+            return Err(L3Error::ValidationFailed(
+                "Anthropic extended thinking does not support `top_k`".into(),
+            ));
+        }
+        let is_adaptive = obj
+            .get("thinking")
+            .and_then(|t| t.get("type"))
+            .and_then(|v| v.as_str())
+            == Some("adaptive");
+        if let Some(top_p) = obj.get("top_p") {
+            if is_adaptive {
+                return Err(L3Error::ValidationFailed(
+                    "Anthropic adaptive thinking does not support `top_p`".into(),
+                ));
+            }
+            let valid = top_p.as_f64().is_some_and(|p| (0.95..=1.0).contains(&p));
+            if !valid {
+                return Err(L3Error::ValidationFailed(
+                    "Anthropic extended thinking requires `top_p` in 0.95..=1.0".into(),
+                ));
+            }
+        }
         if let Some(tc_type) = obj
             .get("tool_choice")
             .and_then(|v| v.get("type"))
@@ -163,6 +191,17 @@ pub(crate) fn validate(
             }
         }
     }
+    if obj.contains_key("tool_choice") {
+        let has_tools = obj
+            .get("tools")
+            .and_then(|v| v.as_array())
+            .is_some_and(|t| !t.is_empty());
+        if !has_tools {
+            return Err(L3Error::ValidationFailed(
+                "Anthropic `tool_choice` requires a non-empty `tools` array".into(),
+            ));
+        }
+    }
     validate_alternating_roles(
         obj.get("messages"),
         "role",
@@ -170,16 +209,16 @@ pub(crate) fn validate(
         "assistant",
         "Anthropic",
     )?;
-    // Claude 4.6 and later reject a prefilled assistant message with a 400.
+    // Claude 4.6 and later, and any active thinking request, reject assistant prefill with a 400.
     let model = obj.get("model").and_then(|v| v.as_str()).unwrap_or("");
     let last_role = obj["messages"]
         .as_array()
         .and_then(|m| m.last())
         .and_then(|m| m["role"].as_str());
-    if last_role == Some("assistant") && !anthropic_model_uses_budget_thinking(model) {
+    if last_role == Some("assistant") && (thinks || !anthropic_model_uses_budget_thinking(model)) {
         return Err(L3Error::ValidationFailed(format!(
-                    "Anthropic conversation must end with a user message: '{model}' does not support assistant prefill"
-                )));
+            "Anthropic conversation must end with a user message: '{model}' does not support assistant prefill"
+        )));
     }
     let mut image_count = 0usize;
     for msg in obj["messages"].as_array().into_iter().flatten() {
@@ -194,6 +233,14 @@ pub(crate) fn validate(
             })?;
         let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
         for block in content {
+            let block_type = block.get("type").and_then(|v| v.as_str());
+            if matches!(block_type, Some("thinking" | "redacted_thinking"))
+                && block.get("cache_control").is_some()
+            {
+                return Err(L3Error::ValidationFailed(
+                    "Anthropic `cache_control` cannot be placed on `thinking` or `redacted_thinking` blocks".into(),
+                ));
+            }
             let nested = block
                 .get("content")
                 .and_then(|v| v.as_array())
@@ -255,11 +302,14 @@ pub(crate) fn validate(
     }
     let system_ok = match obj.get("system") {
         Some(serde_json::Value::String(t)) => !t.trim().is_empty(),
-        Some(serde_json::Value::Array(blocks)) => blocks.iter().all(|blk| {
-            blk.get("text")
-                .and_then(|v| v.as_str())
-                .is_some_and(|t| !t.trim().is_empty())
-        }),
+        Some(serde_json::Value::Array(blocks)) => {
+            !blocks.is_empty()
+                && blocks.iter().all(|blk| {
+                    blk.get("text")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|t| !t.trim().is_empty())
+                })
+        }
         _ => false,
     };
     if !system_ok {
@@ -267,17 +317,81 @@ pub(crate) fn validate(
             "Anthropic system blocks must contain non-whitespace text".into(),
         ));
     }
+    let mut declared_mcp_servers = std::collections::HashSet::new();
+    if let Some(servers_val) = obj.get("mcp_servers") {
+        let servers = servers_val.as_array().ok_or_else(|| {
+            L3Error::ValidationFailed("Anthropic `mcp_servers` must be an array".into())
+        })?;
+        for server in servers {
+            let srv_obj = server.as_object().ok_or_else(|| {
+                L3Error::ValidationFailed("Anthropic `mcp_servers` entry must be an object".into())
+            })?;
+            let name = srv_obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    L3Error::ValidationFailed(
+                        "Anthropic `mcp_servers` entry must have a non-empty `name`".into(),
+                    )
+                })?;
+            if srv_obj.get("type").and_then(|v| v.as_str()) != Some("url") {
+                return Err(L3Error::ValidationFailed(
+                    "Anthropic `mcp_servers` entry must have `type: \"url\"`".into(),
+                ));
+            }
+            let url = srv_obj.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if !url.starts_with("https://") {
+                return Err(L3Error::ValidationFailed(
+                    "Anthropic `mcp_servers` entry `url` must start with `https://`".into(),
+                ));
+            }
+            declared_mcp_servers.insert(name);
+        }
+    }
     if let Some(tools_val) = obj.get("tools") {
         let tools = tools_val.as_array().ok_or_else(|| {
             L3Error::ValidationFailed("Anthropic `tools` must be an array".into())
         })?;
         let mut names = Vec::with_capacity(tools.len());
         for tool in tools {
-            if matches!(
-                tool.get("type").and_then(|v| v.as_str()),
-                Some("web_search_20250305" | "code_execution_20250522" | "mcp_toolset")
-            ) {
-                continue;
+            match tool.get("type").and_then(|v| v.as_str()) {
+                Some("web_search_20250305") => {
+                    let has_allowed = tool
+                        .get("allowed_domains")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty());
+                    let has_blocked = tool
+                        .get("blocked_domains")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty());
+                    if has_allowed && has_blocked {
+                        return Err(L3Error::ValidationFailed(
+                            "Anthropic web_search_20250305 cannot specify both `allowed_domains` and `blocked_domains`".into(),
+                        ));
+                    }
+                    continue;
+                }
+                Some("code_execution_20250522") => continue,
+                Some("mcp_toolset") => {
+                    let srv_name = tool
+                        .get("mcp_server_name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            L3Error::ValidationFailed(
+                                "Anthropic mcp_toolset must specify non-empty `mcp_server_name`"
+                                    .into(),
+                            )
+                        })?;
+                    if !declared_mcp_servers.contains(srv_name) {
+                        return Err(L3Error::ValidationFailed(format!(
+                            "Anthropic mcp_toolset references undeclared mcp_server_name '{srv_name}'"
+                        )));
+                    }
+                    continue;
+                }
+                _ => {}
             }
             names.push(tool.get("name").and_then(|v| v.as_str()).unwrap_or(""));
             validate_object_schema(

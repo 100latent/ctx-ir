@@ -100,6 +100,12 @@ pub fn import_anthropic_messages(
                         "tool_use" => {
                             let id = text_of(&block["id"], &format!("{bpath}.id"))?;
                             let name = text_of(&block["name"], &format!("{bpath}.name"))?;
+                            if !block["input"].is_object() {
+                                return Err(malformed(
+                                    &format!("{bpath}.input"),
+                                    "expected a JSON object",
+                                ));
+                            }
                             g.tool_call(id, name, block["input"].clone());
                         }
                         "thinking" => {
@@ -161,12 +167,27 @@ fn anthropic_image(src: &Value, path: &str) -> Result<ContentAtom, ImportError> 
 fn anthropic_document(src: &Value, path: &str) -> Result<ContentAtom, ImportError> {
     match src["type"].as_str() {
         Some("base64") => {
+            let mime = src["media_type"].as_str().unwrap_or("");
+            if mime != "application/pdf" {
+                return Err(malformed(
+                    &format!("{path}.media_type"),
+                    format!("expected application/pdf, got `{mime}`"),
+                ));
+            }
             let data = src["data"].as_str().unwrap_or("");
             let bytes =
                 crate::media::base64_decode(data).map_err(|e| malformed(path, e.to_string()))?;
             ContentAtom::pdf_bytes(&bytes, None).map_err(|e| malformed(path, e.to_string()))
         }
         Some("url") => {
+            if let Some(mime) = src.get("media_type").filter(|v| !v.is_null()) {
+                if mime.as_str() != Some("application/pdf") {
+                    return Err(malformed(
+                        &format!("{path}.media_type"),
+                        "expected application/pdf",
+                    ));
+                }
+            }
             let url = src["url"].as_str().unwrap_or("");
             ContentAtom::pdf_url(url, None).map_err(|e| malformed(path, e.to_string()))
         }

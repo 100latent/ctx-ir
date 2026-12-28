@@ -47,21 +47,26 @@ pub(crate) fn parse(body: &Value) -> Result<Reply, ResponseError> {
             }
         }
     }
-    if let Some(uc) = candidate
+    if let Some(ucm) = candidate
         .get("urlContextMetadata")
         .filter(|v| v.is_object())
     {
-        if uc
-            .get("urlMetadata")
-            .and_then(Value::as_array)
-            .is_some_and(|m| !m.is_empty())
-        {
-            reply
-                .server_tool_exchanges
-                .push(crate::response::ServerToolExchange::new(
-                    "url_context",
-                    uc.clone(),
-                ));
+        reply
+            .server_tool_exchanges
+            .push(crate::response::ServerToolExchange::new(
+                "url_context",
+                ucm.clone(),
+            ));
+        if let Some(urls) = ucm.get("urlMetadata").and_then(Value::as_array) {
+            for entry in urls {
+                if let Some(url) = entry.get("retrievedUrl").and_then(Value::as_str) {
+                    reply.citations.push(crate::response::Citation::new(
+                        None,
+                        Some(url.to_string()),
+                        None,
+                    ));
+                }
+            }
         }
     }
     let parts = candidate["content"]["parts"].as_array();
@@ -156,6 +161,31 @@ fn usage(u: &Value) -> Option<TokenUsage> {
     })
 }
 
+fn merge_metadata(slot: &mut Option<Value>, incoming: &Value, array_key: &str) {
+    if let Some(existing) = slot.as_mut().and_then(Value::as_object_mut) {
+        if let Some(inc_obj) = incoming.as_object() {
+            for (k, v) in inc_obj {
+                if k == array_key {
+                    if let Some(inc_arr) = v.as_array() {
+                        let entry = existing
+                            .entry(k.clone())
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if let Some(dst) = entry.as_array_mut() {
+                            dst.extend(inc_arr.iter().cloned());
+                        } else {
+                            *entry = Value::Array(inc_arr.clone());
+                        }
+                        continue;
+                    }
+                }
+                existing.insert(k.clone(), v.clone());
+            }
+        }
+    } else {
+        *slot = Some(incoming.clone());
+    }
+}
+
 /// Joins the chunks of a stream, each a partial response, into one body.
 #[derive(Default)]
 pub(crate) struct StreamAccumulator {
@@ -189,11 +219,14 @@ impl StreamAccumulator {
             if candidate["finishReason"].is_string() {
                 self.finish_reason = Some(candidate["finishReason"].clone());
             }
-            if !candidate["groundingMetadata"].is_null() {
-                self.grounding_metadata = Some(candidate["groundingMetadata"].clone());
+            if let Some(gm) = candidate.get("groundingMetadata").filter(|v| v.is_object()) {
+                merge_metadata(&mut self.grounding_metadata, gm, "groundingChunks");
             }
-            if !candidate["urlContextMetadata"].is_null() {
-                self.url_context_metadata = Some(candidate["urlContextMetadata"].clone());
+            if let Some(ucm) = candidate
+                .get("urlContextMetadata")
+                .filter(|v| v.is_object())
+            {
+                merge_metadata(&mut self.url_context_metadata, ucm, "urlMetadata");
             }
             let parts = candidate["content"]["parts"].as_array();
             for part in parts.into_iter().flatten() {
@@ -251,8 +284,8 @@ impl StreamAccumulator {
                 if let Some(gm) = self.grounding_metadata {
                     candidate["groundingMetadata"] = gm;
                 }
-                if let Some(uc) = self.url_context_metadata {
-                    candidate["urlContextMetadata"] = uc;
+                if let Some(ucm) = self.url_context_metadata {
+                    candidate["urlContextMetadata"] = ucm;
                 }
                 body["candidates"] = json!([candidate]);
             }

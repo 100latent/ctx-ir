@@ -5,7 +5,7 @@ use crate::l2::{L2Layout, LoweredTurnPart, TailEntry};
 use crate::l3::{L3Error, L3WireArtifact};
 use crate::providers::wire::*;
 use crate::reasoning::ReasoningPlan;
-use crate::replay::bound_state;
+use crate::replay::{bound_state_for, is_replayable, is_signed_text_part};
 
 /// Top-level request keys this lowering writes itself; `RequestParams::extra` may not set
 /// them.
@@ -86,7 +86,9 @@ fn call_id_meta(part: &LoweredTurnPart) -> SlotMeta {
 }
 
 fn emit_signature(b: &mut WireJsonBuilder, part: Option<&LoweredTurnPart>) -> Result<(), L3Error> {
-    if let Some((part, signature)) = part.and_then(|p| Some((p, bound_state(&p.role)?))) {
+    if let Some((part, signature)) =
+        part.and_then(|p| Some((p, bound_state_for(&p.role, ProviderTarget::Gemini)?)))
+    {
         b.push_literal(",\"thoughtSignature\":");
         b.push_json_string_slot(signature, part_meta(part))?;
     }
@@ -164,7 +166,21 @@ fn emit_tools(b: &mut WireJsonBuilder, layout: &L2Layout) -> Result<(), L3Error>
         }
         for (si, st) in layout.server_tools.iter().enumerate() {
             let entry = match st {
-                crate::l0::ServerTool::WebSearch { .. } => serde_json::json!({"googleSearch": {}}),
+                crate::l0::ServerTool::WebSearch {
+                    allowed_domains,
+                    blocked_domains,
+                    max_uses,
+                } => {
+                    if !allowed_domains.is_empty()
+                        || !blocked_domains.is_empty()
+                        || max_uses.is_some()
+                    {
+                        return Err(L3Error::ValidationFailed(
+                            "Gemini googleSearch does not support allowed_domains, blocked_domains, or max_uses".into(),
+                        ));
+                    }
+                    serde_json::json!({"googleSearch": {}})
+                }
                 crate::l0::ServerTool::CodeExecution => serde_json::json!({"codeExecution": {}}),
                 crate::l0::ServerTool::UrlContext => serde_json::json!({"urlContext": {}}),
                 other => {
@@ -222,6 +238,50 @@ fn emit_tool_config(b: &mut WireJsonBuilder, layout: &L2Layout) -> Result<(), L3
     Ok(())
 }
 
+fn zone5_starts_with_user(layout: &L2Layout) -> bool {
+    let first_non_notice = layout
+        .zone5_history_and_deltas
+        .entries
+        .iter()
+        .find(|e| !crate::lineage::is_notice(e));
+    match first_non_notice {
+        Some(TailEntry::Delta(_)) => true,
+        Some(TailEntry::Turn(turn)) => {
+            let replays = layout
+                .target_model
+                .effective_capabilities()
+                .replays_reasoning;
+            turn.parts
+                .iter()
+                .enumerate()
+                .find(|(i, part)| {
+                    !matches!(part.role, TurnPartRole::AssistantReasoning { .. })
+                        || (replays
+                            && sends_reasoning(part, turn.parts.get(i + 1), ProviderTarget::Gemini))
+                })
+                .is_some_and(|(_, part)| !part.role.is_assistant())
+        }
+        None => false,
+    }
+}
+
+fn should_cache_zone4(layout: &L2Layout) -> bool {
+    let profile_caches_zone4 = layout
+        .context_profile
+        .segments
+        .iter()
+        .any(|s| s.stable && s.first_zone <= 4 && s.last_zone >= 4);
+    if !profile_caches_zone4 || layout.zone4_mission_memory.is_empty() {
+        return false;
+    }
+    zone5_starts_with_user(layout)
+        || (layout
+            .zone5_history_and_deltas
+            .entries
+            .iter()
+            .all(crate::lineage::is_notice)
+            && layout.opening_turn.is_some())
+}
 pub(crate) fn lower_cached_split(
     layout: &L2Layout,
     cached_content_name: &str,
@@ -235,6 +295,14 @@ pub(crate) fn lower_cached_split(
             "compile_l2_to_gemini_cached_split requires ProviderTarget::Gemini".into(),
         ));
     }
+    if let Some(caps) = &layout.target_model.capabilities {
+        if caps.provider != ProviderTarget::Gemini {
+            return Err(L3Error::ValidationFailed(format!(
+                "target capabilities are for {:?}, but the target is Gemini",
+                caps.provider
+            )));
+        }
+    }
     if cached_content_name.trim().is_empty() {
         return Err(L3Error::ValidationFailed(
             "cached_content_name must not be empty".into(),
@@ -244,11 +312,7 @@ pub(crate) fn lower_cached_split(
         return Err(L3Error::EmptyConversation);
     }
 
-    let cache_zone4 = layout
-        .context_profile
-        .segments
-        .iter()
-        .any(|s| s.stable && s.first_zone <= 4 && s.last_zone >= 4);
+    let cache_zone4 = should_cache_zone4(layout);
 
     let mut b = WireJsonBuilder::new(ProviderTarget::Gemini, layout.target_model.model_id.clone());
     let cache_model = if layout.target_model.model_id.contains('/') {
@@ -265,7 +329,7 @@ pub(crate) fn lower_cached_split(
             security_label: SecurityLabel::bottom(),
         },
     )?;
-    if cache_zone4 && !layout.zone4_mission_memory.is_empty() {
+    if cache_zone4 {
         b.push_literal(",\"contents\":[{\"parts\":[");
         for (idx, d) in layout.zone4_mission_memory.iter().enumerate() {
             if idx > 0 {
@@ -276,7 +340,7 @@ pub(crate) fn lower_cached_split(
                 producer_ref: d.unit_id.clone(),
                 security_label: d.label.clone(),
             };
-            if let Some(img) = wire_image(&d.atom, &d.unit_id)? {
+            if let Some(img) = wire_image(&d.atom, &d.unit_id, ProviderTarget::Gemini)? {
                 b.push_literal("{\"text\":");
                 b.push_json_string_slot(&d.escaped_xml, meta.clone())?;
                 b.push_literal("},");
@@ -348,12 +412,7 @@ fn lower_with_cache(
 
     let mut grouped_contents: Vec<(&'static str, Vec<UserOrTurnPart<'_>>)> = Vec::new();
 
-    let zone4_already_cached = cached_content_name.is_some()
-        && layout
-            .context_profile
-            .segments
-            .iter()
-            .any(|s| s.stable && s.first_zone <= 4 && s.last_zone >= 4);
+    let zone4_already_cached = cached_content_name.is_some() && should_cache_zone4(layout);
 
     if !zone4_already_cached {
         for d in &layout.zone4_mission_memory {
@@ -369,7 +428,20 @@ fn lower_with_cache(
             );
         }
     }
-    if let Some(text) = opening_turn_to_send(layout) {
+    let opening = opening_turn_to_send(layout).or_else(|| {
+        if zone4_already_cached
+            && layout
+                .zone5_history_and_deltas
+                .entries
+                .iter()
+                .all(crate::lineage::is_notice)
+        {
+            layout.opening_turn.as_deref()
+        } else {
+            None
+        }
+    });
+    if let Some(text) = opening {
         push_grouped_part(
             &mut grouped_contents,
             "user",
@@ -386,7 +458,8 @@ fn lower_with_cache(
             TailEntry::Turn(turn) => {
                 for (i, part) in turn.parts.iter().enumerate() {
                     if matches!(part.role, TurnPartRole::AssistantReasoning { .. })
-                        && !(replays && sends_reasoning(part, turn.parts.get(i + 1)))
+                        && !(replays
+                            && sends_reasoning(part, turn.parts.get(i + 1), ProviderTarget::Gemini))
                     {
                         continue;
                     }
@@ -411,6 +484,9 @@ fn lower_with_cache(
                 );
             }
         }
+    }
+    if grouped_contents.is_empty() {
+        return Err(L3Error::EmptyConversation);
     }
 
     b.push_literal("{");
@@ -438,7 +514,7 @@ fn lower_with_cache(
         let mut first_part = true;
         for item in parts {
             if let UserOrTurnPart::TurnPart(part) = item {
-                if bound_state(&part.role).is_some() {
+                if bound_state_for(&part.role, ProviderTarget::Gemini).is_some() {
                     signature = Some(part);
                     continue;
                 }
@@ -446,7 +522,7 @@ fn lower_with_cache(
             if !std::mem::take(&mut first_part) {
                 b.push_literal(",");
             }
-            if let Some((img, caption)) = user_item_image(item)? {
+            if let Some((img, caption)) = user_item_image(item, ProviderTarget::Gemini)? {
                 let meta = item_meta(item);
                 if let Some(text) = caption {
                     b.push_literal("{\"text\":");
@@ -494,12 +570,24 @@ fn lower_with_cache(
                 UserOrTurnPart::TurnPart(part) => match &part.role {
                     // A signed part that goes back whole.
                     TurnPartRole::AssistantReasoning { .. } => {
+                        if !is_replayable(&part.role, &part.atom, ProviderTarget::Gemini) {
+                            return Err(L3Error::ValidationFailed(format!(
+                                "reasoning part '{}' is not replayable for Gemini",
+                                part.part_id
+                            )));
+                        }
                         let ContentAtom::TypedJson(item) = &part.atom else {
                             return Err(L3Error::ValidationFailed(format!(
                                 "reasoning part '{}' has no Gemini part to replay",
                                 part.part_id
                             )));
                         };
+                        if !is_signed_text_part(item) {
+                            return Err(L3Error::ValidationFailed(format!(
+                                "reasoning part '{}' is not a valid signed Gemini text part",
+                                part.part_id
+                            )));
+                        }
                         b.push_raw_json_slot(item, part_meta(part))?;
                     }
                     TurnPartRole::UserText | TurnPartRole::AssistantText => {
@@ -577,16 +665,29 @@ fn lower_with_cache(
                         )?;
                         let tool_media =
                             if gemini_3 && layout.request_params.multimodal_tool_responses {
-                                wire_image(&part.atom, &part.part_id)?
+                                wire_image(&part.atom, &part.part_id, ProviderTarget::Gemini)?
                             } else {
                                 None
                             };
                         if let Some(img) = tool_media {
                             b.push_literal(",\"parts\":[");
                             emit_gemini_image(&mut b, &img, part_meta(part))?;
-                            b.push_literal("],\"response\":{\"is_error\":");
+                            b.push_literal("],\"response\":{\"content\":");
+                            b.push_json_string_slot(
+                                &part.rendered_content,
+                                SlotMeta {
+                                    origin: part.label.provenance,
+                                    producer_ref: part.part_id.clone(),
+                                    security_label: part.label.clone(),
+                                },
+                            )?;
+                            b.push_literal(",\"is_error\":");
                             b.push_literal(if *is_error { "true" } else { "false" });
-                            b.push_literal(",\"status\":\"ok\"}}}");
+                            b.push_literal(if *is_error {
+                                ",\"status\":\"error\"}}}"
+                            } else {
+                                ",\"status\":\"ok\"}}}"
+                            });
                         } else {
                             b.push_literal(",\"response\":{\"content\":");
                             b.push_json_string_slot(
@@ -673,9 +774,15 @@ fn lower_with_cache(
     emit_sampling_params(&mut b, &layout.request_params, &SAMPLING_KEYS)?;
     b.push_literal("}");
 
-    if cached_content_name.is_none() {
-        emit_tool_config(&mut b, layout)?;
+    if cached_content_name.is_some() {
+        if layout.request_params.extra.contains_key("toolConfig") {
+            return Err(L3Error::ValidationFailed(
+                "request_params.extra may not set `toolConfig` when `cachedContent` is used".into(),
+            ));
+        }
+    } else {
         emit_system_instruction(&mut b, layout)?;
+        emit_tool_config(&mut b, layout)?;
         emit_tools(&mut b, layout)?;
     }
 

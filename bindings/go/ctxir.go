@@ -611,9 +611,16 @@ type Compaction struct {
 // Compact replaces the oldest turns with a summary. The summary inherits the taint of what
 // it replaces.
 func (l Layout) Compact(c Compaction) (*Compiled, error) {
+	facts := make([]Fact, len(c.Facts))
+	for i, f := range c.Facts {
+		if f.Status == "" {
+			f.Status = Verified
+		}
+		facts[i] = f
+	}
 	return compiled("compact", map[string]any{
 		"layout": l.text, "turns": c.Turns, "summary_id": c.SummaryID, "summary": c.Summary,
-		"facts": append([]Fact{}, c.Facts...), "sources": append([]Label{}, c.Sources...),
+		"facts": facts, "sources": append([]Label{}, c.Sources...),
 	})
 }
 

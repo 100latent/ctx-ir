@@ -39,7 +39,8 @@
 use crate::ifc::{evaluate_ifc, is_redacted_atom, is_redacted_json, AtomClass, IfcDecision};
 use crate::ifc::{RedactionReason, RetentionClass};
 use crate::l0::{
-    AttemptPolicy, ContentAtom, DisclosureScope, ProvenanceOrigin, SecurityLabel, TurnPartRole,
+    AttemptPolicy, AuthorityTier, ContentAtom, DisclosureScope, EncryptionScope, ProvenanceOrigin,
+    SecurityLabel, TurnPartRole,
 };
 use crate::l1::CompileError;
 use crate::l2::{L2Layout, TailEntry};
@@ -277,6 +278,19 @@ impl L2Layout {
                     }
                 }
             }
+        }
+        if self
+            .server_tools
+            .iter()
+            .any(crate::l0::ServerTool::touches_external_web)
+        {
+            seen = seen.join(&SecurityLabel {
+                authority: AuthorityTier::ExternalObservation,
+                disclosure: DisclosureScope::Public,
+                provenance: ProvenanceOrigin::ExternalWeb,
+                content_key_ids: Vec::new(),
+                encryption_scope: EncryptionScope::Tenant,
+            });
         }
         seen
     }

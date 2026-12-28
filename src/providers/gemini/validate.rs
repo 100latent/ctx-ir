@@ -19,45 +19,37 @@ pub(crate) fn validate_size(artifact: &L3WireArtifact) -> Result<(), L3Error> {
     Ok(())
 }
 
-/// Checks the parsed request body.
-pub(crate) fn validate(obj: &serde_json::Map<String, serde_json::Value>) -> Result<(), L3Error> {
-    let is_create_cache = obj.contains_key("model")
-        && obj.contains_key("systemInstruction")
-        && !obj.contains_key("generationConfig");
-    let has_cache_ref = obj
-        .get("cachedContent")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty());
-
-    if !is_create_cache {
-        if (!has_cache_ref && !obj.contains_key("systemInstruction"))
-            || !obj.contains_key("contents")
-            || !obj.contains_key("generationConfig")
-        {
-            return Err(L3Error::ValidationFailed(
-                "Gemini GenerateContent payload missing required top-level fields".into(),
-            ));
-        }
-        if obj
-            .get("contents")
+fn validate_contents(contents_val: Option<&serde_json::Value>) -> Result<(), L3Error> {
+    if contents_val
+        .and_then(|v| v.as_array())
+        .map_or(true, Vec::is_empty)
+    {
+        return Err(L3Error::EmptyConversation);
+    }
+    validate_alternating_roles(contents_val, "role", "user", "model", "Gemini")?;
+    for content in contents_val
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let parts = content
+            .get("parts")
             .and_then(|v| v.as_array())
-            .map_or(true, Vec::is_empty)
-        {
-            return Err(L3Error::EmptyConversation);
-        }
-        validate_alternating_roles(obj.get("contents"), "role", "user", "model", "Gemini")?;
-        for content in obj["contents"].as_array().into_iter().flatten() {
-            let parts = content
-                .get("parts")
-                .and_then(|v| v.as_array())
-                .filter(|p| !p.is_empty())
-                .ok_or_else(|| {
-                    L3Error::ValidationFailed(
-                        "Gemini content entries must have non-empty `parts`".into(),
-                    )
-                })?;
-            for part in parts {
-                let image = part.get("inlineData").or_else(|| part.get("fileData"));
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                L3Error::ValidationFailed(
+                    "Gemini content entries must have non-empty `parts`".into(),
+                )
+            })?;
+        for part in parts {
+            let nested = part
+                .get("functionResponse")
+                .and_then(|fr| fr.get("parts"))
+                .and_then(|p| p.as_array());
+            for candidate in std::iter::once(part).chain(nested.into_iter().flatten()) {
+                let image = candidate
+                    .get("inlineData")
+                    .or_else(|| candidate.get("fileData"));
                 let Some(image) = image else { continue };
                 if content["role"] != "user" {
                     return Err(L3Error::ValidationFailed(
@@ -82,7 +74,7 @@ pub(crate) fn validate(obj: &serde_json::Map<String, serde_json::Value>) -> Resu
                     ],
                     "Gemini media part",
                 )?;
-                let payload = if part.get("inlineData").is_some() {
+                let payload = if candidate.get("inlineData").is_some() {
                     image["data"].as_str()
                 } else {
                     image["fileUri"].as_str()
@@ -94,6 +86,44 @@ pub(crate) fn validate(obj: &serde_json::Map<String, serde_json::Value>) -> Resu
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Checks the parsed request body.
+pub(crate) fn validate(obj: &serde_json::Map<String, serde_json::Value>) -> Result<(), L3Error> {
+    let is_create_cache = obj.contains_key("model")
+        && obj.contains_key("systemInstruction")
+        && !obj.contains_key("generationConfig")
+        && !obj.contains_key("cachedContent");
+    let has_cache_ref = obj
+        .get("cachedContent")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+
+    if is_create_cache {
+        if obj.contains_key("contents") {
+            validate_contents(obj.get("contents"))?;
+        }
+    } else {
+        if has_cache_ref {
+            for forbidden in ["systemInstruction", "tools", "toolConfig"] {
+                if obj.contains_key(forbidden) {
+                    return Err(L3Error::ValidationFailed(format!(
+                        "Gemini request with `cachedContent` must not include `{forbidden}`"
+                    )));
+                }
+            }
+        }
+        if (!has_cache_ref && !obj.contains_key("systemInstruction"))
+            || !obj.contains_key("contents")
+            || !obj.contains_key("generationConfig")
+        {
+            return Err(L3Error::ValidationFailed(
+                "Gemini GenerateContent payload missing required top-level fields".into(),
+            ));
+        }
+        validate_contents(obj.get("contents"))?;
     }
     if let Some(tools_val) = obj.get("tools") {
         let tools = tools_val

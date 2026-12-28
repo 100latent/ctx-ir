@@ -93,6 +93,8 @@ or when a supported version stops loading. `bindings/core` builds without
 3. Merge, then tag the merge commit `vX.Y.Z`. Go needs its own tag, `bindings/go/vX.Y.Z`, on
    a commit that includes the built `ctx_ir.wasm`.
 
-`.github/workflows/release.yml` validates versions, builds the shared `ctx_ir.wasm`,
-produces cross-platform wheels/packages/checksums, and gates registry publishing on
-`v*` tags when `dry_run` is false.
+Pushing a `vX.Y.Z` tag triggers `.github/workflows/release.yml`, which validates versions,
+builds the shared `ctx_ir.wasm`, produces cross-platform wheels, packages, Elixir builds,
+and SHA-256 checksums, and publishes to registries when credentials are configured (and
+never on `workflow_dispatch` with `dry_run: true`). Otherwise, depend on a release with
+`ctx-ir = { git = "https://github.com/100latent/ctx-ir", tag = "vX.Y.Z" }`.

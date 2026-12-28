@@ -96,7 +96,7 @@ fn erase_handles_execution_and_subjects_zone3_zone0_fail_closed_and_opaque_tool_
     assert!(!body.contains("Alice SSN"));
     assert!(!body.contains("123-45-6789"));
     assert!(!body.contains("payload_sha256"));
-    assert!(body.contains("\"erased\":true"));
+    assert!(body.contains("\\\"redacted\\\":true") || body.contains("\"redacted\":true"));
 
     // Zone 0-2 trusted units matching erased keys/subjects must fail closed.
     let mut bad_input = ContextBuilder::new(ProviderTarget::Anthropic, "claude-sonnet-5-5")
@@ -312,7 +312,7 @@ fn streaming_preserves_citations_and_ifc_taint_for_gemini_and_anthropic() {
     );
     let _ = g_stream.push(sse.as_bytes()).unwrap();
     let g_reply = g_stream.finish().unwrap();
-    assert_eq!(g_reply.citations.len(), 1);
+    assert_eq!(g_reply.citations.len(), 2);
     assert_eq!(g_reply.server_tool_exchanges.len(), 2);
     assert_eq!(g_reply.label().provenance, ProvenanceOrigin::ExternalWeb);
 

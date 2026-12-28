@@ -13,10 +13,6 @@ keywords = ["llm", "agents", "compiler-ir", "context-ir", "prompt-cache"]
 categories = ["compilers", "data-structures", "encoding"]
 exclude = [".github/", ".DS_Store", "bindings/", "fuzz/", "scripts/"]
 
-[[example]]
-name = "compile_demo"
-required-features = ["unstable-internals"]
-
 [[bench]]
 name = "compiler_bench"
 harness = false
@@ -40,3 +36,7 @@ sha2 = "0.10"
 # Tests and examples may reach the compiler stages. `bindings/core` builds without the
 # feature, which checks that the stable interface is enough on its own.
 ctx-ir = { path = ".", features = ["unstable-internals"] }
+
+[[example]]
+name = "compile_demo"
+required-features = ["unstable-internals"]

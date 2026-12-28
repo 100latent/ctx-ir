@@ -1553,7 +1553,7 @@ fn normalize_l0_for_digest(input: &L0ContextInput) -> L0ContextInput {
         unit.label = unit.label.normalized();
     }
     for group in &mut normalized.history {
-        group.aggregated_label = group.recompute_aggregated_label();
+        group.aggregated_label = group.aggregated_label.normalized();
         for part in &mut group.parts {
             part.label = part.label.normalized();
         }
