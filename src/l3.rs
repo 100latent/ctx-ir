@@ -104,6 +104,59 @@ pub struct WireRequest {
     pub digest: String,
 }
 
+impl WireRequest {
+    /// Returns the default REST endpoint path for this provider target.
+    ///
+    /// For Gemini, a leading `"models/"` prefix on `model_id` is stripped so paths are
+    /// never double-prefixed.
+    pub fn endpoint_path(&self, model_id: &str, streaming: bool) -> String {
+        match self.provider {
+            ProviderTarget::Anthropic => "/v1/messages".to_owned(),
+            ProviderTarget::OpenAI => "/v1/chat/completions".to_owned(),
+            ProviderTarget::OpenAiResponses => "/v1/responses".to_owned(),
+            ProviderTarget::Gemini => {
+                let model = model_id.strip_prefix("models/").unwrap_or(model_id);
+                let action = if streaming {
+                    "streamGenerateContent?alt=sse"
+                } else {
+                    "generateContent"
+                };
+                format!("/v1beta/models/{model}:{action}")
+            }
+        }
+    }
+
+    /// Returns static HTTP headers required by the provider for this serialized request body
+    /// (excluding caller-supplied authentication secrets).
+    ///
+    /// For Anthropic first-party REST requests (i.e. when the body does not carry
+    /// `"anthropic_version"` for Bedrock/Vertex), includes `anthropic-version: 2023-06-01`
+    /// and any `anthropic-beta` values implied by features present in `self.body`.
+    pub fn required_headers(&self) -> Vec<(&'static str, String)> {
+        let mut headers = vec![("content-type", "application/json".to_owned())];
+        if self.provider == ProviderTarget::Anthropic {
+            let text = String::from_utf8_lossy(&self.body);
+            if !text.contains("\"anthropic_version\"") {
+                headers.push(("anthropic-version", "2023-06-01".to_owned()));
+            }
+            let mut betas = Vec::new();
+            if text.contains("\"ttl\":\"1h\"") {
+                betas.push("extended-cache-ttl-2025-04-11");
+            }
+            if text.contains("\"code_execution_20250522\"") {
+                betas.push("code-execution-2025-05-22");
+            }
+            if text.contains("\"mcp_toolset\"") {
+                betas.push("mcp-client-2025-04-04");
+            }
+            if !betas.is_empty() {
+                headers.push(("anthropic-beta", betas.join(",")));
+            }
+        }
+        headers
+    }
+}
+
 impl L3WireArtifact {
     /// Copies out the request.
     pub fn request(&self) -> WireRequest {

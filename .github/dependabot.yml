@@ -1,0 +1,30 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /bindings
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /bindings/js
+    schedule:
+      interval: weekly
+  - package-ecosystem: gomod
+    directory: /bindings/go
+    schedule:
+      interval: weekly
+  - package-ecosystem: maven
+    directory: /bindings/java
+    schedule:
+      interval: weekly
+  - package-ecosystem: nuget
+    directory: /bindings/csharp/src
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

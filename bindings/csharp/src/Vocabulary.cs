@@ -100,15 +100,26 @@ public sealed class ToolLimit : ISpec
     public static ToolLimit UpTo(Provenance provenance) => new(provenance.ToString());
 }
 
+/// <summary>How far a request exceeded its usable input budget.</summary>
+public sealed record BudgetShortfall(uint RequiredTokens, uint UsableBudget);
+
 /// <summary>A context that ctx-ir refused.</summary>
 public sealed class CtxIrException : Exception
 {
-    internal CtxIrException(string kind, string message) : base($"{kind}: {message}") =>
+    internal CtxIrException(
+        string kind, string message, string? detail = null, BudgetShortfall? budgetShortfall = null)
+        : base($"{kind}: {message}")
+    {
         Kind = Enum.TryParse<ErrorKind>(kind.Replace("_", ""), ignoreCase: true, out var parsed)
             ? parsed
             : ErrorKind.Unknown;
+        Detail = detail;
+        BudgetShortfall = budgetShortfall;
+    }
 
     public ErrorKind Kind { get; }
+    public string? Detail { get; }
+    public BudgetShortfall? BudgetShortfall { get; }
 }
 
 /// <summary>Says where content came from. The presets are all Internal.</summary>

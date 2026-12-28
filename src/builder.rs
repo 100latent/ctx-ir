@@ -86,6 +86,27 @@ impl ContextBuilder {
         }
     }
 
+    /// Starts a builder initialized from an existing [`L0ContextInput`] (for example, a
+    /// child input returned by [`crate::session::Session::fork`]).
+    pub fn from_input(input: L0ContextInput) -> Self {
+        let next_turn_index = input
+            .history
+            .iter()
+            .map(|t| t.turn_index.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        Self {
+            input,
+            current: None,
+            next_turn_index,
+            part_seq: 0,
+            assistant_label: SecurityLabel::sender_supplied(AuthorityTier::UserInput),
+            disclosure: DisclosureScope::Internal,
+            last_item: None,
+            unattached_lineage: false,
+        }
+    }
+
     /// The label the builder gives content it labels itself, with its disclosure tier.
     fn labelled(&self, label: SecurityLabel) -> SecurityLabel {
         SecurityLabel {
@@ -306,6 +327,14 @@ impl ContextBuilder {
     /// Opts into native Gemini 3 `functionResponse.parts` for tool-result media.
     pub fn multimodal_tool_responses(mut self, enabled: bool) -> Self {
         self.input.request_params.multimodal_tool_responses = enabled;
+        self
+    }
+
+    /// Requests a streaming response in a provider-portable way. On Anthropic and OpenAI
+    /// this emits `"stream": true` (and `stream_options.include_usage` on OpenAI Chat).
+    /// On Gemini, use the `:streamGenerateContent?alt=sse` endpoint path.
+    pub fn stream(mut self, enabled: bool) -> Self {
+        self.input.request_params.stream = enabled;
         self
     }
 
@@ -688,10 +717,8 @@ impl ContextBuilder {
     /// far holds only user parts, otherwise to a new turn. The image is sent as the target
     /// provider's native image block.
     pub fn user_image(self, image: ContentAtom) -> Self {
-        self.user_image_with_label(
-            image,
-            SecurityLabel::sender_supplied(AuthorityTier::UserInput),
-        )
+        let label = self.labelled(SecurityLabel::sender_supplied(AuthorityTier::UserInput));
+        self.user_image_with_label(image, label)
     }
 
     /// Adds an image with an explicit [`crate::media::ImageDetail`] tier.
@@ -905,9 +932,11 @@ impl TurnBuilder {
         }
     }
 
-    /// Disclosure tier for later user text and tool results that are not given a label.
+    /// Disclosure tier for later user text, media, tool results, and assistant parts
+    /// that are not given an explicit label.
     pub fn disclosure(mut self, scope: DisclosureScope) -> Self {
         self.disclosure = scope;
+        self.assistant_label.disclosure = scope;
         self
     }
 
@@ -936,6 +965,15 @@ impl TurnBuilder {
         self.user_with_label(image, label)
     }
 
+    /// Adds an image with an explicit [`crate::media::ImageDetail`] tier to this turn.
+    pub fn user_image_with_detail(
+        self,
+        image: ContentAtom,
+        detail: crate::media::ImageDetail,
+    ) -> Self {
+        self.user_image(image.with_image_detail(detail))
+    }
+
     /// Adds a PDF document from raw bytes to this turn.
     pub fn user_pdf(
         self,
@@ -943,6 +981,15 @@ impl TurnBuilder {
         page_count: Option<u32>,
     ) -> Result<Self, crate::media::MediaError> {
         Ok(self.user_image(ContentAtom::pdf_bytes(bytes, page_count)?))
+    }
+
+    /// Adds a PDF document fetched from an `https://` URL to this turn.
+    pub fn user_pdf_url(
+        self,
+        url: &str,
+        page_count: Option<u32>,
+    ) -> Result<Self, crate::media::MediaError> {
+        Ok(self.user_image(ContentAtom::pdf_url(url, page_count)?))
     }
 
     /// Adds an audio clip from raw bytes to this turn.
@@ -1073,6 +1120,10 @@ impl TurnBuilder {
     }
 
     /// Finishes the turn. It is checked when it is appended.
+    ///
+    /// Note: any lineage attached with [`Self::read_from`] or [`Self::derived_from`] is
+    /// discarded here; use [`Self::into_turn_and_lineage`] or
+    /// [`crate::session::Session::append_turn`] to keep it.
     pub fn build(self) -> TurnGroup {
         TurnGroup::new(self.turn_index, self.parts)
     }

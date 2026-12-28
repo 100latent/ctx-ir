@@ -58,6 +58,21 @@ pub struct TargetCapabilities {
     /// Reasoning can be turned off.
     #[serde(default = "enabled")]
     pub can_disable_reasoning: bool,
+    /// Use `max_tokens` instead of `max_completion_tokens` on OpenAI Chat Completions
+    /// (for OpenAI-compatible servers such as older vLLM/Ollama/llama.cpp/Azure).
+    #[serde(default)]
+    pub use_max_tokens_field: bool,
+    /// Omit `"strict": false` from OpenAI Chat Completions tool definitions.
+    #[serde(default)]
+    pub omit_false_tool_strict: bool,
+    /// Omit top-level `"model"` from the request body (required by AWS Bedrock InvokeModel
+    /// and Vertex AI rawPredict for Anthropic Claude).
+    #[serde(default)]
+    pub omit_model_field: bool,
+    /// Emit `"anthropic_version": <value>` in the Anthropic request body (e.g.
+    /// `"bedrock-2023-05-31"` or `"vertex-2023-10-16"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_version_body: Option<String>,
 }
 
 fn enabled() -> bool {
@@ -77,6 +92,46 @@ impl TargetCapabilities {
             self.max_cache_breakpoints
                 .saturating_sub(self.reserved_tail_breakpoints),
         )
+    }
+
+    /// Conservative defaults for OpenAI-compatible servers (vLLM, Ollama, llama.cpp,
+    /// LiteLLM, Groq, Together, older Azure): no `prompt_cache_key`, uses `max_tokens`,
+    /// omits `"strict": false`, and sends no reasoning parameters by default.
+    pub fn openai_compatible(provider: ProviderTarget) -> Self {
+        Self {
+            provider,
+            max_cache_breakpoints: 0,
+            reserved_tail_breakpoints: 0,
+            cache_lookback_blocks: 0,
+            min_cacheable_tokens: 1_024,
+            cache_key_param: false,
+            replays_reasoning: provider == ProviderTarget::OpenAiResponses,
+            thinking: ThinkingMode::Effort,
+            effort_levels: Vec::new(),
+            can_disable_reasoning: false,
+            use_max_tokens_field: true,
+            omit_false_tool_strict: true,
+            omit_model_field: false,
+            anthropic_version_body: None,
+        }
+    }
+
+    /// Anthropic Claude via AWS Bedrock `InvokeModel` (omits `"model"`, emits
+    /// `"anthropic_version": "bedrock-2023-05-31"`).
+    pub fn anthropic_bedrock(model_id: &str) -> Self {
+        let mut caps = crate::providers::anthropic::capabilities(&model_id.to_ascii_lowercase());
+        caps.omit_model_field = true;
+        caps.anthropic_version_body = Some("bedrock-2023-05-31".into());
+        caps
+    }
+
+    /// Anthropic Claude via Google Vertex AI `rawPredict` (omits `"model"`, emits
+    /// `"anthropic_version": "vertex-2023-10-16"`).
+    pub fn anthropic_vertex(model_id: &str) -> Self {
+        let mut caps = crate::providers::anthropic::capabilities(&model_id.to_ascii_lowercase());
+        caps.omit_model_field = true;
+        caps.anthropic_version_body = Some("vertex-2023-10-16".into());
+        caps
     }
 }
 

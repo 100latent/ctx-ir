@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   calibrationPermille,
+  compileL0,
   ContextBuilder,
   CtxIrError,
   explainCache,
@@ -13,7 +14,9 @@ import {
   type Provider,
   Reply,
   type Settings,
+  signLayout,
   Turn,
+  verifySignedLayout,
 } from "ctx-ir";
 import * as web from "ctx-ir/web";
 
@@ -403,4 +406,84 @@ test("new wrappers and importers", () => {
     })
     .compile();
   assert.ok(resp.body.includes("hi"));
+});
+
+test("adoption readiness upgrades", () => {
+  const first = new ContextBuilder("Anthropic", "claude-sonnet-5-5", { stream: true })
+    .system("sys", "Be concise.")
+    .user("Hello")
+    .compile();
+  assert.equal(JSON.parse(first.body).stream, true);
+
+  // cache_change is now populated on subsequent steps.
+  const second = first.layout.append(new Turn().user("Follow up"));
+  assert.ok(second.receipt.cache_change != null);
+
+  // HMAC sign/verify round-trip.
+  const key = new TextEncoder().encode("secret-signing-key");
+  const env = signLayout(first.layout, key, { keyId: "k1" });
+  const restored = verifySignedLayout(env, key);
+  assert.equal(restored.toJson(), first.layout.toJson());
+  assert.throws(
+    () => verifySignedLayout(env, new TextEncoder().encode("wrong")),
+    (err: unknown) => err instanceof CtxIrError && err.kind === "state",
+  );
+
+  // tightenPolicy + forkSubagent + compileL0.
+  const tightened = first.layout.tightenPolicy({ irreversible_actions: true });
+  assert.notEqual(tightened.layout.toJson(), first.layout.toJson());
+  const childL0 = first.layout.forkSubagent("child-1", {
+    extraCaveats: ["NoExternalContent", { MaxDisclosure: "Internal" }],
+  });
+  const label = {
+    authority: "UserInput",
+    disclosure: "Internal",
+    provenance: "SenderSupplied",
+    content_key_ids: [],
+    encryption_scope: "Tenant",
+  };
+  childL0["history"] = [
+    {
+      turn_index: 0,
+      aggregated_label: label,
+      parts: [{ id: "u0", role: "UserText", label, atom: { Text: "Child task" } }],
+    },
+  ];
+  const child = compileL0(childL0);
+  assert.ok(child.body.includes("Child task"));
+
+  // budgetShortfall on budget errors.
+  assert.throws(
+    () =>
+      new ContextBuilder("Anthropic", "claude-sonnet-5-5", {
+        contextWindow: 5_000,
+        maxOutputTokens: 4_900,
+      })
+        .user("Hi")
+        .compile(),
+    (err: unknown) =>
+      err instanceof CtxIrError && err.kind === "budget" && err.budgetShortfall != null,
+  );
+
+  // Reply citations.
+  const reply = first.layout.parseReply({
+    type: "message",
+    role: "assistant",
+    content: [
+      {
+        type: "text",
+        text: "Fact.",
+        citations: [
+          {
+            type: "web_search_result_location",
+            url: "https://example.com",
+            title: "Ex",
+            cited_text: "Fact.",
+          },
+        ],
+      },
+    ],
+    stop_reason: "end_turn",
+  });
+  assert.equal(reply.citations.length, 1);
 });

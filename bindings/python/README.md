@@ -70,6 +70,21 @@ second = first.layout.append_reply(reply, outputs)
 The [adoption guide](https://github.com/100latent/ctx-ir/blob/main/docs/ADOPTING.md) covers
 labels, budgets and persistence. Names such as `"P1High"` are the same as in Rust.
 
+## Examples
+
+Runnable examples live in [`examples/`](./examples):
+
+- [`examples/compile_demo.py`](./examples/compile_demo.py) — compiles across all four
+  provider targets, checks web redaction under `irreversible_actions`, appends a delta,
+  explains cache preservation, and compacts a turn.
+- [`examples/agent_loop.py`](./examples/agent_loop.py) — runs a 12-step agent loop that
+  preserves the cached prefix and compacts automatically on budget exhaustion.
+
+```bash
+python examples/compile_demo.py
+python examples/agent_loop.py
+```
+
 ## Development
 
 ```bash

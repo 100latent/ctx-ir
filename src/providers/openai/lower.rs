@@ -261,10 +261,17 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
         ));
     }
 
+    let caps = layout.target_model.effective_capabilities();
     let (provider, token_field, items_field) = match mode {
-        OpenAiWireMode::ChatCompletions => {
-            (ProviderTarget::OpenAI, "max_completion_tokens", "messages")
-        }
+        OpenAiWireMode::ChatCompletions => (
+            ProviderTarget::OpenAI,
+            if caps.use_max_tokens_field {
+                "max_tokens"
+            } else {
+                "max_completion_tokens"
+            },
+            "messages",
+        ),
         OpenAiWireMode::Responses => (
             ProviderTarget::OpenAiResponses,
             "max_output_tokens",
@@ -355,7 +362,6 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
         b.push_literal(",\"role\":\"user\"}");
     }
 
-    let caps = layout.target_model.effective_capabilities();
     // Zone 5 chronological entries
     for entry in &layout.zone5_history_and_deltas.entries {
         match entry {
@@ -870,8 +876,10 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
                     security_label: t.label.clone(),
                 },
             )?;
-            b.push_literal(",\"strict\":");
-            b.push_literal(if t.tool.strict { "true" } else { "false" });
+            if t.tool.strict || !caps.omit_false_tool_strict {
+                b.push_literal(",\"strict\":");
+                b.push_literal(if t.tool.strict { "true" } else { "false" });
+            }
             b.push_literal(tool_suffix);
         }
         for (si, st) in layout.server_tools.iter().enumerate() {
@@ -919,6 +927,21 @@ pub(crate) fn lower(layout: &L2Layout, mode: OpenAiWireMode) -> Result<L3WireArt
             )?;
         }
         b.push_literal("]");
+    }
+
+    if layout.request_params.stream {
+        if layout.request_params.extra.contains_key("stream") {
+            return Err(L3Error::ValidationFailed(
+                "request_params.extra may not set `stream` when RequestParams::stream is true"
+                    .into(),
+            ));
+        }
+        b.push_literal(",\"stream\":true");
+        if mode == OpenAiWireMode::ChatCompletions
+            && !layout.request_params.extra.contains_key("stream_options")
+        {
+            b.push_literal(",\"stream_options\":{\"include_usage\":true}");
+        }
     }
 
     let (sampling_keys, reserved_keys) = match mode {

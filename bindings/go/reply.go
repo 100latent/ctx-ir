@@ -59,7 +59,9 @@ type Reply struct {
 	// They must not run.
 	DiscardedToolCalls int
 	// Label says how tainted the reply is, for moving it into another request.
-	Label Label
+	Label               Label
+	Citations           []json.RawMessage
+	ServerToolExchanges []json.RawMessage
 
 	text string
 }
@@ -83,8 +85,10 @@ func reply(name string, args map[string]any) (*Reply, error) {
 		OtherStopReason    string          `json:"other_stop_reason"`
 		Usage              *Usage          `json:"usage"`
 		DiscardedToolCalls int             `json:"discarded_tool_calls"`
-		Label              json.RawMessage `json:"label"`
-		Reply              string          `json:"reply"`
+		Label               json.RawMessage   `json:"label"`
+		Citations           []json.RawMessage `json:"citations"`
+		ServerToolExchanges []json.RawMessage `json:"server_tool_exchanges"`
+		Reply               string            `json:"reply"`
 	}
 	if err := call(name, args, &r); err != nil {
 		return nil, err
@@ -92,7 +96,8 @@ func reply(name string, args map[string]any) (*Reply, error) {
 	return &Reply{
 		ID: r.ID, Model: r.Model, Text: r.Text, Reasoning: r.Reasoning, ToolCalls: r.ToolCalls,
 		StopReason: r.StopReason, OtherStopReason: r.OtherStopReason, Usage: r.Usage,
-		DiscardedToolCalls: r.DiscardedToolCalls, Label: Label{r.Label}, text: r.Reply,
+		DiscardedToolCalls: r.DiscardedToolCalls, Label: Label{r.Label},
+		Citations: r.Citations, ServerToolExchanges: r.ServerToolExchanges, text: r.Reply,
 	}, nil
 }
 

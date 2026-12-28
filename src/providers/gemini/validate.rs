@@ -23,7 +23,6 @@ pub(crate) fn validate_size(artifact: &L3WireArtifact) -> Result<(), L3Error> {
 pub(crate) fn validate(obj: &serde_json::Map<String, serde_json::Value>) -> Result<(), L3Error> {
     let is_create_cache = obj.contains_key("model")
         && obj.contains_key("systemInstruction")
-        && !obj.contains_key("contents")
         && !obj.contains_key("generationConfig");
     let has_cache_ref = obj
         .get("cachedContent")

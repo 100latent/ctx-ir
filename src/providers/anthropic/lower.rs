@@ -462,15 +462,39 @@ pub(crate) fn lower(layout: &L2Layout) -> Result<L3WireArtifact, L3Error> {
     }
     b.push_literal("]");
 
-    b.push_literal(",\"model\":");
-    b.push_json_string_slot(
-        &layout.target_model.model_id,
-        SlotMeta {
-            origin: ProvenanceOrigin::TrustedDeterministic,
-            producer_ref: "target_model:model_id".into(),
-            security_label: SecurityLabel::bottom(),
-        },
-    )?;
+    if let Some(version) = &caps.anthropic_version_body {
+        b.push_literal(",\"anthropic_version\":");
+        b.push_json_string_slot(
+            version,
+            SlotMeta {
+                origin: ProvenanceOrigin::TrustedDeterministic,
+                producer_ref: "target_model:anthropic_version".into(),
+                security_label: SecurityLabel::bottom(),
+            },
+        )?;
+    }
+
+    if !caps.omit_model_field {
+        b.push_literal(",\"model\":");
+        b.push_json_string_slot(
+            &layout.target_model.model_id,
+            SlotMeta {
+                origin: ProvenanceOrigin::TrustedDeterministic,
+                producer_ref: "target_model:model_id".into(),
+                security_label: SecurityLabel::bottom(),
+            },
+        )?;
+    }
+
+    if layout.request_params.stream {
+        if layout.request_params.extra.contains_key("stream") {
+            return Err(L3Error::ValidationFailed(
+                "request_params.extra may not set `stream` when RequestParams::stream is true"
+                    .into(),
+            ));
+        }
+        b.push_literal(",\"stream\":true");
+    }
 
     b.push_literal(",\"system\":[");
     for (idx, blk) in system_blocks.iter().enumerate() {

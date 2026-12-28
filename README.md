@@ -44,7 +44,8 @@ ctx-ir is not on crates.io yet. Depend on the repository:
 
 ```toml
 [dependencies]
-ctx-ir = { git = "https://github.com/100latent/ctx-ir", tag = "v0.2.0" }
+# Until the first crates.io release is tagged (see ROADMAP.md), depend on the git repo:
+ctx-ir = { git = "https://github.com/100latent/ctx-ir" }
 ```
 
 Build an input with `ContextBuilder`, compile it, and send `wire_body` as the request
@@ -77,7 +78,7 @@ let input = ContextBuilder::new(ProviderTarget::Anthropic, "claude-sonnet-5-5")
     .tool_result("call_1", "lookup_invoice", json!({"status": "duplicate"}), false)
     .build()?;
 
-let artifact = compile_to_l3(&input, &FramingAwareOracle::default())?;
+let artifact = compile_to_l3(&input, &FramingAwareOracle::for_target(&input.target_model))?;
 // POST artifact.wire_body to https://api.anthropic.com/v1/messages
 assert!(!artifact.wire_body.is_empty());
 # Ok::<(), Box<dyn std::error::Error>>(())
@@ -106,10 +107,13 @@ let input = ContextBuilder::new(ProviderTarget::OpenAI, "gpt-6.2-sol")
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-See [docs/ADOPTING.md](./docs/ADOPTING.md) for the integration guide: labelling content,
-multi-turn agent loops with `Session`, budgets and tokenizers, persisting layouts,
-and moving an existing context pipeline onto ctx-ir. The lower-level types
-(`L0ContextInput`, `SourceUnit`, `TurnGroup`) stay available when you need full control.
+See [docs/ADOPTING.md](./docs/ADOPTING.md) for the integration guide,
+[docs/COOKBOOK.md](./docs/COOKBOOK.md) for HTTP/streaming/framework/gateway recipes,
+[docs/THREAT_MODEL.md](./docs/THREAT_MODEL.md) for attack walkthroughs and residual risks,
+and [ROADMAP.md](./ROADMAP.md) for the publishing and 1.0 roadmap. Run benchmarks with
+`cargo bench --bench compiler_bench` (and `node examples/bench.ts` in `bindings/js`).
+The lower-level types (`L0ContextInput`, `SourceUnit`, `TurnGroup`) stay available when
+you need full control.
 
 ### Other languages
 
@@ -118,11 +122,23 @@ The bindings for [Python](./bindings/python), [TypeScript](./bindings/js), [Go](
 wrap the same builder, agent loop and diagnostics. None is on a package registry yet; their
 READMEs show how to install them from this repository.
 
-Run the end-to-end demo across all four provider targets:
+Run the end-to-end demos:
 
 ```bash
-cargo run --example compile_demo
+cargo run --example agent_loop
+cargo run --example compile_demo --features unstable-internals
 ```
+
+| Language | `compile_demo` | `agent_loop` | Run |
+|---|---|---|---|
+| Rust | [`examples/compile_demo.rs`](./examples/compile_demo.rs) | [`examples/agent_loop.rs`](./examples/agent_loop.rs) | `cargo run --example compile_demo` / `agent_loop` |
+| Python | [`bindings/python/examples/compile_demo.py`](./bindings/python/examples/compile_demo.py) | [`bindings/python/examples/agent_loop.py`](./bindings/python/examples/agent_loop.py) | `python examples/compile_demo.py` / `agent_loop.py` |
+| TypeScript | [`bindings/js/examples/compile_demo.ts`](./bindings/js/examples/compile_demo.ts) | [`bindings/js/examples/agent_loop.ts`](./bindings/js/examples/agent_loop.ts) | `node examples/compile_demo.ts` / `agent_loop.ts` |
+| Go | [`bindings/go/examples/compile_demo/main.go`](./bindings/go/examples/compile_demo/main.go) | [`bindings/go/examples/agent_loop/main.go`](./bindings/go/examples/agent_loop/main.go) | `go run ./examples/compile_demo` / `./examples/agent_loop` |
+| Java | [`bindings/java/examples/java/CompileDemo.java`](./bindings/java/examples/java/CompileDemo.java) | [`bindings/java/examples/java/AgentLoop.java`](./bindings/java/examples/java/AgentLoop.java) | See [`bindings/java/README.md`](./bindings/java/README.md#examples) |
+| Kotlin | [`bindings/java/examples/kotlin/CompileDemo.kt`](./bindings/java/examples/kotlin/CompileDemo.kt) | [`bindings/java/examples/kotlin/AgentLoop.kt`](./bindings/java/examples/kotlin/AgentLoop.kt) | See [`bindings/java/README.md`](./bindings/java/README.md#examples) |
+| C# | [`bindings/csharp/examples/CompileDemo/Program.cs`](./bindings/csharp/examples/CompileDemo/Program.cs) | [`bindings/csharp/examples/AgentLoop/Program.cs`](./bindings/csharp/examples/AgentLoop/Program.cs) | `dotnet run --project examples/CompileDemo` / `AgentLoop` |
+| Elixir | [`bindings/elixir/examples/compile_demo.exs`](./bindings/elixir/examples/compile_demo.exs) | [`bindings/elixir/examples/agent_loop.exs`](./bindings/elixir/examples/agent_loop.exs) | `mix run examples/compile_demo.exs` / `agent_loop.exs` |
 
 ## Core Guarantees
 

@@ -191,6 +191,37 @@ fn emit_tools(b: &mut WireJsonBuilder, layout: &L2Layout) -> Result<(), L3Error>
     Ok(())
 }
 
+fn emit_tool_config(b: &mut WireJsonBuilder, layout: &L2Layout) -> Result<(), L3Error> {
+    if let Some(tc) = &layout.request_params.tool_choice {
+        if layout.request_params.extra.contains_key("toolConfig") {
+            return Err(L3Error::ValidationFailed(
+                "request_params.extra may not set `toolConfig` when typed tool_choice is set"
+                    .into(),
+            ));
+        }
+        b.push_literal(",\"toolConfig\":{\"functionCallingConfig\":{");
+        match tc {
+            crate::l0::ToolChoice::Auto => b.push_literal("\"mode\":\"AUTO\""),
+            crate::l0::ToolChoice::Any => b.push_literal("\"mode\":\"ANY\""),
+            crate::l0::ToolChoice::None => b.push_literal("\"mode\":\"NONE\""),
+            crate::l0::ToolChoice::Tool(name) => {
+                b.push_literal("\"allowedFunctionNames\":[");
+                b.push_json_string_slot(
+                    name,
+                    SlotMeta {
+                        origin: ProvenanceOrigin::TrustedDeterministic,
+                        producer_ref: "request_params:tool_choice".into(),
+                        security_label: SecurityLabel::bottom(),
+                    },
+                )?;
+                b.push_literal("],\"mode\":\"ANY\"");
+            }
+        }
+        b.push_literal("}}");
+    }
+    Ok(())
+}
+
 pub(crate) fn lower_cached_split(
     layout: &L2Layout,
     cached_content_name: &str,
@@ -220,9 +251,14 @@ pub(crate) fn lower_cached_split(
         .any(|s| s.stable && s.first_zone <= 4 && s.last_zone >= 4);
 
     let mut b = WireJsonBuilder::new(ProviderTarget::Gemini, layout.target_model.model_id.clone());
+    let cache_model = if layout.target_model.model_id.contains('/') {
+        layout.target_model.model_id.clone()
+    } else {
+        format!("models/{}", layout.target_model.model_id)
+    };
     b.push_literal("{\"model\":");
     b.push_json_string_slot(
-        &layout.target_model.model_id,
+        &cache_model,
         SlotMeta {
             origin: ProvenanceOrigin::TrustedDeterministic,
             producer_ref: "target_model:model_id".into(),
@@ -255,6 +291,7 @@ pub(crate) fn lower_cached_split(
     }
     emit_system_instruction(&mut b, layout)?;
     emit_tools(&mut b, layout)?;
+    emit_tool_config(&mut b, layout)?;
     if let Some(secs) = ttl_seconds {
         b.push_literal(&format!(",\"ttl\":\"{secs}s\""));
     }
@@ -636,35 +673,8 @@ fn lower_with_cache(
     emit_sampling_params(&mut b, &layout.request_params, &SAMPLING_KEYS)?;
     b.push_literal("}");
 
-    if let Some(tc) = &layout.request_params.tool_choice {
-        if layout.request_params.extra.contains_key("toolConfig") {
-            return Err(L3Error::ValidationFailed(
-                "request_params.extra may not set `toolConfig` when typed tool_choice is set"
-                    .into(),
-            ));
-        }
-        b.push_literal(",\"toolConfig\":{\"functionCallingConfig\":{");
-        match tc {
-            crate::l0::ToolChoice::Auto => b.push_literal("\"mode\":\"AUTO\""),
-            crate::l0::ToolChoice::Any => b.push_literal("\"mode\":\"ANY\""),
-            crate::l0::ToolChoice::None => b.push_literal("\"mode\":\"NONE\""),
-            crate::l0::ToolChoice::Tool(name) => {
-                b.push_literal("\"allowedFunctionNames\":[");
-                b.push_json_string_slot(
-                    name,
-                    SlotMeta {
-                        origin: ProvenanceOrigin::TrustedDeterministic,
-                        producer_ref: "request_params:tool_choice".into(),
-                        security_label: SecurityLabel::bottom(),
-                    },
-                )?;
-                b.push_literal("],\"mode\":\"ANY\"");
-            }
-        }
-        b.push_literal("}}");
-    }
-
     if cached_content_name.is_none() {
+        emit_tool_config(&mut b, layout)?;
         emit_system_instruction(&mut b, layout)?;
         emit_tools(&mut b, layout)?;
     }

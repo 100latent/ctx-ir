@@ -194,6 +194,10 @@ public sealed record Layout(string Json)
     public Layout WithTokenScale(uint permille) =>
         new(Core.Call("set_token_scale", new() { ["layout"] = Json, ["token_scale"] = permille }).GetString()!);
 
+    /// <summary>Monotonically tightens this layout's <c>AttemptPolicy</c> and re-renders.</summary>
+    public Compiled TightenPolicy(IReadOnlyDictionary<string, object?> policy) =>
+        Compiled.From(Core.Call("tighten_policy", new() { ["layout"] = Json, ["policy"] = policy }));
+
     /// <summary>Reports whether and how far to compact before appending <paramref name="incomingTokens"/>.</summary>
     public JsonElement CompactionAdvice(object? settings, uint incomingTokens) =>
         Core.Call("compaction_advice", new()
@@ -262,7 +266,7 @@ public sealed record ForkSubagentOptions
     public IReadOnlyList<string>? AllowedToolNames { get; init; }
     public bool ForceIrreversibleActions { get; init; }
     public bool ForceBlindEvaluation { get; init; }
-    public IReadOnlyList<string>? ExtraCaveats { get; init; }
+    public IReadOnlyList<object>? ExtraCaveats { get; init; }
 }
 
 /// <summary>Result of <see cref="Layout.GeminiCachedSplit"/>.</summary>
@@ -311,4 +315,29 @@ public static class Diagnostics
     /// </summary>
     public static uint CalibrationPermille(ulong estimated, ulong actual) =>
         Core.Call("calibration_permille", new() { ["estimated"] = estimated, ["actual"] = actual }).GetUInt32();
+
+    /// <summary>Compiles a raw <c>L0ContextInput</c> JSON object (e.g. returned by <see cref="Layout.ForkSubagent"/>).</summary>
+    public static Compiled CompileL0(object input, uint? tokenScale = null) =>
+        Compiled.From(Core.Call("compile_l0", Wire.WithoutNulls(new()
+        {
+            ["input"] = input,
+            ["token_scale"] = tokenScale,
+        })));
+
+    /// <summary>Authenticates a layout string using HMAC-SHA256 (HS256).</summary>
+    public static string SignLayout(Layout layout, ReadOnlySpan<byte> key, string? keyId = null) =>
+        Core.Call("sign_layout", Wire.WithoutNulls(new()
+        {
+            ["layout"] = layout.Json,
+            ["key_b64"] = Convert.ToBase64String(key),
+            ["key_id"] = keyId,
+        })).GetRawText();
+
+    /// <summary>Verifies an HMAC-SHA256 signed layout envelope returned by <see cref="SignLayout"/>.</summary>
+    public static Layout VerifySignedLayout(string envelope, ReadOnlySpan<byte> key) =>
+        new(Core.Call("verify_signed_layout", new()
+        {
+            ["envelope"] = envelope,
+            ["key_b64"] = Convert.ToBase64String(key),
+        }).GetString()!);
 }

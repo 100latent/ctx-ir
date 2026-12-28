@@ -257,7 +257,18 @@ pub fn import_openai_responses(
                                 }
                             }
                         }
-                        first_image.unwrap_or_else(|| ContentAtom::Text(texts.join("\n")))
+                        if let Some(img) = first_image {
+                            if !texts.is_empty() {
+                                return Err(ImportError::UnsupportedContent {
+                                    path: path.clone(),
+                                    kind: "mixed text and image in a single function_call_output"
+                                        .to_string(),
+                                });
+                            }
+                            img
+                        } else {
+                            ContentAtom::Text(texts.join("\n"))
+                        }
                     }
                     _ => {
                         return Err(malformed(

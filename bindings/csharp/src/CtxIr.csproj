@@ -14,6 +14,12 @@
     <Description>Context compiler for LLM agents: labelled inputs in, a budgeted, cache-stable provider request out</Description>
     <PackageLicenseExpression>MIT OR Apache-2.0</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/100latent/ctx-ir</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/100latent/ctx-ir</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>llm;agents;context;prompt-cache;ifc;security;wasm</PackageTags>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <CtxIrWasm>$(MSBuildThisFileDirectory)../../target/wasm32-unknown-unknown/wasm/ctx_ir.wasm</CtxIrWasm>
   </PropertyGroup>

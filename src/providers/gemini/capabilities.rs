@@ -20,19 +20,31 @@ pub(crate) fn capabilities(model: &str) -> TargetCapabilities {
         replays_reasoning: true,
         thinking: ThinkingMode::GenerationConfig,
         effort_levels: effort_levels(model),
-        // Gemini 3 and later always think, and so does 2.5 Pro.
-        can_disable_reasoning: takes_budget_only(model) && !model.contains("pro"),
+        // Gemini 3 and later always think, and so does 2.5 Pro. Strip any Vertex resource
+        // path (`projects/.../models/...`) so "projects" does not falsely match "pro".
+        can_disable_reasoning: takes_budget_only(model) && !base_name(model).contains("pro"),
+        use_max_tokens_field: false,
+        omit_false_tool_strict: false,
+        omit_model_field: false,
+        anthropic_version_body: None,
     }
+}
+
+/// Strips any Vertex AI resource path prefix (`projects/.../locations/.../models/`).
+fn base_name(model: &str) -> &str {
+    model.rsplit('/').next().unwrap_or(model)
 }
 
 /// Gemini 2.5 and earlier take a thinking budget and no level.
 fn takes_budget_only(model: &str) -> bool {
+    let model = base_name(model);
     model.contains("gemini-2") || model.contains("gemini-1")
 }
 
 /// Thinking levels by model (checked 2026-12-23).
 fn effort_levels(model: &str) -> Vec<ReasoningEffort> {
     use ReasoningEffort::{High, Low, Medium, Minimal};
+    let model = base_name(model);
     if takes_budget_only(model) {
         vec![]
     } else if model.contains("gemini-3-pro") {

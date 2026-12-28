@@ -62,6 +62,8 @@ pub(crate) struct ReplyJson {
     usage: Option<TokenUsage>,
     discarded_tool_calls: usize,
     label: SecurityLabel,
+    citations: Vec<Value>,
+    server_tool_exchanges: Vec<Value>,
     /// [`StoredReply`], kept as a string so no host JSON parser rewrites its numbers.
     reply: String,
 }
@@ -139,6 +141,16 @@ impl ReplyJson {
             usage: response.usage,
             discarded_tool_calls: response.discarded_tool_calls,
             label: response.label().clone(),
+            citations: response
+                .citations
+                .iter()
+                .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
+                .collect(),
+            server_tool_exchanges: response
+                .server_tool_exchanges
+                .iter()
+                .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
+                .collect(),
             reply: to_json(&stored)?,
         })
     }

@@ -77,6 +77,7 @@ defmodule CtxIr do
     * `:opening_turn` - sent as the user message when there is no conversation
     * `:context_profile` - `"standard"`, `"two_segment"` or a full Rust `ContextProfile`
     * `:temperature`, `:top_p`, `:stop_sequences`, `:extra_params`
+    * `:stream` - portable streaming toggle (ignored in body on Gemini; use `:streamGenerateContent?alt=sse`)
     * `:lineage` - a `CtxIr.Lineage`: which source versions are current, and what to do with
       stale items
     * `:token_scale` - corrects the token estimate, see `calibration_permille/2`
@@ -601,6 +602,39 @@ defmodule CtxIr do
     call(:erase, %{layout: layout, key_ids: opts[:key_ids], subjects: opts[:subjects]})
   end
 
+  @doc "Monotonically tightens `layout`'s `AttemptPolicy` and re-renders."
+  @spec tighten_policy(layout, map) :: result
+  def tighten_policy(layout, policy) do
+    call_compiled(:tighten_policy, %{layout: layout, policy: policy})
+  end
+
+  @doc "Compiles a raw `L0ContextInput` map (e.g. from `fork_subagent/3`)."
+  @spec compile_l0(map, token_scale: pos_integer) :: result
+  def compile_l0(input, opts \\ []) do
+    opts = Keyword.validate!(opts, token_scale: nil)
+    args = %{input: input}
+    args = if opts[:token_scale], do: Map.put(args, :token_scale, opts[:token_scale]), else: args
+    call_compiled(:compile_l0, args)
+  end
+
+  @doc "Authenticates a layout string using HMAC-SHA256 (HS256)."
+  @spec sign_layout(layout, binary, key_id: String.t()) :: {:ok, String.t()} | {:error, Error.t()}
+  def sign_layout(layout, key, opts \\ []) do
+    opts = Keyword.validate!(opts, key_id: nil)
+    args = %{layout: layout, key_b64: Base.encode64(key)}
+    args = if opts[:key_id], do: Map.put(args, :key_id, opts[:key_id]), else: args
+
+    with {:ok, envelope} <- call(:sign_layout, args) do
+      {:ok, JSON.encode!(envelope)}
+    end
+  end
+
+  @doc "Verifies an HMAC-SHA256 signed layout envelope returned by `sign_layout/3`."
+  @spec verify_signed_layout(String.t(), binary) :: {:ok, layout} | {:error, Error.t()}
+  def verify_signed_layout(envelope, key) do
+    call(:verify_signed_layout, %{envelope: envelope, key_b64: Base.encode64(key)})
+  end
+
   @doc """
   Says why a prompt cache stopped hitting, given the `cache` of two compiled requests.
 
@@ -676,6 +710,8 @@ defmodule CtxIr do
          usage: usage(result["usage"]),
          discarded_tool_calls: result["discarded_tool_calls"],
          label: result["label"],
+         citations: result["citations"] || [],
+         server_tool_exchanges: result["server_tool_exchanges"] || [],
          json: result["reply"]
        }}
     end
@@ -697,6 +733,23 @@ defmodule CtxIr do
     case args |> Map.put(:call, name) |> JSON.encode!() |> Native.handle() do
       {:ok, response} ->
         {:ok, JSON.decode!(response)}
+
+      {:error, error_json} when is_binary(error_json) ->
+        decoded = JSON.decode!(error_json)
+
+        shortfall =
+          case decoded["budget_shortfall"] do
+            %{"required_tokens" => req, "usable_budget" => usable} -> {req, usable}
+            _ -> nil
+          end
+
+        {:error,
+         %Error{
+           kind: String.to_atom(decoded["kind"]),
+           message: decoded["message"],
+           detail: decoded["detail"],
+           budget_shortfall: shortfall
+         }}
 
       {:error, {kind, message}} ->
         # The kinds are a fixed set in the Rust library.

@@ -52,7 +52,10 @@ __all__ = [
     "Turn",
     "Usage",
     "calibration_permille",
+    "compile_l0",
     "explain_cache",
+    "sign_layout",
+    "verify_signed_layout",
 ]
 
 Provider = Literal["Anthropic", "OpenAI", "OpenAiResponses", "Gemini"]
@@ -364,6 +367,7 @@ class ContextBuilder(Turn):
         reasoning_summary: Literal["Auto", "Concise", "Detailed"] | None = None,
         include_thoughts: bool | None = None,
         multimodal_tool_responses: bool | None = None,
+        stream: bool | None = None,
         capabilities: Mapping[str, Any] | None = None,
         server_tools: Sequence[str | Mapping[str, Any]] | None = None,
         max_disclosure: Mapping[str, Disclosure] | None = None,
@@ -409,6 +413,7 @@ class ContextBuilder(Turn):
             "reasoning_summary": reasoning_summary,
             "include_thoughts": include_thoughts,
             "multimodal_tool_responses": multimodal_tool_responses,
+            "stream": stream,
             "capabilities": capabilities,
             "server_tools": list(server_tools) if server_tools is not None else [],
             "max_disclosure": dict(max_disclosure) if max_disclosure is not None else None,
@@ -538,7 +543,9 @@ class Reply:
     """How tainted the reply is, for moving it into another request."""
     id: str | None
     model: str | None
-    _json: str = field(repr=False)
+    citations: list[dict[str, Any]] = field(default_factory=list)
+    server_tool_exchanges: list[dict[str, Any]] = field(default_factory=list)
+    _json: str = field(default="", repr=False)
 
     def to_json(self) -> str:
         """The reply as JSON text. Keep it where only you can write."""
@@ -556,6 +563,8 @@ class Reply:
         return cls(
             tool_calls=calls,
             usage=Usage(**usage) if usage else None,
+            citations=result.pop("citations", []),
+            server_tool_exchanges=result.pop("server_tool_exchanges", []),
             _json=result.pop("reply"),
             **result,
         )
@@ -758,7 +767,7 @@ class Layout:
         allowed_tool_names: Sequence[str] = (),
         force_irreversible_actions: bool = False,
         force_blind_evaluation: bool = False,
-        extra_caveats: Sequence[str] = (),
+        extra_caveats: Sequence[str | Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
         """Spawns a privilege-attenuated child L0 input JSON object from this layout."""
         result: dict[str, Any] = _call(
@@ -772,6 +781,10 @@ class Layout:
             extra_caveats=list(extra_caveats),
         )
         return result
+
+    def tighten_policy(self, policy: Mapping[str, Any]) -> Compiled:
+        """Monotonically tightens this layout's ``AttemptPolicy`` and re-renders."""
+        return self._next("tighten_policy", policy=dict(policy))
 
     def gemini_cached_split(
         self, cached_content_name: str, *, ttl_seconds: int | None = None
@@ -903,3 +916,26 @@ def calibration_permille(estimated: int, actual: int) -> int:
     provider billed. Use the largest value seen over recent requests."""
     result: int = _call("calibration_permille", estimated=estimated, actual=actual)
     return result
+
+
+def compile_l0(
+    l0_input: Mapping[str, Any], *, token_scale: int | None = None
+) -> Compiled:
+    """Compiles a raw ``L0ContextInput`` JSON object (e.g. from ``Layout.fork_subagent``)."""
+    return Compiled._from(_call("compile_l0", input=dict(l0_input), token_scale=token_scale))
+
+
+def sign_layout(
+    layout: Layout, key: bytes, *, key_id: str | None = None
+) -> str:
+    """Authenticates a layout string using HMAC-SHA256 (HS256)."""
+    key_b64 = base64.b64encode(key).decode("ascii")
+    envelope = _call("sign_layout", layout=layout.to_json(), key_b64=key_b64, key_id=key_id)
+    return json.dumps(envelope, separators=(",", ":"))
+
+
+def verify_signed_layout(envelope: str, key: bytes) -> Layout:
+    """Verifies an HMAC-SHA256 signed layout envelope returned by :func:`sign_layout`."""
+    key_b64 = base64.b64encode(key).decode("ascii")
+    payload: str = _call("verify_signed_layout", envelope=envelope, key_b64=key_b64)
+    return Layout(payload)

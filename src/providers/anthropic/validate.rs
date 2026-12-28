@@ -88,7 +88,7 @@ pub(crate) fn validate(
     obj: &serde_json::Map<String, serde_json::Value>,
     reported_breakpoints: usize,
 ) -> Result<(), L3Error> {
-    if !obj.contains_key("model")
+    if (!obj.contains_key("model") && !obj.contains_key("anthropic_version"))
         || !obj.contains_key("max_tokens")
         || !obj.contains_key("system")
         || !obj.contains_key("messages")
@@ -171,7 +171,7 @@ pub(crate) fn validate(
         "Anthropic",
     )?;
     // Claude 4.6 and later reject a prefilled assistant message with a 400.
-    let model = obj["model"].as_str().unwrap_or("");
+    let model = obj.get("model").and_then(|v| v.as_str()).unwrap_or("");
     let last_role = obj["messages"]
         .as_array()
         .and_then(|m| m.last())

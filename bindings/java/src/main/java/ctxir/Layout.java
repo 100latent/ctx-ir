@@ -174,7 +174,7 @@ public record Layout(String json) {
             List<String> allowedToolNames,
             boolean forceIrreversibleActions,
             boolean forceBlindEvaluation,
-            List<String> extraCaveats) {
+            List<?> extraCaveats) {
         public ForkSpec(String childExecutionId) {
             this(childExecutionId, false, List.of(), false, false, List.of());
         }
@@ -190,6 +190,11 @@ public record Layout(String json) {
 
     /** Result of {@link #erase}. */
     public record EraseResult(Layout layout, JsonNode report) {}
+
+    /** Monotonically tightens this layout's {@code AttemptPolicy} and re-renders. */
+    public Compiled tightenPolicy(Map<String, ?> policy) {
+        return Compiled.from(call("tighten_policy", Map.of("policy", policy)));
+    }
 
     /** Reports whether and how far to compact before appending {@code incomingTokens}. */
     public JsonNode compactionAdvice(Object settings, int incomingTokens) {

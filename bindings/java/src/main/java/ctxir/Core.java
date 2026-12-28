@@ -20,6 +20,7 @@ final class Core {
 
     // An instance runs one call at a time and keeps no state between calls, so concurrent
     // callers each get their own and idle ones are reused.
+    private static final int MAX_IDLE_INSTANCES = 32;
     private static final ConcurrentLinkedDeque<Instance> IDLE = new ConcurrentLinkedDeque<>();
 
     private Core() {}
@@ -40,7 +41,9 @@ final class Core {
         }
         // If this throws, the instance is unusable and is dropped.
         byte[] response = handle(instance, encoded);
-        IDLE.addFirst(instance);
+        if (IDLE.size() < MAX_IDLE_INSTANCES) {
+            IDLE.addFirst(instance);
+        }
 
         JsonNode node;
         try {
@@ -50,7 +53,14 @@ final class Core {
         }
         JsonNode error = node.get("error");
         if (error != null) {
-            throw new CtxIrException(error.get("kind").textValue(), error.get("message").textValue());
+            JsonNode detailNode = error.get("detail");
+            String detail = detailNode != null && detailNode.isTextual() ? detailNode.textValue() : null;
+            JsonNode sf = error.get("budget_shortfall");
+            CtxIrException.BudgetShortfall shortfall = sf != null && sf.isObject()
+                    ? new CtxIrException.BudgetShortfall(
+                            sf.get("required_tokens").longValue(), sf.get("usable_budget").longValue())
+                    : null;
+            throw new CtxIrException(error.get("kind").textValue(), error.get("message").textValue(), detail, shortfall);
         }
         return node.get("ok");
     }

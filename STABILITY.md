@@ -10,9 +10,12 @@ The path below is the one to use. It covers a whole agent loop:
    `media`.
 2. **Start** a loop: `Session::start`. For a single request, `compile` or `compile_to_l3`.
 3. **Continue** it: `Session::append`, `Session::compact` and `Session::render`.
-4. **Store** it between turns: `stored::to_json` and `stored::from_json`, with
-   `Session::from_layout`.
+4. **Store** it between turns: `stored::to_session_json` / `from_session_json` (or
+   HMAC-authenticated `to_hmac_signed_session_json` / `from_hmac_signed_session_json`) with
+   `Session::from_snapshot_calibrated`. Lower-level layout-only persistence remains
+   available via `stored::to_json` / `from_json` and `Session::from_layout`.
 5. **Inspect** it: the `receipt` module, `cache::plan_cache`, and `tokens` for calibration.
+6. **Common imports**: `ctx_ir::prelude::*` re-exports the core stable agent-loop types.
 
 Everything reachable without a cargo feature is stable: the modules `builder`, `cache`,
 `compaction`, `import`, `l0`, `lineage`, `media`, `permissions`, `profile`, `reasoning`,
@@ -80,12 +83,16 @@ or when a supported version stops loading. `bindings/core` builds without
 
 ## Releasing
 
-1. Move the changelog's `Unreleased` entries under the new version, and set the version in
-   `Cargo.toml`, `bindings/Cargo.toml`, `bindings/js/package.json`, `bindings/java/pom.xml`,
-   `bindings/csharp/src/CtxIr.csproj` and `bindings/elixir/mix.exs`.
-2. Run `scripts/check_compatibility.sh`.
+1. Move the changelog's `Unreleased` entries under the new version, and run
+   `python3 scripts/bump_version.py X.Y.Z` to update all 7 manifests in lockstep
+   (`Cargo.toml`, `bindings/Cargo.toml`, `bindings/js/package.json`,
+   `bindings/js/package-lock.json`, `bindings/java/pom.xml`,
+   `bindings/csharp/src/CtxIr.csproj`, and `bindings/elixir/mix.exs`). Refresh
+   `bindings/Cargo.lock` with `cargo check --manifest-path bindings/Cargo.toml`.
+2. Run `python3 scripts/check_versions.py` and `scripts/check_compatibility.sh`.
 3. Merge, then tag the merge commit `vX.Y.Z`. Go needs its own tag, `bindings/go/vX.Y.Z`, on
    a commit that includes the built `ctx_ir.wasm`.
 
-Tagging does not publish anything. Depend on a release with
-`ctx-ir = { git = "https://github.com/100latent/ctx-ir", tag = "vX.Y.Z" }`.
+`.github/workflows/release.yml` validates versions, builds the shared `ctx_ir.wasm`,
+produces cross-platform wheels/packages/checksums, and gates registry publishing on
+`v*` tags when `dry_run` is false.

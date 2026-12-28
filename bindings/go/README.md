@@ -79,6 +79,21 @@ second, err := first.Layout.AppendReply(ctxir.ReplyTurn{Reply: reply, Outputs: o
 The [adoption guide](https://github.com/100latent/ctx-ir/blob/main/docs/ADOPTING.md) covers
 labels, budgets and persistence.
 
+## Examples
+
+Runnable examples live in [`examples/`](./examples) (run after `go generate`):
+
+- [`examples/compile_demo/main.go`](./examples/compile_demo/main.go) — compiles across all
+  four provider targets, checks web redaction under `IrreversibleActions`, appends a delta,
+  explains cache preservation, and compacts a turn.
+- [`examples/agent_loop/main.go`](./examples/agent_loop/main.go) — runs a 12-step agent loop
+  that preserves the cached prefix and compacts automatically on budget exhaustion.
+
+```bash
+go run ./examples/compile_demo
+go run ./examples/agent_loop
+```
+
 ## Development
 
 ```bash

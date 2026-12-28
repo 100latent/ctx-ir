@@ -368,7 +368,7 @@ func TestNewWrappersAndImporters(t *testing.T) {
 	}
 	if _, err := compiled.Layout.ForkSubagent(ForkSubagentSpec{
 		ChildExecutionID: "child-1",
-		ExtraCaveats:     []string{"NoExternalContent"},
+		ExtraCaveats:     []any{"NoExternalContent"},
 	}); err != nil {
 		t.Fatal(err)
 	}

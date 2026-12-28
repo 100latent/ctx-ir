@@ -47,6 +47,23 @@ pub(crate) fn parse(body: &Value) -> Result<Reply, ResponseError> {
             }
         }
     }
+    if let Some(uc) = candidate
+        .get("urlContextMetadata")
+        .filter(|v| v.is_object())
+    {
+        if uc
+            .get("urlMetadata")
+            .and_then(Value::as_array)
+            .is_some_and(|m| !m.is_empty())
+        {
+            reply
+                .server_tool_exchanges
+                .push(crate::response::ServerToolExchange::new(
+                    "url_context",
+                    uc.clone(),
+                ));
+        }
+    }
     let parts = candidate["content"]["parts"].as_array();
     for (i, part) in parts.into_iter().flatten().enumerate() {
         if part.get("executableCode").is_some() || part.get("codeExecutionResult").is_some() {
@@ -145,6 +162,8 @@ pub(crate) struct StreamAccumulator {
     body: Value,
     parts: Vec<Value>,
     finish_reason: Option<Value>,
+    grounding_metadata: Option<Value>,
+    url_context_metadata: Option<Value>,
 }
 
 impl StreamAccumulator {
@@ -169,6 +188,12 @@ impl StreamAccumulator {
             }
             if candidate["finishReason"].is_string() {
                 self.finish_reason = Some(candidate["finishReason"].clone());
+            }
+            if !candidate["groundingMetadata"].is_null() {
+                self.grounding_metadata = Some(candidate["groundingMetadata"].clone());
+            }
+            if !candidate["urlContextMetadata"].is_null() {
+                self.url_context_metadata = Some(candidate["urlContextMetadata"].clone());
             }
             let parts = candidate["content"]["parts"].as_array();
             for part in parts.into_iter().flatten() {
@@ -221,8 +246,15 @@ impl StreamAccumulator {
         let mut body = self.body;
         match self.finish_reason {
             Some(reason) => {
-                body["candidates"] =
-                    json!([{"content": {"parts": self.parts}, "finishReason": reason}]);
+                let mut candidate =
+                    json!({"content": {"parts": self.parts}, "finishReason": reason});
+                if let Some(gm) = self.grounding_metadata {
+                    candidate["groundingMetadata"] = gm;
+                }
+                if let Some(uc) = self.url_context_metadata {
+                    candidate["urlContextMetadata"] = uc;
+                }
+                body["candidates"] = json!([candidate]);
             }
             None if body["promptFeedback"]["blockReason"].is_string() => {}
             None => return None,

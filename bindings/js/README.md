@@ -81,6 +81,21 @@ import { ContextBuilder, init } from "ctx-ir/web";
 await init(); // or init(module), init(bytes), init(fetch(url))
 ```
 
+## Examples
+
+Runnable examples live in [`examples/`](./examples) (run after `npm run build`):
+
+- [`examples/compile_demo.ts`](./examples/compile_demo.ts) — compiles across all four
+  provider targets, checks web redaction under `irreversibleActions`, appends a delta,
+  explains cache preservation, and compacts a turn.
+- [`examples/agent_loop.ts`](./examples/agent_loop.ts) — runs a 12-step agent loop that
+  preserves the cached prefix and compacts automatically on budget exhaustion.
+
+```bash
+node examples/compile_demo.ts
+node examples/agent_loop.ts
+```
+
 ## Development
 
 ```bash

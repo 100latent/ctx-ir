@@ -66,6 +66,12 @@ public sealed class Reply
         }
         DiscardedToolCalls = result.GetProperty("discarded_tool_calls").GetInt32();
         Label = new Label(result.GetProperty("label"));
+        Citations = result.TryGetProperty("citations", out var c) && c.ValueKind == JsonValueKind.Array
+            ? [.. c.EnumerateArray()]
+            : [];
+        ServerToolExchanges = result.TryGetProperty("server_tool_exchanges", out var s) && s.ValueKind == JsonValueKind.Array
+            ? [.. s.EnumerateArray()]
+            : [];
     }
 
     /// <summary>The text to store, for <see cref="FromJson"/>.</summary>
@@ -104,6 +110,12 @@ public sealed class Reply
 
     /// <summary>How tainted the reply is, for moving it into another request.</summary>
     public Label Label { get; }
+
+    /// <summary>Grounding or citation entries returned by the provider.</summary>
+    public IReadOnlyList<JsonElement> Citations { get; }
+
+    /// <summary>Provider-executed server-tool exchanges returned with the reply.</summary>
+    public IReadOnlyList<JsonElement> ServerToolExchanges { get; }
 
     /// <summary>Loads a reply from its <see cref="Json"/>.</summary>
     public static Reply FromJson(string json) => From(Core.Call("load_reply", new() { ["reply"] = json }));

@@ -210,6 +210,12 @@ fn anthropic_tool_result_content(content: &Value, path: &str) -> Result<ContentA
                 }
             }
             if let Some(img) = first_image {
+                if !texts.is_empty() {
+                    return Err(ImportError::UnsupportedContent {
+                        path: path.to_string(),
+                        kind: "mixed text and image in a single tool_result".to_string(),
+                    });
+                }
                 return Ok(img);
             }
             Ok(ContentAtom::Text(texts.join("\n")))

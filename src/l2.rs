@@ -728,10 +728,13 @@ impl L2Layout {
     /// Erases content matching `key_ids` or `subjects` (with transitive closure across
     /// `content_key_ids`) from Zones 4-5 while preserving tool call/result pairing.
     ///
-    /// Matching Zone 4 units and Zone 5 deltas are dropped. Matching Zone 5 turn parts are
-    /// replaced with redacted-valid tombstones (matching `AssistantReasoning` parts are
-    /// dropped). Recomputes prefix digests, token counts, and `attempt_taint`, then runs
-    /// [`L2Layout::verify`].
+    /// Erases content matching `key_ids` or `subjects` (transitively over `content_key_ids`).
+    ///
+    /// Matching Zone 3 facts, Zone 4 units, and Zone 5 deltas are dropped. Matching Zone 0-2
+    /// required trusted units fail closed with [`CompileError::InconsistentState`]. Matching
+    /// Zone 5 turn parts are replaced with opaque redacted tombstones without payload digests
+    /// (matching `AssistantReasoning` parts are dropped). Recomputes prefix digests, token
+    /// counts, and `attempt_taint`, then runs [`L2Layout::verify`].
     pub fn erase(
         &self,
         key_ids: &BTreeSet<String>,
@@ -741,13 +744,38 @@ impl L2Layout {
         self.verify()?;
         let label_matches = |l: &SecurityLabel, keys: &BTreeSet<String>| -> bool {
             l.content_key_ids.iter().any(|k| keys.contains(k))
-                || matches!(&l.encryption_scope, crate::l0::EncryptionScope::Subjects(ss) if ss.iter().any(|s| subjects.contains(s)))
+                || matches!(
+                    &l.encryption_scope,
+                    crate::l0::EncryptionScope::Subjects(ss)
+                        | crate::l0::EncryptionScope::ExecutionAndSubjects(ss)
+                        if ss.iter().any(|s| subjects.contains(s))
+                )
         };
 
-        // Fixed-point transitive expansion over content_key_ids.
+        // Fixed-point transitive expansion over content_key_ids across all zones.
         let mut erased_keys = key_ids.clone();
         loop {
             let before = erased_keys.len();
+            for t in &self.zone0_tool_catalog {
+                if label_matches(&t.label, &erased_keys) {
+                    erased_keys.extend(t.label.content_key_ids.iter().cloned());
+                }
+            }
+            for p in &self.zone1_tenant_policy {
+                if label_matches(&p.label, &erased_keys) {
+                    erased_keys.extend(p.label.content_key_ids.iter().cloned());
+                }
+            }
+            for r in &self.zone2_role_playbook {
+                if label_matches(&r.label, &erased_keys) {
+                    erased_keys.extend(r.label.content_key_ids.iter().cloned());
+                }
+            }
+            for f in &self.zone3_frozen_facts {
+                if label_matches(&f.label, &erased_keys) {
+                    erased_keys.extend(f.label.content_key_ids.iter().cloned());
+                }
+            }
             for d in &self.zone4_mission_memory {
                 if label_matches(&d.label, &erased_keys) {
                     erased_keys.extend(d.label.content_key_ids.iter().cloned());
@@ -774,20 +802,65 @@ impl L2Layout {
             }
         }
 
+        // Fail closed if erasure matches required trusted Zones 0-2.
+        for t in &self.zone0_tool_catalog {
+            if label_matches(&t.label, &erased_keys) {
+                return Err(CompileError::InconsistentState(format!(
+                    "cannot erase required Zone 0 tool '{}'",
+                    t.unit_id
+                )));
+            }
+        }
+        for p in &self.zone1_tenant_policy {
+            if label_matches(&p.label, &erased_keys) {
+                return Err(CompileError::InconsistentState(format!(
+                    "cannot erase required Zone 1 policy '{}'",
+                    p.unit_id
+                )));
+            }
+        }
+        for r in &self.zone2_role_playbook {
+            if label_matches(&r.label, &erased_keys) {
+                return Err(CompileError::InconsistentState(format!(
+                    "cannot erase required Zone 2 playbook '{}'",
+                    r.unit_id
+                )));
+            }
+        }
+
         let scrub_label = |l: &SecurityLabel| -> SecurityLabel {
             let mut next = l.clone();
             next.content_key_ids.retain(|k| !erased_keys.contains(k));
-            if let crate::l0::EncryptionScope::Subjects(ss) = &mut next.encryption_scope {
-                ss.retain(|s| !subjects.contains(s));
-                if ss.is_empty() {
-                    next.encryption_scope = crate::l0::EncryptionScope::Tenant;
+            match &mut next.encryption_scope {
+                crate::l0::EncryptionScope::Subjects(ss) => {
+                    ss.retain(|s| !subjects.contains(s));
+                    if ss.is_empty() {
+                        next.encryption_scope = crate::l0::EncryptionScope::Tenant;
+                    }
                 }
+                crate::l0::EncryptionScope::ExecutionAndSubjects(ss) => {
+                    ss.retain(|s| !subjects.contains(s));
+                    if ss.is_empty() {
+                        next.encryption_scope = crate::l0::EncryptionScope::Execution;
+                    }
+                }
+                crate::l0::EncryptionScope::Tenant | crate::l0::EncryptionScope::Execution => {}
             }
             next.normalized()
         };
 
         let mut next = self.clone();
         let mut report = LiveErasureReport::new(erased_keys.clone());
+
+        let mut kept_z3 = Vec::with_capacity(self.zone3_frozen_facts.len());
+        for f in &self.zone3_frozen_facts {
+            if label_matches(&f.label, &erased_keys) {
+                report.removed_zone3_facts.push(f.unit_id.clone());
+            } else {
+                kept_z3.push(f.clone());
+            }
+        }
+        next.zone3_frozen_facts = kept_z3;
 
         let mut kept_z4 = Vec::with_capacity(self.zone4_mission_memory.len());
         for d in &self.zone4_mission_memory {
@@ -844,7 +917,8 @@ impl L2Layout {
                             tombstone_atom
                         };
                         if let TurnPartRole::AssistantToolUse { arguments, .. } = &mut p.role {
-                            *arguments = crate::ifc::redact_json_value(arguments);
+                            // Opaque tombstone: never leak unsalted digests or shapes of erased args.
+                            *arguments = serde_json::json!({"erased": true, "redacted": true});
                             p.atom = ContentAtom::Text(String::new());
                         }
                         new_parts.push(p);
@@ -920,6 +994,8 @@ impl L2Layout {
 #[non_exhaustive]
 pub struct LiveErasureReport {
     pub erased_keys: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_zone3_facts: Vec<String>,
     pub removed_zone4_units: Vec<String>,
     pub removed_deltas: Vec<String>,
     pub tombstoned_parts: Vec<String>,
@@ -930,6 +1006,7 @@ impl LiveErasureReport {
     pub fn new(erased_keys: BTreeSet<String>) -> Self {
         Self {
             erased_keys,
+            removed_zone3_facts: Vec::new(),
             removed_zone4_units: Vec::new(),
             removed_deltas: Vec::new(),
             tombstoned_parts: Vec::new(),
@@ -1859,6 +1936,53 @@ impl SubagentForkSpec {
             target_model_override: None,
         }
     }
+
+    /// Permits a subset of the parent's tools in the forked child.
+    pub fn allow_tools<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allow_narrowed_tools = true;
+        self.allowed_tool_names = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Adds a disclosure or provenance caveat to the child policy.
+    pub fn with_caveat(mut self, caveat: Caveat) -> Self {
+        if !self.extra_caveats.contains(&caveat) {
+            self.extra_caveats.push(caveat);
+        }
+        self
+    }
+
+    /// Adds [`Caveat::NoExternalContent`] (private-side hired delegation).
+    pub fn with_no_external_content(self) -> Self {
+        self.with_caveat(Caveat::NoExternalContent)
+    }
+
+    /// Adds [`Caveat::DisclosableOnly`] (outside-side hired delegation).
+    pub fn with_disclosable_only(self) -> Self {
+        self.with_caveat(Caveat::DisclosableOnly)
+    }
+
+    /// Forces `irreversible_actions = true` on the child.
+    pub fn force_irreversible_actions(mut self) -> Self {
+        self.force_irreversible_actions = true;
+        self
+    }
+
+    /// Forces `blind_evaluation = true` on the child.
+    pub fn force_blind_evaluation(mut self) -> Self {
+        self.force_blind_evaluation = true;
+        self
+    }
+
+    /// Adds a handover unit passed from parent to child (inherits parent taint).
+    pub fn with_handover(mut self, unit: SourceUnit) -> Self {
+        self.handover_units.push(unit);
+        self
+    }
 }
 
 /// Spawns a privilege-attenuated child [`L0ContextInput`] from a parent [`L2Layout`]:
@@ -1927,6 +2051,11 @@ pub fn fork_subagent(
         for (name, max) in &tp.max_provenance {
             if surviving_tools.contains(name) {
                 perms = perms.limit(name.clone(), *max);
+            }
+        }
+        for (name, scope) in &tp.max_disclosure {
+            if surviving_tools.contains(name) {
+                perms = perms.max_disclosure(name.clone(), *scope);
             }
         }
         perms

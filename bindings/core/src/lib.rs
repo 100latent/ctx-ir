@@ -40,6 +40,12 @@ use serde_json::{json, value::RawValue, Value};
 use spec::{ContextSpec, DeltaSpec, FactSpec, HistoryOp, LineageOp};
 use std::fmt;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct BudgetShortfallJson {
+    pub required_tokens: u32,
+    pub usable_budget: u32,
+}
+
 /// A failure, with a stable `kind` that callers can branch on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BindingError {
@@ -49,6 +55,8 @@ pub struct BindingError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_shortfall: Option<BudgetShortfallJson>,
 }
 
 impl BindingError {
@@ -57,6 +65,7 @@ impl BindingError {
             kind,
             message: message.to_string(),
             detail: None,
+            budget_shortfall: None,
         }
     }
 
@@ -65,6 +74,23 @@ impl BindingError {
             kind,
             message: message.to_string(),
             detail: Some(detail),
+            budget_shortfall: None,
+        }
+    }
+
+    fn with_shortfall(
+        kind: &'static str,
+        message: impl fmt::Display,
+        shortfall: ctx_ir::BudgetShortfall,
+    ) -> Self {
+        Self {
+            kind,
+            message: message.to_string(),
+            detail: None,
+            budget_shortfall: Some(BudgetShortfallJson {
+                required_tokens: shortfall.required_tokens,
+                usable_budget: shortfall.usable_budget,
+            }),
         }
     }
 
@@ -101,8 +127,10 @@ impl From<ImportError> for BindingError {
 
 impl From<CompileError> for BindingError {
     fn from(e: CompileError) -> Self {
+        if let Some(shortfall) = e.budget_shortfall() {
+            return Self::with_shortfall("budget", e, shortfall);
+        }
         let kind = match &e {
-            _ if e.budget_shortfall().is_some() => "budget",
             CompileError::HeadroomExceedsWindow { .. } => "budget",
             CompileError::RequiredRefusedByPolicy { .. }
             | CompileError::AttemptRefusedByPolicy(_) => "policy",
@@ -120,7 +148,10 @@ impl From<CompilePipelineError> for BindingError {
         match e {
             CompilePipelineError::Compile(e) => e.into(),
             CompilePipelineError::Response(e) => e.into(),
-            _ if e.budget_shortfall().is_some() => Self::new("budget", e),
+            _ if e.budget_shortfall().is_some() => {
+                let shortfall = e.budget_shortfall().expect("checked");
+                Self::with_shortfall("budget", e, shortfall)
+            }
             CompilePipelineError::Lower(L3Error::InvalidGenerationBudget(_)) => {
                 Self::new("budget", e)
             }
@@ -149,6 +180,12 @@ enum Request {
     /// Compile a whole context.
     Compile {
         context: Box<ContextSpec>,
+        #[serde(default)]
+        token_scale: Option<u32>,
+    },
+    /// Compile a raw `L0ContextInput` JSON object (e.g. returned by `fork_subagent`).
+    CompileL0 {
+        input: Box<Value>,
         #[serde(default)]
         token_scale: Option<u32>,
     },
@@ -261,7 +298,24 @@ enum Request {
         #[serde(default)]
         force_blind_evaluation: bool,
         #[serde(default)]
-        extra_caveats: Vec<ctx_ir::l0::Caveat>,
+        extra_caveats: Vec<Value>,
+    },
+    /// Monotonically tighten a layout's `AttemptPolicy` and re-render.
+    TightenPolicy {
+        layout: String,
+        policy: Value,
+    },
+    /// Sign a stored layout JSON string using HMAC-SHA256 (HS256).
+    SignLayout {
+        layout: String,
+        key_b64: String,
+        #[serde(default)]
+        key_id: Option<String>,
+    },
+    /// Verify an HMAC-SHA256 signed layout envelope and return the inner layout string.
+    VerifySignedLayout {
+        envelope: String,
+        key_b64: String,
     },
     /// Lower a Gemini layout as an explicit cachedContent split.
     GeminiCachedSplit {
@@ -295,6 +349,10 @@ struct StoredLayoutJson {
     disclosure: Option<DisclosureScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_request: Option<CacheFingerprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rendered_layout: Option<Box<RawValue>>,
+    #[serde(default)]
+    changed_since_request: bool,
 }
 
 /// A session with the caller's settings that later calls need and `L2Layout` does not hold.
@@ -314,8 +372,14 @@ impl Stored {
             serde_json::from_str(text).map_err(|e| state(&format!("not a ctx-ir layout: {e}")))?;
         let layout = stored::from_json(json.saved.get()).map_err(|e| state(&e))?;
         let oracle = oracle(layout.target_model(), json.token_scale)?;
+        let mut snap = stored::SessionSnapshot::new(layout);
+        snap.last_request = json.last_request.clone();
+        snap.changed_since_request = json.changed_since_request;
+        if let Some(rendered) = json.rendered_layout {
+            snap.rendered_layout = Some(stored::from_json(rendered.get()).map_err(|e| state(&e))?);
+        }
         Ok(Self {
-            session: Session::from_layout(layout, oracle)?,
+            session: Session::from_snapshot(snap, oracle)?,
             token_scale: json.token_scale,
             disclosure: json.disclosure,
             last_request: json.last_request,
@@ -324,12 +388,22 @@ impl Stored {
 
     fn to_text(&self) -> Result<String, BindingError> {
         let state = |e: &dyn fmt::Display| BindingError::new("state", e);
-        let saved = stored::to_json(self.session.layout()).map_err(|e| state(&e))?;
+        let snap = self.session.snapshot();
+        let saved = stored::to_json(&snap.layout).map_err(|e| state(&e))?;
+        let rendered_layout = match snap.rendered_layout {
+            Some(ref r) => {
+                let s = stored::to_json(r).map_err(|e| state(&e))?;
+                Some(RawValue::from_string(s).map_err(|e| state(&e))?)
+            }
+            None => None,
+        };
         to_json(&StoredLayoutJson {
             saved: RawValue::from_string(saved).map_err(|e| state(&e))?,
             token_scale: self.token_scale,
             disclosure: self.disclosure,
             last_request: self.last_request.clone(),
+            rendered_layout,
+            changed_since_request: snap.changed_since_request,
         })
     }
 
@@ -490,6 +564,34 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
                 step,
             )
         }
+        Request::CompileL0 { input, token_scale } => {
+            let input: ctx_ir::l0::L0ContextInput =
+                serde_json::from_value(*input).map_err(BindingError::request)?;
+            let oracle = oracle(&input.target_model, token_scale)?;
+            let (session, artifact, receipt) = Session::start(&input, oracle)?;
+            let step = Step {
+                part_ids: input
+                    .history
+                    .iter()
+                    .flat_map(|t| t.parts.iter().map(|p| p.id.clone()))
+                    .collect(),
+                stale: receipt.stale.clone(),
+                ..Step::default()
+            };
+            let stored = Stored {
+                session,
+                token_scale,
+                disclosure: None,
+                last_request: Some(receipt.cache.clone()),
+            };
+            stored.compiled(
+                artifact.into_request(),
+                receipt.measured_wire_tokens,
+                &receipt.cache,
+                &receipt,
+                step,
+            )
+        }
         Request::Append {
             layout,
             ops,
@@ -580,11 +682,7 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
         }
         Request::Lower { layout } => Stored::parse(&layout)?.render(Step::default()),
         Request::AuthorizeToolCall { layout, tool } => {
-            match Stored::parse(&layout)?
-                .session
-                .layout()
-                .authorize_tool_call(&tool)
-            {
+            match Stored::parse(&layout)?.session.authorize_tool_call(&tool) {
                 Ok(()) => to_json(&()),
                 Err(ToolCallRefusal::InvalidLayout(e)) => Err(BindingError::new("state", e)),
                 Err(refusal) => Err(BindingError::with_detail(
@@ -650,9 +748,69 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             spec.allowed_tool_names = allowed_tool_names;
             spec.force_irreversible_actions = force_irreversible_actions;
             spec.force_blind_evaluation = force_blind_evaluation;
-            spec.extra_caveats = extra_caveats;
+            spec.extra_caveats = extra_caveats
+                .into_iter()
+                .map(|v| {
+                    serde_json::from_value::<ctx_ir::l0::Caveat>(v).map_err(BindingError::request)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let child = stored.session.fork(&spec)?;
             to_json(&child)
+        }
+        Request::TightenPolicy { layout, policy } => {
+            let mut stored = Stored::parse(&layout)?;
+            let base = stored.session.layout().to_l0_input()?.policy;
+            let tighter = overlay(base, policy, "policy")?;
+            stored.session.tighten_policy(tighter)?;
+            stored.render(Step::default())
+        }
+        Request::SignLayout {
+            layout,
+            key_b64,
+            key_id,
+        } => {
+            let key = ctx_ir::media::base64_decode(&key_b64).map_err(BindingError::request)?;
+            let signing_input = format!(
+                "ctx-ir-binding-hmac-v1\0HS256\0{}\0{layout}",
+                key_id.as_deref().unwrap_or("")
+            );
+            let signature = stored::hmac_sha256_hex(&key, signing_input.as_bytes());
+            to_json(&json!({
+                "alg": "HS256",
+                "kid": key_id,
+                "payload": layout,
+                "signature": signature,
+            }))
+        }
+        Request::VerifySignedLayout { envelope, key_b64 } => {
+            #[derive(Deserialize)]
+            struct Env {
+                alg: String,
+                #[serde(default)]
+                kid: Option<String>,
+                payload: String,
+                signature: String,
+            }
+            let env: Env = serde_json::from_str(&envelope)
+                .map_err(|e| BindingError::new("state", format!("invalid signed envelope: {e}")))?;
+            if env.alg != "HS256" {
+                return Err(BindingError::new(
+                    "state",
+                    "unsupported signature algorithm",
+                ));
+            }
+            let key = ctx_ir::media::base64_decode(&key_b64).map_err(BindingError::request)?;
+            let signing_input = format!(
+                "ctx-ir-binding-hmac-v1\0HS256\0{}\0{}",
+                env.kid.as_deref().unwrap_or(""),
+                env.payload
+            );
+            if !stored::verify_hmac_sha256_hex(&key, signing_input.as_bytes(), &env.signature) {
+                return Err(BindingError::new("state", "invalid layout signature"));
+            }
+            // Validate inner layout parses cleanly.
+            let _ = Stored::parse(&env.payload)?;
+            to_json(&env.payload)
         }
         Request::GeminiCachedSplit {
             layout,
@@ -698,6 +856,16 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             }))
         }
     }
+}
+
+/// Serializes a [`BindingError`] as JSON for hosts that cannot pass structured tuples directly.
+pub fn error_to_json(error: &BindingError) -> String {
+    serde_json::to_string(error).unwrap_or_else(|_| {
+        format!(
+            r#"{{"kind":"{}","message":"internal serialization error"}}"#,
+            error.kind
+        )
+    })
 }
 
 /// Like [`handle`], for hosts without native exceptions: `{"ok": ..}` or `{"error": ..}`.
@@ -762,4 +930,162 @@ where
         }
     }
     serde_json::from_value(merged).map_err(|e| BindingError::request(format!("{what}: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bindings_core_adoption_readiness_fixes() {
+        let req = json!({
+            "call": "compile",
+            "context": {
+                "provider": "Anthropic",
+                "model": "claude-sonnet-5-5",
+                "stream": true,
+                "units": [
+                    { "op": "system", "id": "sys", "text": "Be concise." }
+                ],
+                "history": [
+                    { "op": "user", "text": "Hello" }
+                ]
+            }
+        });
+        let compiled: Value = serde_json::from_str(&handle(&req.to_string()).unwrap()).unwrap();
+        let body: Value = serde_json::from_str(compiled["body"].as_str().unwrap()).unwrap();
+        assert_eq!(body["stream"], true);
+        let layout = compiled["layout"].as_str().unwrap();
+
+        // Append -> StepReceipt.cache_change must now be populated (not null!).
+        let appended_req = json!({
+            "call": "append",
+            "layout": layout,
+            "ops": [{ "op": "user", "text": "Follow up" }]
+        });
+        let appended: Value =
+            serde_json::from_str(&handle(&appended_req.to_string()).unwrap()).unwrap();
+        assert!(!appended["receipt"]["cache_change"].is_null());
+        assert!(appended["receipt"]["cache_change"]["first_break"].is_null());
+
+        // max_disclosure without tool_permissions must fail closed.
+        let bad_disc = json!({
+            "call": "compile",
+            "context": {
+                "provider": "Anthropic",
+                "model": "claude-sonnet-5-5",
+                "max_disclosure": { "search": "Public" },
+                "history": [{ "op": "user", "text": "Hi" }]
+            }
+        });
+        assert_eq!(handle(&bad_disc.to_string()).unwrap_err().kind, "request");
+
+        // budget_shortfall must be populated on budget errors.
+        let over_budget = json!({
+            "call": "compile",
+            "context": {
+                "provider": "Anthropic",
+                "model": "claude-sonnet-5-5",
+                "context_window": 5_000,
+                "max_output_tokens": 4_900,
+                "history": [{ "op": "user", "text": "Hi" }]
+            }
+        });
+        let err = handle(&over_budget.to_string()).unwrap_err();
+        assert_eq!(err.kind, "budget");
+        assert!(err.budget_shortfall.is_some());
+
+        // ForkSubagent accepts structured Caveat objects + CompileL0 runs the child.
+        let fork_req = json!({
+            "call": "fork_subagent",
+            "layout": layout,
+            "child_execution_id": "child-1",
+            "extra_caveats": ["NoExternalContent", { "MaxDisclosure": "Internal" }]
+        });
+        let mut child_l0: Value =
+            serde_json::from_str(&handle(&fork_req.to_string()).unwrap()).unwrap();
+        child_l0["history"] = json!([{
+            "turn_index": 0,
+            "aggregated_label": {
+                "authority": "UserInput",
+                "disclosure": "Internal",
+                "provenance": "SenderSupplied",
+                "content_key_ids": [],
+                "encryption_scope": "Tenant"
+            },
+            "parts": [{
+                "id": "u0",
+                "role": "UserText",
+                "label": {
+                    "authority": "UserInput",
+                    "disclosure": "Internal",
+                    "provenance": "SenderSupplied",
+                    "content_key_ids": [],
+                    "encryption_scope": "Tenant"
+                },
+                "atom": { "Text": "Child task" }
+            }]
+        }]);
+        let child_compile = json!({ "call": "compile_l0", "input": child_l0 });
+        let child_res: Value =
+            serde_json::from_str(&handle(&child_compile.to_string()).unwrap()).unwrap();
+        assert!(child_res["body"].as_str().unwrap().contains("Child task"));
+
+        // TightenPolicy monotonically enables irreversible_actions.
+        let tighten = json!({
+            "call": "tighten_policy",
+            "layout": layout,
+            "policy": { "irreversible_actions": true }
+        });
+        assert!(handle(&tighten.to_string()).is_ok());
+
+        // SignLayout / VerifySignedLayout round-trip with HS256.
+        let key_b64 = "c3VwZXItc2VjcmV0LWtleQ==";
+        let sign_req = json!({
+            "call": "sign_layout",
+            "layout": layout,
+            "key_b64": key_b64,
+            "key_id": "k1"
+        });
+        let envelope = handle(&sign_req.to_string()).unwrap();
+        let verify_req = json!({
+            "call": "verify_signed_layout",
+            "envelope": envelope,
+            "key_b64": key_b64
+        });
+        let verified: String =
+            serde_json::from_str(&handle(&verify_req.to_string()).unwrap()).unwrap();
+        assert_eq!(verified, layout);
+
+        // Wrong key fails verification.
+        let bad_verify = json!({
+            "call": "verify_signed_layout",
+            "envelope": envelope,
+            "key_b64": "d3Jvbmcta2V5"
+        });
+        assert_eq!(handle(&bad_verify.to_string()).unwrap_err().kind, "state");
+
+        // ReplyJson surfaces citations and server_tool_exchanges.
+        let parse_req = json!({
+            "call": "parse_reply",
+            "layout": layout,
+            "body": json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "text",
+                    "text": "Cited fact.",
+                    "citations": [{
+                        "type": "web_search_result_location",
+                        "url": "https://example.com",
+                        "title": "Ex",
+                        "cited_text": "Cited fact."
+                    }]
+                }],
+                "stop_reason": "end_turn"
+            }).to_string()
+        });
+        let parsed: Value = serde_json::from_str(&handle(&parse_req.to_string()).unwrap()).unwrap();
+        assert_eq!(parsed["citations"].as_array().unwrap().len(), 1);
+    }
 }

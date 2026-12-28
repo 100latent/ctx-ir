@@ -82,6 +82,29 @@ Kotlin uses the same classes: `first.layout.append(Turn().user("Thanks"))`.
 The [adoption guide](https://github.com/100latent/ctx-ir/blob/main/docs/ADOPTING.md) covers
 labels, budgets and persistence.
 
+## Examples
+
+Runnable Java and Kotlin examples live in [`examples/`](./examples):
+
+- Java: [`examples/java/CompileDemo.java`](./examples/java/CompileDemo.java),
+  [`examples/java/AgentLoop.java`](./examples/java/AgentLoop.java)
+- Kotlin: [`examples/kotlin/CompileDemo.kt`](./examples/kotlin/CompileDemo.kt),
+  [`examples/kotlin/AgentLoop.kt`](./examples/kotlin/AgentLoop.kt)
+
+After building the WebAssembly module and packaging with Maven (`mvn -B -q package`):
+
+```bash
+mvn -B -q dependency:build-classpath -DincludeScope=test -Dmdep.outputFile=target/test-classpath.txt
+javac --release 17 -Xlint:all -Werror \
+  -cp "target/ctx-ir-0.2.0.jar:$(cat target/test-classpath.txt)" \
+  -d target/examples examples/java/CompileDemo.java examples/java/AgentLoop.java
+
+java -cp "target/examples:target/ctx-ir-0.2.0.jar:$(cat target/test-classpath.txt)" CompileDemo
+java -cp "target/examples:target/ctx-ir-0.2.0.jar:$(cat target/test-classpath.txt)" AgentLoop
+java -cp "target/test-classes:target/ctx-ir-0.2.0.jar:$(cat target/test-classpath.txt)" CompileDemoKt
+java -cp "target/test-classes:target/ctx-ir-0.2.0.jar:$(cat target/test-classpath.txt)" AgentLoopKt
+```
+
 ## Development
 
 Build the WebAssembly file as above, then run `mvn -f java test`.

@@ -32,6 +32,8 @@ fn gemini_file_media(
 ) -> Result<ContentAtom, ImportError> {
     if mime.is_some_and(|m| m.eq_ignore_ascii_case("application/pdf")) {
         ContentAtom::pdf_url(uri, None).map_err(|e| malformed(path, e.to_string()))
+    } else if let Some(m) = mime {
+        ContentAtom::image_url(uri, Some(m), None).map_err(|e| malformed(path, e.to_string()))
     } else {
         image_from_url(path, uri)
     }
@@ -89,6 +91,7 @@ pub fn import_gemini_contents(
             let ppath = format!("{path}.parts[{pi}]");
             let sig = part
                 .get("thoughtSignature")
+                .or_else(|| part.get("thought_signature"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let is_thought = part

@@ -41,9 +41,18 @@ public final class CtxIrException extends RuntimeException {
         UNKNOWN
     }
 
+    /** How far a request exceeded its usable input budget. */
+    public record BudgetShortfall(long requiredTokens, long usableBudget) {}
+
     private final Kind kind;
+    private final String detail;
+    private final BudgetShortfall budgetShortfall;
 
     CtxIrException(String kind, String message) {
+        this(kind, message, null, null);
+    }
+
+    CtxIrException(String kind, String message, String detail, BudgetShortfall budgetShortfall) {
         super(kind + ": " + message);
         Kind parsed;
         try {
@@ -52,9 +61,19 @@ public final class CtxIrException extends RuntimeException {
             parsed = Kind.UNKNOWN;
         }
         this.kind = parsed;
+        this.detail = detail;
+        this.budgetShortfall = budgetShortfall;
     }
 
     public Kind kind() {
         return kind;
+    }
+
+    public String detail() {
+        return detail;
+    }
+
+    public BudgetShortfall budgetShortfall() {
+        return budgetShortfall;
     }
 }

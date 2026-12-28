@@ -34,13 +34,27 @@ export type ErrorKind =
  * - `incomplete_stream`: the stream ended early; do not keep the reply
  * - `provider`: the provider answered with an error
  */
+export interface BudgetShortfall {
+  requiredTokens: number;
+  usableBudget: number;
+}
+
 export class CtxIrError extends Error {
   readonly kind: ErrorKind;
+  readonly detail: string | undefined;
+  readonly budgetShortfall: BudgetShortfall | undefined;
 
-  constructor(kind: ErrorKind, message: string) {
+  constructor(
+    kind: ErrorKind,
+    message: string,
+    detail?: string,
+    budgetShortfall?: BudgetShortfall,
+  ) {
     super(message);
     this.name = "CtxIrError";
     this.kind = kind;
+    this.detail = detail;
+    this.budgetShortfall = budgetShortfall;
   }
 }
 
@@ -93,7 +107,24 @@ export function call<T>(name: string, args: object): T {
     instance = undefined;
     throw error;
   }
-  const response = JSON.parse(text) as { ok: T } | { error: { kind: ErrorKind; message: string } };
-  if ("error" in response) throw new CtxIrError(response.error.kind, response.error.message);
+  const response = JSON.parse(text) as
+    | { ok: T }
+    | {
+        error: {
+          kind: ErrorKind;
+          message: string;
+          detail?: string;
+          budget_shortfall?: { required_tokens: number; usable_budget: number };
+        };
+      };
+  if ("error" in response) {
+    const shortfall = response.error.budget_shortfall
+      ? {
+          requiredTokens: response.error.budget_shortfall.required_tokens,
+          usableBudget: response.error.budget_shortfall.usable_budget,
+        }
+      : undefined;
+    throw new CtxIrError(response.error.kind, response.error.message, response.error.detail, shortfall);
+  }
   return response.ok;
 }

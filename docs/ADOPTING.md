@@ -118,13 +118,18 @@ present, `when_mixed` picks what gives:
 | `RedactContent` (default) | redacted | callable | the compiler alone |
 | `RefuseCalls` | readable | refused | your code, by calling `authorize_tool_call` |
 
-Under `RefuseCalls`, ask before you run **every** tool call, on the layout that produced
-the response:
+Under `RefuseCalls`, ask before you run **every** tool call — prefer
+`session.authorized_tool_calls(&reply)` (or `session.authorize_tool_call(name)`), which
+checks against the exact layout snapshot from the last render so post-render appends
+cannot cause TOCTOU drift:
 
 ```rust,ignore
-match layout.authorize_tool_call(call.tool_name) {
-    Ok(()) => run(call),
-    Err(refusal) => return_tool_error(call, refusal.to_string()),
+let (allowed, refused) = session.authorized_tool_calls(&response);
+for call in allowed {
+    run(call);
+}
+for (call, refusal) in refused {
+    return_tool_error(call, refusal.to_string());
 }
 ```
 
@@ -149,22 +154,24 @@ This does not protect against:
 
 ## Importing existing conversations
 
-`import::import_anthropic_messages` and `import::import_openai_chat` turn a stored message
-list into turn groups. A new group starts at each user message with text; tool results
-join the group of the call they answer. Anthropic `thinking` and `redacted_thinking`
-blocks become reasoning parts. Content ctx-ir does not model yet (documents, audio,
-server-side tool results) is refused with `ImportError::UnsupportedContent` rather than
-dropped. Images keep their data or URL and are re-sent as the target provider's native
-image block.
+`import::import_anthropic_messages`, `import::import_openai_chat`,
+`import::import_openai_responses`, and `import::import_gemini_contents` turn stored
+provider message lists into turn groups. A new group starts at each user message with
+text; tool results join the group of the call they answer. Anthropic `thinking` and
+`redacted_thinking` blocks become reasoning parts. Images, PDFs, and audio are supported;
+mixed text+image tool results and unmodeled server-tool items are refused with
+`ImportError::UnsupportedContent` rather than silently dropping data.
 
-## Images
+## Media (Images, PDFs, and Audio)
 
-Attach an image with `ContentAtom::image_bytes(mime, &bytes)`,
-`ContentAtom::image_base64(mime, data)` or `ContentAtom::image_url(url, mime, dims)`, then
-add it with `ContextBuilder::user_image`, or pass it to `retrieved`, `memory` or
-`tool_result`. PNG, JPEG, GIF and WebP are accepted (Gemini takes no GIF). Each provider
-gets its own image block; Chat Completions tool messages and Gemini function responses
-take text only, so an image returned by a tool reaches those two as its descriptor.
+Attach media with `ContentAtom::image_bytes`, `ContentAtom::image_base64`,
+`ContentAtom::image_url`, `ContentAtom::pdf_bytes`, `ContentAtom::pdf_url`, or
+`ContentAtom::audio_bytes`, then add it via `ContextBuilder::{user_image, user_image_with_detail,
+user_pdf, user_pdf_url, user_audio}` (all honor `.disclosure(...)`), or pass it to
+`retrieved`, `memory`, or `tool_result`. PNG, JPEG, GIF, and WebP are accepted (Gemini
+takes no GIF). See [docs/COOKBOOK.md](./COOKBOOK.md) for streaming, `tiktoken-rs`,
+HMAC-signed `SessionSnapshot` persistence, subagent forking, and gateway presets
+(`TargetCapabilities::{openai_compatible, anthropic_bedrock, anthropic_vertex}`).
 
 Base64 data is checked against the descriptor, so a receipt's digest names the bytes that
 were sent. Images are budgeted by size, not by base64 length: give `image_dims` for a URL

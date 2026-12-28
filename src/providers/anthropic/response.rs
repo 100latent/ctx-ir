@@ -197,6 +197,16 @@ impl StreamAccumulator {
                         }
                     }
                     "signature_delta" => append(&mut block.value["signature"], s("signature")),
+                    "citations_delta" => {
+                        if !delta["citation"].is_null() {
+                            if !block.value["citations"].is_array() {
+                                block.value["citations"] = serde_json::json!([]);
+                            }
+                            if let Some(arr) = block.value["citations"].as_array_mut() {
+                                arr.push(delta["citation"].clone());
+                            }
+                        }
+                    }
                     "input_json_delta" => {
                         let part = s("partial_json");
                         block.partial_json.push_str(part);

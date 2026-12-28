@@ -85,6 +85,8 @@ pub(crate) struct ContextSpec {
     #[serde(default)]
     multimodal_tool_responses: Option<bool>,
     #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
     capabilities: Option<TargetCapabilities>,
     #[serde(default)]
     server_tools: Vec<ServerTool>,
@@ -590,6 +592,7 @@ impl ContextSpec {
             reasoning_summary => reasoning_summary,
             include_thoughts => include_thoughts,
             multimodal_tool_responses => multimodal_tool_responses,
+            stream => stream,
             capabilities => capabilities,
         }
         for st in self.server_tools {
@@ -620,7 +623,13 @@ impl ContextSpec {
                     "mixed_tool_rule does nothing without tool_permissions",
                 ))
             }
-            (None, None) => {}
+            (None, None) => {
+                if self.max_disclosure.is_some() {
+                    return Err(BindingError::request(
+                        "max_disclosure requires tool_permissions",
+                    ));
+                }
+            }
         }
         if let Some(profile) = self.context_profile {
             b = b.context_profile(match profile.as_str() {
