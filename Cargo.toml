@@ -2,7 +2,7 @@
 name = "ctx-ir"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.85"
 description = "Pure, zero-I/O multi-level Context Compiler IR (L0 -> IFC -> L1 -> L2 -> L3) with invertible wire envelope lens for LLM agents"
 repository = "https://github.com/100latent/ctx-ir"
 homepage = "https://github.com/100latent/ctx-ir"
