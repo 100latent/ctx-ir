@@ -321,6 +321,7 @@ defmodule CtxIrTest do
       CtxIr.append_reply(layout, reply, [
         {"c1", %{status: "shipped"}, label: nil, is_error: nil, sources: nil}
       ])
+
     assert second.body =~ "SIG" and second.body =~ "shipped"
     assert length(second.part_ids) == 4
 

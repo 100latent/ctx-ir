@@ -814,7 +814,7 @@ fn is_redacted_wire_value(val: &serde_json::Value) -> bool {
             "fact_id" | "metadata" | "standing_score_bp" | "statement" | "status"
         )
     });
-    if valid_fact_keys
+    valid_fact_keys
         && map
             .get("fact_id")
             .and_then(serde_json::Value::as_str)
@@ -832,10 +832,6 @@ fn is_redacted_wire_value(val: &serde_json::Value) -> bool {
         && map
             .get("standing_score_bp")
             .map_or(true, |v| v.is_null() || v.is_u64())
-    {
-        return true;
-    }
-    false
 }
 
 fn collect_known_wire_tools(wire_val: &serde_json::Value) -> BTreeSet<String> {

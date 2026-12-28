@@ -521,7 +521,9 @@ fn compaction_advice_reports_recommended_required_and_rejects_invalid_settings()
         ],
     }));
     let layout = compiled["layout"].as_str().unwrap();
-    let used = compiled["receipt"]["measured_wire_tokens"].as_u64().unwrap();
+    let used = compiled["receipt"]["measured_wire_tokens"]
+        .as_u64()
+        .unwrap();
     let usable = compiled["receipt"]["budget"]["usable_input_budget"]
         .as_u64()
         .unwrap();
