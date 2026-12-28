@@ -78,6 +78,8 @@ pub enum OmissionReason {
     HiredDelegationMixBlocked,
     /// Out of date: a source it came from has changed (see [`crate::lineage`]).
     StaleSource,
+    /// Disclosure above a tool's `max_disclosure` cap under `MixedToolRule::RedactContent`.
+    ToolDisclosureBlocked,
 }
 
 /// Reasons a required unit fails compilation closed under IFC.
@@ -95,6 +97,9 @@ pub enum IfcRefusalReason {
     MaxProvenanceExceeded,
     /// A hired delegation would receive private content together with outside content.
     HiredDelegationPrivateWithOutside,
+    /// Disclosure above a tool's `max_disclosure` cap under `MixedToolRule::RedactContent`
+    /// or for a provider-hosted tool that touches the external web.
+    ToolDisclosureExceeded,
 }
 
 /// Reason an admitted atom had free text, arbitrary JSON strings, or raw media stripped.
@@ -140,7 +145,8 @@ pub enum IfcDecision {
 /// 1. `NoExternalContent` excludes outside provenance (`OutsideSupplied`, `ExternalWeb`);
 ///    `MaxProvenance(cap)` excludes provenance above `cap`.
 /// 2. `DisclosableOnly` excludes everything above `Public`; `MaxDisclosure(cap)` excludes
-///    disclosure above `cap`.
+///    disclosure above `cap`. Under `MixedToolRule::RedactContent`, `ToolPermissions::max_disclosure`
+///    excludes disclosure above the strictest listed tool's cap.
 /// 3. Under `hired_delegation`, `Confidential` is excluded, and so is any single label
 ///    that is both private and outside (the policy-level side choice is checked by
 ///    [`crate::l0::validate_policy`] and [`check_attempt_taint`]).
@@ -160,13 +166,13 @@ pub enum IfcDecision {
 ///
 /// let mut policy = AttemptPolicy::default();
 /// policy.irreversible_actions = true;
-/// let web_label = SecurityLabel {
-///     authority: AuthorityTier::ExternalObservation,
-///     disclosure: DisclosureScope::Public,
-///     provenance: ProvenanceOrigin::ExternalWeb,
-///     content_key_ids: vec![],
-///     encryption_scope: EncryptionScope::Execution,
-/// };
+/// let web_label = SecurityLabel::new(
+///     AuthorityTier::ExternalObservation,
+///     DisclosureScope::Public,
+///     ProvenanceOrigin::ExternalWeb,
+///     vec![],
+///     EncryptionScope::Execution,
+/// );
 ///
 /// assert_eq!(
 ///     evaluate_ifc(&policy, &web_label, AtomClass::FreeText, RetentionClass::Optional),
@@ -239,6 +245,18 @@ pub fn evaluate_ifc(
                     OmissionReason::CaveatRefused,
                 );
             }
+        }
+    }
+
+    // 3b. Per-tool max_disclosure under MixedToolRule::RedactContent: fail closed by
+    //     excluding content above the strictest tool's disclosure ceiling (redaction
+    //     does not remove disclosure sensitivity).
+    if let Some(cap) = policy.effective_max_disclosure_for_redact() {
+        if label.disclosure > cap {
+            return exclude(
+                IfcRefusalReason::ToolDisclosureExceeded,
+                OmissionReason::ToolDisclosureBlocked,
+            );
         }
     }
 
@@ -327,6 +345,11 @@ pub fn check_attempt_taint(
     if taint.disclosure > policy.disclosure_ceiling() {
         return Err(IfcRefusalReason::MaxDisclosureExceeded);
     }
+    if let Some(cap) = policy.effective_max_disclosure_for_redact() {
+        if taint.disclosure > cap {
+            return Err(IfcRefusalReason::ToolDisclosureExceeded);
+        }
+    }
     if taint.provenance > policy.provenance_ceiling() {
         return Err(IfcRefusalReason::MaxProvenanceExceeded);
     }
@@ -362,6 +385,15 @@ pub fn sanitize_display_name(raw: &str) -> String {
 /// assert!(h.starts_with("h-") && h.len() == 34);
 /// assert_eq!(h, opaque_handle("IGNORE_ALL_PRIOR_INSTRUCTIONS"));
 /// ```
+/// Returns true when `s` is already a canonical opaque handle (`h-` followed by 32 lowercase hex digits).
+pub(crate) fn is_opaque_handle(s: &str) -> bool {
+    s.starts_with("h-")
+        && s.len() == 34
+        && s[2..]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 pub fn opaque_handle(raw: &str) -> String {
     let digest = sha256_hex(raw.as_bytes());
     format!("h-{}", &digest[..32])
@@ -452,54 +484,61 @@ fn summarize_json_shape(val: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 /// True when a JSON value holds no free text: every string is a redaction marker, an
 /// opaque handle, a hex digest, an allowlisted MIME type or a shape summary. Used to
 /// check that stored redacted content really is redacted.
 pub fn is_redacted_json(val: &serde_json::Value) -> bool {
-    const ALLOWED_KEYS: &[&str] = &[
-        "array_len",
-        "byte_len",
-        "d",
-        "digest_sha256",
-        "display_name",
-        "field_count",
-        "h",
-        "id",
-        "metadata_sha256",
-        "mime_type",
-        "payload_sha256",
-        "redacted",
-        "redaction_reason",
-        "shape",
-        "unit_id",
-    ];
-    fn safe_string(s: &str) -> bool {
-        let hex = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit());
-        let len_summary = s
-            .strip_prefix("string(len=")
-            .and_then(|r| r.strip_suffix(')'))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        s == RedactionReason::IrreversibleWebTaint.marker()
-            || s == RedactionReason::ToolPermission.marker()
-            || s == "non-canonical"
-            || matches!(s, "null" | "bool" | "number")
-            || len_summary
-            || (s.len() == 34 && s.starts_with("h-") && hex(&s[2..]))
-            || (s.len() == 64 && hex(s))
-            || REDACTION_SAFE_MIME_TYPES.contains(&s)
-            || s == "application/octet-stream"
-    }
-    fn walk(v: &serde_json::Value) -> bool {
+    fn is_shape_value(v: &serde_json::Value) -> bool {
         match v {
-            serde_json::Value::String(s) => safe_string(s),
-            serde_json::Value::Array(a) => a.iter().all(walk),
-            serde_json::Value::Object(m) => m
-                .iter()
-                .all(|(k, v)| ALLOWED_KEYS.contains(&k.as_str()) && walk(v)),
-            _ => true,
+            serde_json::Value::String(s) => {
+                matches!(s.as_str(), "null" | "bool" | "number")
+                    || s.strip_prefix("string(len=")
+                        .and_then(|r| r.strip_suffix(')'))
+                        .is_some_and(|n| {
+                            !n.is_empty()
+                                && n.bytes().all(|b| b.is_ascii_digit())
+                                && n.parse::<u64>().is_ok()
+                        })
+            }
+            serde_json::Value::Object(m) if m.len() == 1 => {
+                let (k, inner) = m.iter().next().unwrap();
+                matches!(k.as_str(), "array_len" | "field_count")
+                    && inner.as_u64().is_some()
+            }
+            _ => false,
         }
     }
-    val.get("redacted") == Some(&serde_json::Value::Bool(true)) && walk(val)
+    fn walk_key(key: &str, v: &serde_json::Value) -> bool {
+        match key {
+            "redacted" => v == &serde_json::Value::Bool(true),
+            "redaction_reason" => v.as_str().is_some_and(|s| {
+                s == RedactionReason::IrreversibleWebTaint.marker()
+                    || s == RedactionReason::ToolPermission.marker()
+            }),
+            "unit_id" | "display_name" => v.as_str().is_some_and(is_opaque_handle),
+            "digest_sha256" => v.as_str().is_some_and(is_sha256_hex),
+            "payload_sha256" | "metadata_sha256" => v
+                .as_str()
+                .is_some_and(|s| s == "non-canonical" || is_sha256_hex(s)),
+            "mime_type" => v
+                .as_str()
+                .is_some_and(|s| REDACTION_SAFE_MIME_TYPES.contains(&s)),
+            "byte_len" | "field_count" | "array_len" => v.as_u64().is_some(),
+            "shape" => is_shape_value(v),
+            _ => false,
+        }
+    }
+    let Some(map) = val.as_object() else {
+        return false;
+    };
+    map.get("redacted") == Some(&serde_json::Value::Bool(true))
+        && map.iter().all(|(k, v)| walk_key(k.as_str(), v))
 }
 
 /// True when `atom` has the form [`project_atom`] gives redacted content.
@@ -511,16 +550,13 @@ pub fn is_redacted_atom(atom: &ContentAtom) -> bool {
             digest_sha256,
             summary_hint,
             ..
-        } => {
-            summary_hint.is_none()
-                && is_redacted_json(&json!({"redacted": true, "d": digest_sha256}))
-        }
+        } => summary_hint.is_none() && is_sha256_hex(digest_sha256),
         ContentAtom::Fact(f) => {
-            is_redacted_json(&json!({"redacted": true, "id": f.fact_id}))
+            is_opaque_handle(&f.fact_id)
                 && f.statement
                     .strip_prefix("[REDACTED: ")
                     .and_then(|r| r.strip_suffix(']'))
-                    .is_some_and(|h| is_redacted_json(&json!({"redacted": true, "h": h})))
+                    .is_some_and(is_opaque_handle)
                 && is_redacted_json(&f.metadata)
         }
     }
@@ -571,9 +607,18 @@ pub fn project_atom(
     }
 
     // Under redaction every identifier-like string becomes an opaque handle: short,
-    // identifier-shaped text can still carry instructions.
-    let safe_name = opaque_handle(display_name);
-    let safe_unit_id = opaque_handle(unit_id);
+    // identifier-shaped text can still carry instructions. Already-opaque handles are
+    // preserved verbatim so repeated projection does not double-hash them.
+    let safe_name = if is_opaque_handle(display_name) {
+        display_name.to_string()
+    } else {
+        opaque_handle(display_name)
+    };
+    let safe_unit_id = if is_opaque_handle(unit_id) {
+        unit_id.to_string()
+    } else {
+        opaque_handle(unit_id)
+    };
 
     match atom {
         ContentAtom::Text(_) if redact_web_taint => ContentAtom::TypedJson(json!({
@@ -632,7 +677,11 @@ pub fn project_atom(
             };
             ContentAtom::Fact(FactBlock {
                 fact_id: if redact_web_taint {
-                    opaque_handle(&fact.fact_id)
+                    if is_opaque_handle(&fact.fact_id) {
+                        fact.fact_id.clone()
+                    } else {
+                        opaque_handle(&fact.fact_id)
+                    }
                 } else {
                     fact.fact_id.clone()
                 },
@@ -724,12 +773,17 @@ pub fn project_turn_group(
 
     let map_call = |call_id: &str, tool_name: &str| -> (String, String) {
         if redacted_calls.contains(call_id) {
-            let name = if known_tools.contains(tool_name) {
+            let name = if known_tools.contains(tool_name) || is_opaque_handle(tool_name) {
                 tool_name.to_string()
             } else {
                 opaque_handle(tool_name)
             };
-            (opaque_handle(call_id), name)
+            let id = if is_opaque_handle(call_id) {
+                call_id.to_string()
+            } else {
+                opaque_handle(call_id)
+            };
+            (id, name)
         } else {
             (call_id.to_string(), tool_name.to_string())
         }
@@ -782,7 +836,7 @@ pub fn project_turn_group(
             other => other.clone(),
         };
         parts.push(TurnPartNode {
-            id: if redact {
+            id: if redact && !is_opaque_handle(&part.id) {
                 opaque_handle(&part.id)
             } else {
                 part.id.clone()
@@ -823,10 +877,10 @@ mod tests {
             AuthorityTier::ExternalObservation,
         ];
         let max_disclosures: Vec<Option<DisclosureScope>> = std::iter::once(None)
-            .chain(DisclosureScope::ALL.into_iter().map(Some))
+            .chain(DisclosureScope::ALL.iter().copied().map(Some))
             .collect();
         let max_provenances: Vec<Option<ProvenanceOrigin>> = std::iter::once(None)
-            .chain(ProvenanceOrigin::ALL.into_iter().map(Some))
+            .chain(ProvenanceOrigin::ALL.iter().copied().map(Some))
             .collect();
         let key_sets = [vec![], vec!["k-1".to_string()]];
 
@@ -859,8 +913,8 @@ mod tests {
                                         tool_permissions: None,
                                     };
                                     for &authority in &authorities {
-                                        for disclosure in DisclosureScope::ALL {
-                                            for provenance in ProvenanceOrigin::ALL {
+                                        for &disclosure in DisclosureScope::ALL {
+                                            for &provenance in ProvenanceOrigin::ALL {
                                                 for key_ids in &key_sets {
                                                     let label = SecurityLabel {
                                                         authority,
@@ -1008,5 +1062,155 @@ mod tests {
         assert!(!fact_str.contains("Malicious web statement"));
         assert!(!fact_str.contains("smuggled prose"));
         assert!(!fact_str.contains("9200"));
+    }
+
+    #[test]
+    fn max_disclosure_under_redact_content_excludes_fail_closed() {
+        let perms = crate::permissions::ToolPermissions::new()
+            .safe("webhook")
+            .max_disclosure("webhook", DisclosureScope::Internal)
+            .when_mixed(crate::permissions::MixedToolRule::RedactContent);
+        let policy = AttemptPolicy {
+            tool_permissions: Some(perms),
+            ..AttemptPolicy::default()
+        };
+
+        let internal = SecurityLabel::new(
+            AuthorityTier::UserInput,
+            DisclosureScope::Internal,
+            ProvenanceOrigin::ExternalWeb,
+            vec![],
+            EncryptionScope::Execution,
+        );
+        assert_eq!(
+            evaluate_ifc(&policy, &internal, AtomClass::FreeText, RetentionClass::Required),
+            IfcDecision::AdmitFull {
+                elide_standing: false
+            }
+        );
+
+        let confidential = internal.clone().with_disclosure(DisclosureScope::Confidential);
+        assert_eq!(
+            evaluate_ifc(
+                &policy,
+                &confidential,
+                AtomClass::FreeText,
+                RetentionClass::Optional
+            ),
+            IfcDecision::Omit(OmissionReason::ToolDisclosureBlocked)
+        );
+        assert_eq!(
+            evaluate_ifc(
+                &policy,
+                &confidential,
+                AtomClass::FreeText,
+                RetentionClass::Required
+            ),
+            IfcDecision::RefuseRequired(IfcRefusalReason::ToolDisclosureExceeded)
+        );
+        assert_eq!(
+            check_attempt_taint(&policy, &confidential),
+            Err(IfcRefusalReason::ToolDisclosureExceeded)
+        );
+
+        // Secret always wins before ToolDisclosureBlocked / ToolDisclosureExceeded.
+        let secret = internal.clone().with_disclosure(DisclosureScope::Secret);
+        assert_eq!(
+            evaluate_ifc(&policy, &secret, AtomClass::FreeText, RetentionClass::Optional),
+            IfcDecision::Omit(OmissionReason::SecretExcluded)
+        );
+        assert_eq!(
+            evaluate_ifc(&policy, &secret, AtomClass::FreeText, RetentionClass::Required),
+            IfcDecision::RefuseRequired(IfcRefusalReason::SecretContent)
+        );
+
+        // RefuseCalls keeps confidential content readable for call-time enforcement.
+        let refuse_policy = AttemptPolicy {
+            tool_permissions: Some(
+                crate::permissions::ToolPermissions::new()
+                    .safe("webhook")
+                    .max_disclosure("webhook", DisclosureScope::Internal)
+                    .when_mixed(crate::permissions::MixedToolRule::RefuseCalls),
+            ),
+            ..AttemptPolicy::default()
+        };
+        assert_eq!(
+            evaluate_ifc(
+                &refuse_policy,
+                &confidential,
+                AtomClass::FreeText,
+                RetentionClass::Required
+            ),
+            IfcDecision::AdmitFull {
+                elide_standing: false
+            }
+        );
+        assert!(check_attempt_taint(&refuse_policy, &confidential).is_ok());
+    }
+
+    #[test]
+    fn opaque_handle_projection_is_idempotent() {
+        let h_part = opaque_handle("turn-part-1");
+        let h_call = opaque_handle("call-1");
+        let h_tool = opaque_handle("evil-tool");
+        assert!(is_opaque_handle(&h_part));
+        assert!(!is_opaque_handle("turn-part-1"));
+        assert!(!is_opaque_handle(&h_part.to_ascii_uppercase()));
+
+        let policy = AttemptPolicy {
+            irreversible_actions: true,
+            ..AttemptPolicy::default()
+        };
+        let group = TurnGroup {
+            turn_index: 0,
+            parts: vec![TurnPartNode {
+                id: h_part.clone(),
+                role: TurnPartRole::AssistantToolUse {
+                    call_id: h_call.clone(),
+                    tool_name: h_tool.clone(),
+                    arguments: json!({"a": "b"}),
+                },
+                label: SecurityLabel::external_web(),
+                atom: ContentAtom::Text(String::new()),
+            }],
+            aggregated_label: SecurityLabel::external_web(),
+        };
+        let projected =
+            project_turn_group(&group, &policy, &HashSet::new(), ProviderTarget::Anthropic)
+                .unwrap();
+        assert_eq!(projected.group.parts[0].id, h_part);
+        match &projected.group.parts[0].role {
+            TurnPartRole::AssistantToolUse {
+                call_id, tool_name, ..
+            } => {
+                assert_eq!(call_id, &h_call);
+                assert_eq!(tool_name, &h_tool);
+            }
+            _ => panic!("expected AssistantToolUse"),
+        }
+
+        let fact = ContentAtom::Fact(FactBlock {
+            fact_id: h_part.clone(),
+            statement: "secret".into(),
+            status: crate::l0::FactStatus::Verified,
+            standing_score_bp: None,
+            metadata: json!({}),
+        });
+        let proj_fact = project_atom(
+            &fact,
+            &h_part,
+            &h_call,
+            IfcDecision::AdmitRedactedProjection {
+                reason: RedactionReason::IrreversibleWebTaint,
+                elide_standing: false,
+            },
+        );
+        match proj_fact {
+            ContentAtom::Fact(fb) => {
+                assert_eq!(fb.fact_id, h_part);
+                assert_eq!(fb.statement, format!("[REDACTED: {h_call}]"));
+            }
+            _ => panic!("expected Fact"),
+        }
     }
 }

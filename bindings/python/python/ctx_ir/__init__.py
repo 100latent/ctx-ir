@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CacheExplanation",
+    "CompactionSettings",
     "Compiled",
     "Content",
     "ContextBuilder",
@@ -469,9 +470,23 @@ class ContextBuilder(Turn):
             fields["strict"] = True
         return self._unit("tool", **fields)
 
-    def memory(self, id: str, content: Content, priority: Priority = "P2Normal") -> Self:
+    def memory(
+        self,
+        id: str,
+        content: Content,
+        priority: Priority = "P2Normal",
+        *,
+        label: Label | None = None,
+    ) -> Self:
         """Memory your application wrote. Dropped by priority when the budget is tight."""
-        return self._unit("memory", id=id, content=_content(content), priority=priority)
+        fields: dict[str, Any] = {
+            "id": id,
+            "content": _content(content),
+            "priority": priority,
+        }
+        if label is not None:
+            fields["label"] = label
+        return self._unit("memory", **fields)
 
     def retrieved(
         self,
@@ -479,16 +494,20 @@ class ContextBuilder(Turn):
         content: Content,
         provenance: Provenance,
         priority: Priority = "P2Normal",
+        *,
+        label: Label | None = None,
     ) -> Self:
         """Search results, pages or documents. Use ``"ExternalWeb"`` for anything from the
         web."""
-        return self._unit(
-            "retrieved",
-            id=id,
-            content=_content(content),
-            provenance=provenance,
-            priority=priority,
-        )
+        fields: dict[str, Any] = {
+            "id": id,
+            "content": _content(content),
+            "provenance": provenance,
+            "priority": priority,
+        }
+        if label is not None:
+            fields["label"] = label
+        return self._unit("retrieved", **fields)
 
     def compile(self, *, token_scale: int | None = None) -> Compiled:
         """Compiles the request. ``token_scale`` corrects the token estimate, in
@@ -569,14 +588,31 @@ class Reply:
     @classmethod
     def _from(cls, result: dict[str, Any]) -> Reply:
         usage = result.get("usage")
-        calls = [ToolCall(**call) for call in result["tool_calls"]]
+        calls = [
+            ToolCall(
+                call_id=call["call_id"],
+                tool_name=call["tool_name"],
+                arguments=call["arguments"],
+            )
+            for call in result["tool_calls"]
+        ]
         return cls(
             text=result["text"],
             reasoning=result["reasoning"],
             tool_calls=calls,
             stop_reason=result["stop_reason"],
             other_stop_reason=result["other_stop_reason"],
-            usage=Usage(**usage) if usage else None,
+            usage=(
+                Usage(
+                    input_tokens=usage["input_tokens"],
+                    cached_input_tokens=usage["cached_input_tokens"],
+                    cache_write_tokens=usage["cache_write_tokens"],
+                    output_tokens=usage["output_tokens"],
+                    reasoning_tokens=usage["reasoning_tokens"],
+                )
+                if usage
+                else None
+            ),
             discarded_tool_calls=result["discarded_tool_calls"],
             label=result["label"],
             id=result["id"],
@@ -589,10 +625,13 @@ class Reply:
 
 @dataclass(frozen=True)
 class StreamDelta:
-    """Text to show while a reply is still arriving."""
+    """Text or tool-call progress to show while a reply is still arriving."""
 
-    kind: Literal["text", "reasoning"]
-    text: str
+    kind: Literal["text", "reasoning", "tool_call_start", "tool_call_arguments"]
+    text: str = ""
+    id: str | None = None
+    name: str | None = None
+    arguments_delta: str | None = None
 
 
 class ReplyStream:
@@ -610,7 +649,7 @@ class ReplyStream:
         self._read = 0
 
     def push(self, data: bytes) -> list[StreamDelta]:
-        """Takes the next bytes and returns the text they completed."""
+        """Takes the next bytes and returns the text and tool-call deltas they completed."""
         self._received += data
         # Only whole lines are sure to be whole characters.
         end = self._received.rfind(b"\n") + 1
@@ -636,7 +675,30 @@ class ReplyStream:
                     break
                 idx = pos + 1
             self._read += idx
-        return [StreamDelta(**delta) for delta in result["deltas"]]
+        out: list[StreamDelta] = []
+        for delta in result.get("deltas") or ():
+            kind = delta.get("kind")
+            if kind in ("text", "reasoning"):
+                out.append(StreamDelta(kind=kind, text=delta["text"]))
+        for tool_delta in result.get("tool_deltas") or ():
+            kind = tool_delta.get("kind")
+            if kind == "tool_call_start":
+                out.append(
+                    StreamDelta(
+                        kind="tool_call_start",
+                        id=tool_delta.get("id"),
+                        name=tool_delta.get("name"),
+                    )
+                )
+            elif kind == "tool_call_arguments":
+                out.append(
+                    StreamDelta(
+                        kind="tool_call_arguments",
+                        id=tool_delta.get("id"),
+                        arguments_delta=tool_delta.get("arguments_delta"),
+                    )
+                )
+        return out
 
     def push_event(self, event: Mapping[str, Any]) -> list[StreamDelta]:
         """Takes one event that a client library has already decoded."""
@@ -765,13 +827,15 @@ class Layout:
         return self._next("lower")
 
     def compaction_advice(
-        self, settings: Mapping[str, Any], incoming_tokens: int
+        self,
+        settings: CompactionSettings | Mapping[str, Any] | None = None,
+        incoming_tokens: int = 0,
     ) -> dict[str, Any]:
         """Reports whether and how far to compact before appending ``incoming_tokens``."""
         result: dict[str, Any] = _call(
             "compaction_advice",
             layout=self._json,
-            settings=dict(settings),
+            settings=dict(settings) if settings is not None else {},
             incoming_tokens=incoming_tokens,
         )
         return result
@@ -798,6 +862,32 @@ class Layout:
             extra_caveats=list(extra_caveats),
         )
         return result
+
+    def fork_and_compile(
+        self,
+        child_execution_id: str,
+        *,
+        allow_narrowed_tools: bool = False,
+        allowed_tool_names: Sequence[str] = (),
+        force_irreversible_actions: bool = False,
+        force_blind_evaluation: bool = False,
+        extra_caveats: Sequence[str | Mapping[str, Any]] = (),
+        turn: Turn | None = None,
+        deltas: Sequence[Delta] = (),
+    ) -> Compiled:
+        """Forks a privilege-attenuated child session, optionally appends ``turn``/``deltas``,
+        and compiles it while preserving this layout's ``token_scale`` and ``disclosure``."""
+        return self._next(
+            "fork_and_compile",
+            child_execution_id=child_execution_id,
+            allow_narrowed_tools=allow_narrowed_tools,
+            allowed_tool_names=list(allowed_tool_names),
+            force_irreversible_actions=force_irreversible_actions,
+            force_blind_evaluation=force_blind_evaluation,
+            extra_caveats=list(extra_caveats),
+            ops=_ops(turn),
+            deltas=_deltas(deltas),
+        )
 
     def tighten_policy(self, policy: Mapping[str, Any]) -> Compiled:
         """Monotonically tightens this layout's ``AttemptPolicy`` and re-renders."""
@@ -900,6 +990,7 @@ class Compiled:
 
     @classmethod
     def _from(cls, result: dict[str, Any]) -> Compiled:
+        stale_data = result["stale"]
         return cls(
             body=result["body"].encode("utf-8"),
             digest=result["digest"],
@@ -909,8 +1000,22 @@ class Compiled:
             receipt=result["receipt"],
             omitted_deltas=result["omitted_deltas"],
             part_ids=result["part_ids"],
-            stale=Stale(**result["stale"]),
+            stale=Stale(
+                dropped=stale_data["dropped"],
+                flagged=stale_data["flagged"],
+                current_again=stale_data["current_again"],
+            ),
         )
+
+
+class CompactionSettings(TypedDict, total=False):
+    """Thresholds for :meth:`Layout.compaction_advice`. Omitted fields use Rust defaults."""
+
+    trigger_bp: int
+    target_bp: int
+    keep_recent_turns: int
+    summary_tokens: int
+    min_saving_bp: int
 
 
 class CacheExplanation(TypedDict):

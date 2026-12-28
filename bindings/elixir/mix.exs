@@ -48,7 +48,7 @@ defmodule CtxIr.MixProject do
   def project do
     [
       app: :ctx_ir,
-      version: "0.2.0",
+      version: "0.3.0",
       # The first release with the JSON module.
       elixir: "~> 1.18",
       compilers: [:ctx_ir_nif] ++ Mix.compilers(),

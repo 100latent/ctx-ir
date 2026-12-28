@@ -9,7 +9,7 @@
     <!-- Members whose name says it all have no comment. -->
     <NoWarn>$(NoWarn);CS1591</NoWarn>
     <PackageId>CtxIr</PackageId>
-    <Version>0.2.0</Version>
+    <Version>0.3.0</Version>
     <Authors>ctx-ir contributors</Authors>
     <Description>Context compiler for LLM agents: labelled inputs in, a budgeted, cache-stable provider request out</Description>
     <PackageLicenseExpression>MIT OR Apache-2.0</PackageLicenseExpression>

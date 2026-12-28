@@ -352,7 +352,16 @@ defmodule CtxIrTest do
           {deltas, stream}
         end)
 
-      assert deltas == [reasoning: "Hm.", text: "Let me ", text: "look 📦"]
+      expected_args_id = if size == byte_size(data), do: "c1", else: ""
+
+      assert deltas == [
+               {:reasoning, "Hm."},
+               {:text, "Let me "},
+               {:text, "look 📦"},
+               {:tool_call_start, "c1", "lookup"},
+               {:tool_call_arguments, expected_args_id, ~s({"id": "7", "n": 9007199254740993})}
+             ]
+
       assert {:ok, ^whole} = CtxIr.finish_stream(stream)
     end
 
@@ -382,8 +391,52 @@ defmodule CtxIrTest do
         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, "\"}}\n">>
 
     assert {:ok, [], stream} = CtxIr.push(stream, first <> second)
-    assert {:ok, [{:text, text}], _stream} = CtxIr.push(stream, "\n")
+    assert {:ok, [{:text, text}], stream} = CtxIr.push(stream, "\n")
     assert text =~ "\uFFFD"
+
+    clean =
+      ~s(data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"clean-after-invalid"}}\n\n)
+
+    assert {:ok, [{:text, "clean-after-invalid"}], _stream} = CtxIr.push(stream, clean)
+  end
+
+  test "invalid UTF-8 in push/2 does not corrupt a subsequent SSE event in the same chunk" do
+    layout = compile!(agent()).layout
+    {:ok, stream} = CtxIr.stream_reply(layout)
+
+    bad_comment = <<": ", 0xFF, 0xFE, "\n\n">>
+
+    first =
+      ~s(data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}\n\n)
+
+    bad_event =
+      <<"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"",
+        0xFF, 0x80, "\"}}\n\n">>
+
+    trailing =
+      ~s(data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"intact-tail"}}\n)
+
+    assert {:ok, [{:text, "ok"}, {:text, bad_text}], stream} =
+             CtxIr.push(stream, bad_comment <> first <> bad_event <> trailing)
+
+    assert bad_text =~ "\uFFFD"
+    assert {:ok, [{:text, "intact-tail"}], _stream} = CtxIr.push(stream, "\n")
+  end
+
+  test "push/2 decodes tool_call_start and tool_call_arguments deltas" do
+    layout = compile!(agent()).layout
+    {:ok, stream} = CtxIr.stream_reply(layout)
+
+    start_event =
+      ~s(data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"lookup","input":{}}}\n\n)
+
+    args_event =
+      ~s(data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"id\\":\\"7\\"}"}}\n\n)
+
+    assert {:ok, [{:tool_call_start, "tu_1", "lookup"}], stream} = CtxIr.push(stream, start_event)
+
+    assert {:ok, [{:tool_call_arguments, "", ~s({"id":"7"})}], _stream} =
+             CtxIr.push(stream, args_event)
   end
 
   test "content from a changed source is dropped or flagged" do
@@ -486,14 +539,19 @@ defmodule CtxIrTest do
         deltas: [{"alice-delta", "ALICE_SECRET", alice_label}]
       )
 
-    {:ok, %{"layout" => after_key, "report" => %{"removed_deltas" => ["alice-delta"]}}} =
-      CtxIr.erase(with_secrets.layout, key_ids: ["k-alice"])
+    assert {:ok, %{"layout" => after_key, "report" => %{"removed_deltas" => ["alice-delta"]}}} =
+             CtxIr.erase(with_secrets.layout, key_ids: ["k-alice"])
+
+    refute after_key =~ "ALICE_SECRET"
+    refute after_key =~ "k-alice"
 
     {:ok, lowered_key} = CtxIr.lower(after_key)
     refute lowered_key.body =~ "ALICE_SECRET"
 
-    {:ok, %{"layout" => after_subj, "report" => %{"tombstoned_parts" => [_ | _]}}} =
-      CtxIr.erase(after_key, subjects: ["bob"])
+    assert {:ok, %{"layout" => after_subj, "report" => %{"tombstoned_parts" => [_ | _]}}} =
+             CtxIr.erase(after_key, subjects: ["bob"])
+
+    refute after_subj =~ "BOB_SECRET"
 
     {:ok, lowered_subj} = CtxIr.lower(after_subj)
     refute lowered_subj.body =~ "BOB_SECRET"
@@ -519,5 +577,130 @@ defmodule CtxIrTest do
       |> compile!()
 
     assert resp.body =~ "hi"
+  end
+
+  test "erase/2 removes erased plaintext, key IDs, and subjects from the returned layout string" do
+    compiled =
+      CtxIr.new(:anthropic, "claude-sonnet-5-5")
+      |> CtxIr.system("sys", "Be concise.")
+      |> CtxIr.user("start")
+      |> compile!()
+
+    key_label = %{
+      authority: "MemoryItem",
+      provenance: "TrustedDeterministic",
+      content_key_ids: ["key-erase-unique-99"],
+      encryption_scope: %{"Subjects" => ["subj-erase-unique-42"]}
+    }
+
+    {:ok, with_secret} =
+      CtxIr.append(
+        compiled.layout,
+        CtxIr.turn() |> CtxIr.user("SUBJ_PLAINTEXT_TOKEN", label: key_label)
+      )
+
+    assert with_secret.layout =~ "SUBJ_PLAINTEXT_TOKEN"
+    assert with_secret.layout =~ "key-erase-unique-99"
+    assert with_secret.layout =~ "subj-erase-unique-42"
+
+    {:ok, %{"layout" => after_erase}} =
+      CtxIr.erase(with_secret.layout,
+        key_ids: ["key-erase-unique-99"],
+        subjects: ["subj-erase-unique-42"]
+      )
+
+    refute after_erase =~ "SUBJ_PLAINTEXT_TOKEN"
+    refute after_erase =~ "key-erase-unique-99"
+    refute after_erase =~ "subj-erase-unique-42"
+  end
+
+  test "fork_subagent converts atom extra_caveats and preserves string/map caveats" do
+    compiled =
+      CtxIr.new(:anthropic, "claude-sonnet-5-5")
+      |> CtxIr.system("sys", "Be concise.")
+      |> CtxIr.user("hello")
+      |> compile!()
+
+    {:ok, child} =
+      CtxIr.fork_subagent(compiled.layout, "child-atoms",
+        extra_caveats: [
+          :no_external_content,
+          :disclosable_only,
+          "NoExternalContent",
+          %{"MaxDisclosure" => "Internal"}
+        ]
+      )
+
+    assert child["execution_id"] == "child-atoms"
+    caveats = child["policy"]["disclosure_caveats"]
+    assert "NoExternalContent" in caveats
+    assert "DisclosableOnly" in caveats
+    assert %{"MaxDisclosure" => "Internal"} in caveats
+  end
+
+  test "ContextSpec forwards reasoning, thought, multimodal tool, and capabilities settings" do
+    resp =
+      CtxIr.new(:openai_responses, "gpt-6.2-sol",
+        include_encrypted_reasoning: true,
+        reasoning_summary: :concise
+      )
+      |> CtxIr.system("sys", "Be concise.")
+      |> CtxIr.user("Think briefly.")
+      |> compile!()
+
+    resp_body = JSON.decode!(resp.body)
+    assert "reasoning.encrypted_content" in resp_body["include"]
+    assert resp_body["reasoning"]["summary"] == "concise"
+
+    png = Image.from_binary(@png_1x1, "image/png")
+
+    gem =
+      CtxIr.new(:gemini, "gemini-4-neon",
+        include_thoughts: true,
+        multimodal_tool_responses: true
+      )
+      |> CtxIr.system("sys", "Describe the tool image.")
+      |> CtxIr.tool("snap", "Capture an image.", %{type: "object", properties: %{}})
+      |> CtxIr.user("Take a snapshot.")
+      |> CtxIr.tool_call("call_1", "snap", %{})
+      |> CtxIr.tool_result("call_1", "snap", png)
+      |> compile!()
+
+    gem_body = JSON.decode!(gem.body)
+    assert gem_body["generationConfig"]["thinkingConfig"]["includeThoughts"] == true
+
+    fn_resp =
+      gem_body["contents"]
+      |> Enum.flat_map(& &1["parts"])
+      |> Enum.find_value(& &1["functionResponse"])
+
+    assert [%{"inlineData" => %{"mimeType" => "image/png"}}] = fn_resp["parts"]
+
+    capped =
+      CtxIr.new(:anthropic, "claude-sonnet-5-5",
+        capabilities: %{
+          provider: "Anthropic",
+          max_cache_breakpoints: 2,
+          reserved_tail_breakpoints: 1,
+          cache_lookback_blocks: 20,
+          min_cacheable_tokens: 512,
+          cache_key_param: false,
+          replays_reasoning: true,
+          thinking: "Adaptive",
+          effort_levels: ["Low", "Medium", "High"],
+          can_disable_reasoning: false,
+          use_max_tokens_field: false,
+          omit_false_tool_strict: true,
+          omit_model_field: true,
+          anthropic_version_body: "bedrock-2023-05-31"
+        }
+      )
+      |> CtxIr.system("sys", "Be concise.")
+      |> CtxIr.user("Hello")
+      |> compile!()
+
+    capped_body = JSON.decode!(capped.body)
+    assert capped_body["anthropic_version"] == "bedrock-2023-05-31"
+    refute Map.has_key?(capped_body, "model")
   end
 end

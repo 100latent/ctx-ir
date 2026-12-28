@@ -172,11 +172,11 @@ fn stream_emits_tool_call_deltas_across_providers() {
         .unwrap();
     assert!(matches!(
         d1.as_slice(),
-        [StreamDelta::ToolCallStart { id, name }] if id == "tu_1" && name == "lookup"
+        [StreamDelta::ToolCallStart { id, name, .. }] if id == "tu_1" && name == "lookup"
     ));
     assert!(matches!(
         d2.as_slice(),
-        [StreamDelta::ToolCallArguments { id, arguments_delta }] if id == "tu_1" && arguments_delta == "{\"id\":7}"
+        [StreamDelta::ToolCallArguments { id, arguments_delta, .. }] if id == "tu_1" && arguments_delta == "{\"id\":7}"
     ));
 
     // OpenAI Chat
@@ -236,10 +236,10 @@ fn stream_emits_tool_call_deltas_across_providers() {
         }))
         .unwrap();
     assert!(
-        matches!(rd1.as_slice(), [StreamDelta::ToolCallStart { id, name }] if id == "fc_1" && name == "lookup")
+        matches!(rd1.as_slice(), [StreamDelta::ToolCallStart { id, name, .. }] if id == "fc_1" && name == "lookup")
     );
     assert!(
-        matches!(rd2.as_slice(), [StreamDelta::ToolCallArguments { id, arguments_delta }] if id == "fc_1" && arguments_delta == "{\"x\":2}")
+        matches!(rd2.as_slice(), [StreamDelta::ToolCallArguments { id, arguments_delta, .. }] if id == "fc_1" && arguments_delta == "{\"x\":2}")
     );
 
     // Gemini
@@ -264,7 +264,7 @@ fn stream_emits_tool_call_deltas_across_providers() {
         }))
         .unwrap();
     assert!(gd.iter().any(
-        |d| matches!(d, StreamDelta::ToolCallStart { id, name } if id == "g1" && name == "lookup")
+        |d| matches!(d, StreamDelta::ToolCallStart { id, name, .. } if id == "g1" && name == "lookup")
     ));
     assert!(gd
         .iter()

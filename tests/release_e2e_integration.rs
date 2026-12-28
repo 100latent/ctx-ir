@@ -678,21 +678,17 @@ fn e2e_live_erasure_on_tool_exchange_pairs_all_four_providers() {
                 ),
                 ctx_ir::l0::TurnPartNode::new(
                     "sens-call",
-                    TurnPartRole::AssistantToolUse {
-                        call_id: "call_sens_1".to_string(),
-                        tool_name: "fetch_doc".to_string(),
-                        arguments: json!({"secret_arg": "SENSITIVE_DOC_ARG_42"}),
-                    },
+                    TurnPartRole::assistant_tool_use(
+                        "call_sens_1",
+                        "fetch_doc",
+                        json!({"secret_arg": "SENSITIVE_DOC_ARG_42"}),
+                    ),
                     sens_call_label.clone(),
                     ContentAtom::Text(String::new()),
                 ),
                 ctx_ir::l0::TurnPartNode::new(
                     "sens-res",
-                    TurnPartRole::ToolResult {
-                        call_id: "call_sens_1".to_string(),
-                        tool_name: "fetch_doc".to_string(),
-                        is_error: false,
-                    },
+                    TurnPartRole::tool_result("call_sens_1", "fetch_doc", false),
                     sens_res_label.clone(),
                     pdf_atom,
                 ),

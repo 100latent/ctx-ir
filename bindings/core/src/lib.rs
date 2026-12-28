@@ -188,6 +188,8 @@ enum Request {
         input: Box<Value>,
         #[serde(default)]
         token_scale: Option<u32>,
+        #[serde(default)]
+        disclosure: Option<DisclosureScope>,
     },
     /// Add turns, then state deltas, to a layout.
     Append {
@@ -300,6 +302,26 @@ enum Request {
         #[serde(default)]
         extra_caveats: Vec<Value>,
     },
+    /// Fork a privilege-attenuated child session, optionally append history/deltas, and
+    /// compile it while preserving the parent's `token_scale` and `disclosure`.
+    ForkAndCompile {
+        layout: String,
+        child_execution_id: String,
+        #[serde(default)]
+        allow_narrowed_tools: bool,
+        #[serde(default)]
+        allowed_tool_names: Vec<String>,
+        #[serde(default)]
+        force_irreversible_actions: bool,
+        #[serde(default)]
+        force_blind_evaluation: bool,
+        #[serde(default)]
+        extra_caveats: Vec<Value>,
+        #[serde(default)]
+        ops: Vec<HistoryOp>,
+        #[serde(default)]
+        deltas: Vec<DeltaSpec>,
+    },
     /// Monotonically tighten a layout's `AttemptPolicy` and re-render.
     TightenPolicy {
         layout: String,
@@ -339,10 +361,25 @@ enum Request {
     },
 }
 
+/// Outer version of [`StoredLayoutJson`].
+const WRAPPER_VERSION: u32 = 1;
+
+fn default_wrapper_version() -> u32 {
+    WRAPPER_VERSION
+}
+
+#[derive(Deserialize)]
+struct StoredLayoutVersionHeader {
+    #[serde(default = "default_wrapper_version")]
+    version: u32,
+}
+
 /// The JSON form of [`Stored`].
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredLayoutJson {
+    #[serde(default = "default_wrapper_version")]
+    version: u32,
     /// Written and read by [`ctx_ir::stored`], which versions it.
     saved: Box<RawValue>,
     token_scale: Option<u32>,
@@ -351,8 +388,29 @@ struct StoredLayoutJson {
     last_request: Option<CacheFingerprint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rendered_layout: Option<Box<RawValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rendered_visible_floor: Option<SecurityLabel>,
     #[serde(default)]
     changed_since_request: bool,
+}
+
+fn binding_hmac_input(alg: &str, version: u32, kid: Option<&str>, payload: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + alg.len() + 48);
+    out.extend_from_slice(b"ctx-ir-binding-hmac-v2\0");
+    out.extend_from_slice(&(alg.len() as u64).to_be_bytes());
+    out.extend_from_slice(alg.as_bytes());
+    out.extend_from_slice(&version.to_be_bytes());
+    match kid {
+        Some(k) => {
+            out.push(1);
+            out.extend_from_slice(&(k.len() as u64).to_be_bytes());
+            out.extend_from_slice(k.as_bytes());
+        }
+        None => out.push(0),
+    }
+    out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    out.extend_from_slice(payload.as_bytes());
+    out
 }
 
 /// A session with the caller's settings that later calls need and `L2Layout` does not hold.
@@ -368,6 +426,16 @@ struct Stored {
 impl Stored {
     fn parse(text: &str) -> Result<Self, BindingError> {
         let state = |e: &dyn fmt::Display| BindingError::new("state", e);
+        // Check outer wrapper version BEFORE strict `deny_unknown_fields` deserialization
+        // so future wrapper versions report a clear unsupported-version error.
+        let header: StoredLayoutVersionHeader =
+            serde_json::from_str(text).map_err(|e| state(&format!("not a ctx-ir layout: {e}")))?;
+        if header.version != WRAPPER_VERSION {
+            return Err(state(&format!(
+                "unsupported layout wrapper version {} (this release reads {WRAPPER_VERSION})",
+                header.version
+            )));
+        }
         let json: StoredLayoutJson =
             serde_json::from_str(text).map_err(|e| state(&format!("not a ctx-ir layout: {e}")))?;
         let layout = stored::from_json(json.saved.get()).map_err(|e| state(&e))?;
@@ -375,6 +443,7 @@ impl Stored {
         let mut snap = stored::SessionSnapshot::new(layout);
         snap.last_request = json.last_request.clone();
         snap.changed_since_request = json.changed_since_request;
+        snap.rendered_visible_floor = json.rendered_visible_floor;
         if let Some(rendered) = json.rendered_layout {
             snap.rendered_layout = Some(stored::from_json(rendered.get()).map_err(|e| state(&e))?);
         }
@@ -398,11 +467,13 @@ impl Stored {
             None => None,
         };
         to_json(&StoredLayoutJson {
+            version: WRAPPER_VERSION,
             saved: RawValue::from_string(saved).map_err(|e| state(&e))?,
             token_scale: self.token_scale,
             disclosure: self.disclosure,
             last_request: self.last_request.clone(),
             rendered_layout,
+            rendered_visible_floor: snap.rendered_visible_floor,
             changed_since_request: snap.changed_since_request,
         })
     }
@@ -572,7 +643,11 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
                 step,
             )
         }
-        Request::CompileL0 { input, token_scale } => {
+        Request::CompileL0 {
+            input,
+            token_scale,
+            disclosure,
+        } => {
             let input: ctx_ir::l0::L0ContextInput =
                 serde_json::from_value(*input).map_err(BindingError::request)?;
             let oracle = oracle(&input.target_model, token_scale)?;
@@ -589,7 +664,7 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             let stored = Stored {
                 session,
                 token_scale,
-                disclosure: None,
+                disclosure,
                 last_request: Some(receipt.cache.clone()),
             };
             stored.compiled(
@@ -609,8 +684,25 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
                 return Err(BindingError::request("nothing to append"));
             }
             let mut stored = Stored::parse(&layout)?;
+            let first_index = stored.session.next_turn().build().turn_index;
+            let (turns, sources) = spec::turns(ops, first_index, stored.disclosure)?;
+            if turns.is_empty() && deltas.is_empty() {
+                return Err(BindingError::request("nothing to append"));
+            }
             let mut step = Step::default();
-            stored.append(ops, deltas, Lineage::new(), &mut step)?;
+            for turn in turns {
+                stored.append_turn(turn, &mut step)?;
+            }
+            if !deltas.is_empty() {
+                let deltas = deltas
+                    .into_iter()
+                    .map(DeltaSpec::into_input)
+                    .collect::<Result<Vec<_>, _>>()?;
+                step.omitted_deltas = stored.session.append(None, deltas)?.omitted_deltas;
+            }
+            if !sources.is_empty() {
+                step.stale = stored.session.refresh_sources(&sources)?;
+            }
             stored.render(step)
         }
         Request::Compact {
@@ -663,12 +755,13 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
                             text,
                         });
                     }
-                    StreamDelta::ToolCallStart { id, name } => {
+                    StreamDelta::ToolCallStart { id, name, .. } => {
                         tool_deltas.push(ToolDeltaJson::ToolCallStart { id, name });
                     }
                     StreamDelta::ToolCallArguments {
                         id,
                         arguments_delta,
+                        ..
                     } => {
                         tool_deltas.push(ToolDeltaJson::ToolCallArguments {
                             id,
@@ -695,8 +788,13 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
         } => {
             let mut stored = Stored::parse(&layout)?;
             let mut step = Step::default();
-            let (turn, lineage) =
-                reply::into_turn(&reply, stored.session.layout(), outputs, derived_from)?;
+            let (turn, lineage) = reply::into_turn(
+                &reply,
+                stored.session.layout(),
+                outputs,
+                derived_from,
+                stored.disclosure,
+            )?;
             stored.append_turn(turn, &mut step)?;
             stored.append(ops, deltas, lineage, &mut step)?;
             stored.render(step)
@@ -773,19 +871,80 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             extra_caveats,
         } => {
             let stored = Stored::parse(&layout)?;
-            let mut spec = SubagentForkSpec::new(child_execution_id);
-            spec.allow_narrowed_tools = allow_narrowed_tools;
-            spec.allowed_tool_names = allowed_tool_names;
-            spec.force_irreversible_actions = force_irreversible_actions;
-            spec.force_blind_evaluation = force_blind_evaluation;
-            spec.extra_caveats = extra_caveats
-                .into_iter()
-                .map(|v| {
-                    serde_json::from_value::<ctx_ir::l0::Caveat>(v).map_err(BindingError::request)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let spec = build_fork_spec(
+                child_execution_id,
+                allow_narrowed_tools,
+                allowed_tool_names,
+                force_irreversible_actions,
+                force_blind_evaluation,
+                extra_caveats,
+            )?;
             let child = stored.session.fork(&spec)?;
             to_json(&child)
+        }
+        Request::ForkAndCompile {
+            layout,
+            child_execution_id,
+            allow_narrowed_tools,
+            allowed_tool_names,
+            force_irreversible_actions,
+            force_blind_evaluation,
+            extra_caveats,
+            ops,
+            deltas,
+        } => {
+            let parent = Stored::parse(&layout)?;
+            let spec = build_fork_spec(
+                child_execution_id,
+                allow_narrowed_tools,
+                allowed_tool_names,
+                force_irreversible_actions,
+                force_blind_evaluation,
+                extra_caveats,
+            )?;
+            let mut child_input = parent.session.fork(&spec)?;
+            if !ops.is_empty() {
+                let first_index = child_input
+                    .history
+                    .iter()
+                    .map(|t| t.turn_index + 1)
+                    .max()
+                    .unwrap_or(0);
+                let (turns, sources) = spec::turns(ops, first_index, parent.disclosure)?;
+                child_input.history.extend(turns);
+                if !sources.is_empty() {
+                    child_input.lineage = child_input.lineage.merge(sources);
+                }
+            }
+            let child_oracle = oracle(&child_input.target_model, parent.token_scale)?;
+            let (child_session, artifact, receipt) = Session::start(&child_input, child_oracle)?;
+            let mut step = Step {
+                part_ids: child_input
+                    .history
+                    .iter()
+                    .flat_map(|t| t.parts.iter().map(|p| p.id.clone()))
+                    .collect(),
+                stale: receipt.stale.clone(),
+                ..Step::default()
+            };
+            let mut child = Stored {
+                session: child_session,
+                token_scale: parent.token_scale,
+                disclosure: parent.disclosure,
+                last_request: Some(receipt.cache.clone()),
+            };
+            if deltas.is_empty() {
+                child.compiled(
+                    artifact.into_request(),
+                    receipt.measured_wire_tokens,
+                    &receipt.cache,
+                    &receipt,
+                    step,
+                )
+            } else {
+                child.append(Vec::new(), deltas, Lineage::new(), &mut step)?;
+                child.render(step)
+            }
         }
         Request::TightenPolicy { layout, policy } => {
             let mut stored = Stored::parse(&layout)?;
@@ -800,12 +959,11 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             key_id,
         } => {
             let key = ctx_ir::media::base64_decode(&key_b64).map_err(BindingError::request)?;
-            let signing_input = format!(
-                "ctx-ir-binding-hmac-v1\0HS256\0{}\0{layout}",
-                key_id.as_deref().unwrap_or("")
-            );
-            let signature = stored::hmac_sha256_hex(&key, signing_input.as_bytes());
+            let version = WRAPPER_VERSION;
+            let signing_input = binding_hmac_input("HS256", version, key_id.as_deref(), &layout);
+            let signature = stored::hmac_sha256_hex(&key, &signing_input);
             to_json(&json!({
+                "version": version,
                 "alg": "HS256",
                 "kid": key_id,
                 "payload": layout,
@@ -815,6 +973,7 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
         Request::VerifySignedLayout { envelope, key_b64 } => {
             #[derive(Deserialize)]
             struct Env {
+                version: u32,
                 alg: String,
                 #[serde(default)]
                 kid: Option<String>,
@@ -830,13 +989,19 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
                 ));
             }
             let key = ctx_ir::media::base64_decode(&key_b64).map_err(BindingError::request)?;
-            let signing_input = format!(
-                "ctx-ir-binding-hmac-v1\0HS256\0{}\0{}",
-                env.kid.as_deref().unwrap_or(""),
-                env.payload
-            );
-            if !stored::verify_hmac_sha256_hex(&key, signing_input.as_bytes(), &env.signature) {
+            let signing_input =
+                binding_hmac_input(&env.alg, env.version, env.kid.as_deref(), &env.payload);
+            if !stored::verify_hmac_sha256_hex(&key, &signing_input, &env.signature) {
                 return Err(BindingError::new("state", "invalid layout signature"));
+            }
+            if env.version != WRAPPER_VERSION {
+                return Err(BindingError::new(
+                    "state",
+                    format!(
+                        "unsupported signed envelope version {} (this release reads {WRAPPER_VERSION})",
+                        env.version
+                    ),
+                ));
             }
             // Validate inner layout parses cleanly.
             let _ = Stored::parse(&env.payload)?;
@@ -886,6 +1051,26 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             }))
         }
     }
+}
+
+fn build_fork_spec(
+    child_execution_id: String,
+    allow_narrowed_tools: bool,
+    allowed_tool_names: Vec<String>,
+    force_irreversible_actions: bool,
+    force_blind_evaluation: bool,
+    extra_caveats: Vec<Value>,
+) -> Result<SubagentForkSpec, BindingError> {
+    let mut spec = SubagentForkSpec::new(child_execution_id);
+    spec.allow_narrowed_tools = allow_narrowed_tools;
+    spec.allowed_tool_names = allowed_tool_names;
+    spec.force_irreversible_actions = force_irreversible_actions;
+    spec.force_blind_evaluation = force_blind_evaluation;
+    spec.extra_caveats = extra_caveats
+        .into_iter()
+        .map(|v| serde_json::from_value::<ctx_ir::l0::Caveat>(v).map_err(BindingError::request))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(spec)
 }
 
 /// Serializes a [`BindingError`] as JSON for hosts that cannot pass structured tuples directly.

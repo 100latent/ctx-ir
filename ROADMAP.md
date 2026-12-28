@@ -14,7 +14,7 @@
 ## v1.0.0 — Stable Production Release
 - Stabilize `audit` (`AuditManifest`, gateway attestation, post-shred verification) behind a versioned public contract.
 - Replace raw JSON bags in bindings with strongly-typed structs/records for `Receipt`, `CompactionAdvice`, `EraseReport`, `StructuredOutput`, `ToolChoice`, and `ServerTool`.
-- Nightly scheduled fuzzing + checked-in regression corpus across all 6 `libFuzzer` targets.
+- Nightly scheduled fuzzing + checked-in regression corpus across all 8 `libFuzzer` targets.
 - Published live-provider compatibility pass matrix and Criterion/WASM benchmark results per release.
 
 ## Support & EOL Policy

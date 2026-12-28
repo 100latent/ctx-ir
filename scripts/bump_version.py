@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -56,7 +57,18 @@ def main() -> int:
         rf"\g<1>{new_version}\g<2>",
     )
 
-    print(f"Bumped all manifests to {new_version}. Run `cargo check --manifest-path bindings/Cargo.toml` to refresh bindings/Cargo.lock.")
+    subprocess.run(
+        [
+            "cargo",
+            "update",
+            "--workspace",
+            "--offline",
+            "--manifest-path",
+            str(ROOT / "bindings/Cargo.toml"),
+        ],
+        check=True,
+    )
+    print(f"Bumped all manifests and lockfiles to {new_version}.")
     return 0
 
 

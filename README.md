@@ -34,7 +34,7 @@ flowchart LR
 | `src/l2.rs` | Explicit 6-zone prefix layout (`ToolCatalog -> TenantPolicy -> RolePlaybook -> FrozenFacts -> MissionMemory -> HistoryAndDeltas`), strict `TrustedDeterministic` gating on Zones 0–3, injective data escaping, chronological `TailEntry` `append_delta`, IFC-enforced `compact_turns`, live erasure, and subagent forking. |
 | `src/lineage.rs` | Source versions and dependencies: finds items that are out of date, and whatever was derived from them, and drops or flags them. |
 | `src/compaction.rs` | `compaction_advice`: whether to compact a layout before the next append, how many turns, and what policy will do to the summary. |
-| `src/media.rs` | Image, PDF, and audio payloads for `MediaRef` (`MediaSource::{Base64, Url, Base64WithOptions, UrlWithOptions}`, `ImageDetail`), descriptor checks (digest, size, format, dimensions), and per-media token budgeting. |
+| `src/media.rs` | Image, PDF, and audio payloads for `MediaRef` (`MediaSource::{Base64, Url}` with optional `ImageDetail` and `page_count`), descriptor checks (digest, size, format, dimensions), and per-media token budgeting. |
 | `src/profile.rs` | `ContextProfile`, `TargetCapabilities`, and `CacheTtl` configuration for prompt-cache segmentation and provider limits. |
 | `src/cache.rs` | `plan_cache` / `CachePlan`: separates prefix `content_digest` from routing `reuse_key` and computes minimum-cacheable diagnostics. |
 | `src/receipt.rs` | `CompilationReceipt`, `CacheFingerprint`, and `explain_cache` diagnostics for kept/redacted/omitted items and prompt-cache breaks. |
@@ -138,7 +138,7 @@ cargo run --example agent_loop
 
 | Language | `compile_demo` | `agent_loop` | Run |
 |---|---|---|---|
-| Rust | [`examples/compile_demo.rs`](./examples/compile_demo.rs) | [`examples/agent_loop.rs`](./examples/agent_loop.rs) | `cargo run --example compile_demo` / `agent_loop` |
+| Rust | [`examples/compile_demo.rs`](./examples/compile_demo.rs) | [`examples/agent_loop.rs`](./examples/agent_loop.rs) | `cargo run --example compile_demo --features unstable-internals` / `agent_loop` |
 | Python | [`bindings/python/examples/compile_demo.py`](./bindings/python/examples/compile_demo.py) | [`bindings/python/examples/agent_loop.py`](./bindings/python/examples/agent_loop.py) | `python examples/compile_demo.py` / `agent_loop.py` |
 | TypeScript | [`bindings/js/examples/compile_demo.ts`](./bindings/js/examples/compile_demo.ts) | [`bindings/js/examples/agent_loop.ts`](./bindings/js/examples/agent_loop.ts) | `node examples/compile_demo.ts` / `agent_loop.ts` |
 | Go | [`bindings/go/examples/compile_demo/main.go`](./bindings/go/examples/compile_demo/main.go) | [`bindings/go/examples/agent_loop/main.go`](./bindings/go/examples/agent_loop/main.go) | `go run ./examples/compile_demo` / `./examples/agent_loop` |

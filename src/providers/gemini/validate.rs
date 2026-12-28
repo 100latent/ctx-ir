@@ -90,6 +90,24 @@ fn validate_contents(contents_val: Option<&serde_json::Value>) -> Result<(), L3E
     Ok(())
 }
 
+fn is_positive_duration_s(s: &str) -> bool {
+    let Some(num) = s.strip_suffix('s') else {
+        return false;
+    };
+    let mut parts = num.split('.');
+    let valid_chars = match (parts.next(), parts.next(), parts.next()) {
+        (Some(whole), None, None) => !whole.is_empty() && whole.bytes().all(|b| b.is_ascii_digit()),
+        (Some(whole), Some(frac), None) => {
+            !whole.is_empty()
+                && !frac.is_empty()
+                && whole.bytes().all(|b| b.is_ascii_digit())
+                && frac.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    };
+    valid_chars && num.bytes().any(|b| matches!(b, b'1'..=b'9'))
+}
+
 /// Checks the parsed request body.
 pub(crate) fn validate(obj: &serde_json::Map<String, serde_json::Value>) -> Result<(), L3Error> {
     let is_create_cache = obj.contains_key("model")
@@ -124,6 +142,31 @@ pub(crate) fn validate(obj: &serde_json::Map<String, serde_json::Value>) -> Resu
             ));
         }
         validate_contents(obj.get("contents"))?;
+    }
+    if let Some(ttl_val) = obj.get("ttl") {
+        let ttl_ok = ttl_val.as_str().is_some_and(is_positive_duration_s);
+        if !ttl_ok {
+            return Err(L3Error::ValidationFailed(
+                "Gemini cached content `ttl` must be a positive duration string ending in `s`"
+                    .into(),
+            ));
+        }
+    }
+    if let Some(gc) = obj.get("generationConfig") {
+        if let Some(schema) = gc.get("responseJsonSchema") {
+            if !schema.is_object() {
+                return Err(L3Error::ValidationFailed(
+                    "Gemini `generationConfig.responseJsonSchema` must be a JSON object".into(),
+                ));
+            }
+        }
+    }
+    if let Some(tc) = obj.get("toolConfig") {
+        if !tc.is_object() {
+            return Err(L3Error::ValidationFailed(
+                "Gemini `toolConfig` must be a JSON object".into(),
+            ));
+        }
     }
     if let Some(tools_val) = obj.get("tools") {
         let tools = tools_val

@@ -79,21 +79,13 @@ fn search_turn(index: u32) -> TurnGroup {
         vec![
             part(
                 "call",
-                TurnPartRole::AssistantToolUse {
-                    call_id: format!("c{index}"),
-                    tool_name: "search".into(),
-                    arguments: json!({"q": "x"}),
-                },
+                TurnPartRole::assistant_tool_use(format!("c{index}"), "search", json!({"q": "x"})),
                 SecurityLabel::sender_supplied(AuthorityTier::UserInput),
                 "".into(),
             ),
             part(
                 "result",
-                TurnPartRole::ToolResult {
-                    call_id: format!("c{index}"),
-                    tool_name: "search".into(),
-                    is_error: false,
-                },
+                TurnPartRole::tool_result(format!("c{index}"), "search", false),
                 SecurityLabel::external_web(),
                 MARK.into(),
             ),
@@ -271,10 +263,10 @@ fn unlisted_and_unoffered_tools_are_refused() {
     let l = layout(&base(ProviderTarget::Anthropic, listed).build().unwrap());
     // Listed but not offered, and never heard of.
     for tool in ["delete_all", "Send_Email", ""] {
-        assert_eq!(
+        assert!(matches!(
             l.authorize_tool_call(tool),
-            Err(ToolCallRefusal::NotOffered { tool: tool.into() })
-        );
+            Err(ToolCallRefusal::NotOffered { tool: ref t, .. }) if t == tool
+        ));
     }
 }
 

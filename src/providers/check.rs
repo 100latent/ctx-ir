@@ -18,30 +18,40 @@ pub(crate) fn check_image_mime(
     }
 }
 
+/// Validates a strict credential-free printable ASCII `https://` URL without spaces,
+/// CRLF, backslashes, empty hosts, or malformed ports.
+pub(crate) fn check_https_url(url: Option<&str>, what: &str) -> Result<(), L3Error> {
+    let u =
+        url.ok_or_else(|| L3Error::ValidationFailed(format!("{what} must be an https:// URL")))?;
+    crate::media::validate_https_url(u)
+        .map_err(|detail| L3Error::ValidationFailed(format!("{what}: {detail}")))
+}
+
 pub(crate) fn check_image_url(
     url: Option<&str>,
     data_url_ok: bool,
     what: &str,
 ) -> Result<(), L3Error> {
-    let ok = match url {
-        Some(u) if u.starts_with("https://") => true,
-        Some(u) if data_url_ok => crate::media::parse_data_url(u).is_some_and(|(m, d)| {
-            crate::media::WIRE_IMAGE_MIME_TYPES.contains(&m) && !d.is_empty()
-        }),
-        _ => false,
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(L3Error::ValidationFailed(format!(
-            "{what} must be an https:// URL{}",
-            if data_url_ok {
-                " or a base64 image data: URL"
-            } else {
-                ""
-            }
-        )))
+    if let Some(u) = url {
+        if u.starts_with("https://") {
+            return check_https_url(Some(u), what);
+        }
+        if data_url_ok
+            && crate::media::parse_data_url(u).is_some_and(|(m, d)| {
+                crate::media::WIRE_IMAGE_MIME_TYPES.contains(&m) && !d.is_empty()
+            })
+        {
+            return Ok(());
+        }
     }
+    Err(L3Error::ValidationFailed(format!(
+        "{what} must be an https:// URL{}",
+        if data_url_ok {
+            " or a base64 image data: URL"
+        } else {
+            ""
+        }
+    )))
 }
 
 #[derive(Clone, Copy)]

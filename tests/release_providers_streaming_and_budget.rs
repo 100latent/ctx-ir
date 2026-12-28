@@ -741,13 +741,14 @@ fn gemini_cached_split_combined_budget_tool_config_and_suffix_role() {
         &split_oracle,
     )
     .expect_err("combined budget must fail");
-    assert_eq!(
+    assert!(matches!(
         err,
         L3Error::FinalBudgetExceeded {
             measured_tokens: 12_000,
             usable_budget: 9_500,
+            ..
         }
-    );
+    ));
 
     // toolConfig emitted in create_cached_content only, never in suffix with cachedContent.
     let split =
@@ -1116,7 +1117,7 @@ fn openai_chat_sse_split_and_repeated_tool_call_name_emits_single_start() {
     let starts: Vec<(&str, &str)> = deltas
         .iter()
         .filter_map(|d| match d {
-            StreamDelta::ToolCallStart { id, name } => Some((id.as_str(), name.as_str())),
+            StreamDelta::ToolCallStart { id, name, .. } => Some((id.as_str(), name.as_str())),
             _ => None,
         })
         .collect();
@@ -1213,41 +1214,25 @@ fn label_model_output_taints_subsequent_tool_result_after_external_web() {
             ),
             TurnPartNode::new(
                 "p2",
-                TurnPartRole::AssistantToolUse {
-                    call_id: "c1".into(),
-                    tool_name: "fetch".into(),
-                    arguments: json!({}),
-                },
+                TurnPartRole::assistant_tool_use("c1", "fetch", json!({})),
                 SecurityLabel::sender_supplied(AuthorityTier::UserInput),
                 "",
             ),
             TurnPartNode::new(
                 "p3",
-                TurnPartRole::ToolResult {
-                    call_id: "c1".into(),
-                    tool_name: "fetch".into(),
-                    is_error: false,
-                },
+                TurnPartRole::tool_result("c1", "fetch", false),
                 SecurityLabel::external_web(),
                 "untrusted web page",
             ),
             TurnPartNode::new(
                 "p4",
-                TurnPartRole::AssistantToolUse {
-                    call_id: "c2".into(),
-                    tool_name: "db_read".into(),
-                    arguments: json!({}),
-                },
+                TurnPartRole::assistant_tool_use("c2", "db_read", json!({})),
                 SecurityLabel::sender_supplied(AuthorityTier::UserInput),
                 "",
             ),
             TurnPartNode::new(
                 "p5",
-                TurnPartRole::ToolResult {
-                    call_id: "c2".into(),
-                    tool_name: "db_read".into(),
-                    is_error: false,
-                },
+                TurnPartRole::tool_result("c2", "db_read", false),
                 SecurityLabel::tool_output(),
                 "db result",
             ),
@@ -1478,11 +1463,11 @@ fn adaptive_thinking_empty_turn_stripping_and_admit_history_pin_fallback() {
             1,
             vec![TurnPartNode::new(
                 "r-only",
-                TurnPartRole::AssistantReasoning {
-                    origin: ProviderTarget::Anthropic,
-                    signature: Some("sig-adapt".into()),
-                    redacted: false,
-                },
+                TurnPartRole::assistant_reasoning(
+                    ProviderTarget::Anthropic,
+                    Some("sig-adapt".into()),
+                    false,
+                ),
                 SecurityLabel::sender_supplied(AuthorityTier::UserInput),
                 "internal thought",
             )],
@@ -1504,11 +1489,11 @@ fn adaptive_thinking_empty_turn_stripping_and_admit_history_pin_fallback() {
             1,
             vec![TurnPartNode::new(
                 "r-cross",
-                TurnPartRole::AssistantReasoning {
-                    origin: ProviderTarget::Anthropic,
-                    signature: Some("sig-cross".into()),
-                    redacted: false,
-                },
+                TurnPartRole::assistant_reasoning(
+                    ProviderTarget::Anthropic,
+                    Some("sig-cross".into()),
+                    false,
+                ),
                 SecurityLabel::sender_supplied(AuthorityTier::UserInput),
                 "cross-provider thought",
             )],

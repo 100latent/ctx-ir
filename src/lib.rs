@@ -29,8 +29,8 @@
 //! # Stability
 //!
 //! Everything public without a cargo feature is the stable interface. The compiler stages
-//! (`ifc`, `l1`, `l2`, `l3`) need the `unstable-internals` feature and can change in any
-//! release. See `STABILITY.md` in the repository.
+//! (`audit`, `ifc`, `l1`, `l2`, `l3`) need the `unstable-internals` feature and can change
+//! in any release. See `STABILITY.md` in the repository.
 //!
 //! For a multi-turn agent loop, use [`session::Session`].
 
@@ -55,7 +55,8 @@ pub mod tokens;
 pub use ifc::{IfcRefusalReason, OmissionReason};
 pub use l1::{CompileError, FramingAwareOracle, MeasureOracle};
 pub use l2::{
-    fork_subagent, FactSegmentInput, KeptPrefixReport, L2Layout, SubagentForkSpec, TailDeltaInput,
+    fork_subagent, FactSegmentInput, KeptPrefixReport, L2Layout, LiveErasureReport,
+    SubagentForkSpec, TailDeltaInput,
 };
 pub use l3::{
     compile_l2_to_gemini_cached_split, compile_l2_to_gemini_cached_split_checked,
@@ -204,8 +205,8 @@ pub fn compile_to_l2(
 }
 
 /// Compiles `L0ContextInput` end-to-end through `IFC -> L1 -> L2 -> L3`, then checks the
-/// final request body against the usable input budget (see
-/// [`l3::compile_l2_to_l3_checked`]).
+/// final request body against the usable input budget (see `l3::compile_l2_to_l3_checked`
+/// with `unstable-internals`).
 ///
 /// Per-unit estimates can undercount the lowered request. When the final body measures
 /// over budget, the plan is recompiled with part of the budget reserved as extra fixed
@@ -219,8 +220,8 @@ pub fn compile_to_l3(
     compile(input, oracle).map(|result| result.artifact)
 }
 
-/// Compiles like [`compile_to_l3`] and also returns the layout (for
-/// [`l2::append_delta`] on the next turn) and a [`CompilationReceipt`]: what was kept,
+/// Compiles like [`compile_to_l3`] and also returns the layout (for `l2::append_delta` /
+/// [`Session::append`] on the next turn) and a [`CompilationReceipt`]: what was kept,
 /// redacted and omitted, the budget split, the measured request size, how many budget
 /// retries ran, and a [`receipt::CacheFingerprint`] for prompt-cache diagnostics.
 pub fn compile(

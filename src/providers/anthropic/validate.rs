@@ -15,9 +15,9 @@ fn validate_anthropic_image(block: &serde_json::Value) -> Result<(), L3Error> {
     match src["type"].as_str() {
         Some("base64") => {
             let allowed: &[&str] = if is_doc {
-                &crate::media::WIRE_DOCUMENT_MIME_TYPES
+                crate::media::WIRE_DOCUMENT_MIME_TYPES
             } else {
-                &crate::media::WIRE_IMAGE_MIME_TYPES
+                crate::media::WIRE_IMAGE_MIME_TYPES
             };
             check_image_mime(
                 src["media_type"].as_str(),
@@ -340,12 +340,10 @@ pub(crate) fn validate(
                     "Anthropic `mcp_servers` entry must have `type: \"url\"`".into(),
                 ));
             }
-            let url = srv_obj.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            if !url.starts_with("https://") {
-                return Err(L3Error::ValidationFailed(
-                    "Anthropic `mcp_servers` entry `url` must start with `https://`".into(),
-                ));
-            }
+            check_https_url(
+                srv_obj.get("url").and_then(|v| v.as_str()),
+                "Anthropic `mcp_servers` entry `url`",
+            )?;
             declared_mcp_servers.insert(name);
         }
     }

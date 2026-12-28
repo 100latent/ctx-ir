@@ -195,7 +195,9 @@ impl ChatAccumulator {
                 if let Some(name_chunk) =
                     call["function"]["name"].as_str().filter(|n| !n.is_empty())
                 {
-                    slot.name.push_str(name_chunk);
+                    if slot.name.is_empty() || name_chunk != slot.name {
+                        slot.name.push_str(name_chunk);
+                    }
                 }
                 if !slot.started && !slot.name.is_empty() {
                     out.push(StreamDelta::ToolCallStart {
@@ -351,7 +353,8 @@ pub(crate) fn parse_responses(body: &Value) -> Result<Reply, ResponseError> {
             | "file_search_call"
             | "code_interpreter_call"
             | "mcp_call"
-            | "mcp_list_tools") => {
+            | "mcp_list_tools"
+            | "mcp_approval_request") => {
                 server_tool_exchanges
                     .push(crate::response::ServerToolExchange::new(kind, item.clone()));
             }
@@ -444,6 +447,15 @@ impl ResponsesAccumulator {
                                 .and_then(|i| self.items.get(&i))
                                 .and_then(|item| item["call_id"].as_str())
                                 .filter(|s| !s.is_empty())
+                        })
+                        .or_else(|| {
+                            e["item_id"].as_str().and_then(|iid| {
+                                self.items
+                                    .values()
+                                    .find(|item| item["id"].as_str() == Some(iid))
+                                    .and_then(|item| item["call_id"].as_str())
+                                    .filter(|s| !s.is_empty())
+                            })
                         })
                         .or_else(|| e["item_id"].as_str().filter(|s| !s.is_empty()))
                         .unwrap_or("")

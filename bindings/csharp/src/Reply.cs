@@ -123,10 +123,21 @@ public sealed class Reply
     internal static Reply From(JsonElement result) => new(result);
 }
 
-/// <summary>Text to show while a reply is still arriving.</summary>
-/// <param name="IsReasoning">Whether it is readable reasoning, not part of the answer.</param>
-/// <param name="Text">The text.</param>
-public sealed record StreamDelta(bool IsReasoning, string Text);
+/// <summary>The kind of piece returned while a reply is still arriving.</summary>
+public enum StreamDeltaKind { Text, Reasoning, ToolCallStart, ToolCallArguments }
+
+/// <summary>Text or tool-call data to show while a reply is still arriving.</summary>
+/// <param name="Kind">What kind of stream event this is.</param>
+/// <param name="Text">
+/// The text, or raw JSON arguments fragment for <see cref="StreamDeltaKind.ToolCallArguments"/>.
+/// </param>
+/// <param name="Id">The tool call ID for tool-call deltas.</param>
+/// <param name="Name">The tool name for <see cref="StreamDeltaKind.ToolCallStart"/>.</param>
+public sealed record StreamDelta(StreamDeltaKind Kind, string Text, string? Id = null, string? Name = null)
+{
+    /// <summary>Whether this delta is readable reasoning, not part of the answer.</summary>
+    public bool IsReasoning => Kind == StreamDeltaKind.Reasoning;
+}
 
 /// <summary>
 /// Reads a server-sent event stream. Pass in the bytes as the HTTP client reads them, in pieces of
@@ -184,8 +195,34 @@ public sealed class ReplyStream
             }
             read += idx;
         }
-        return [.. result.GetProperty("deltas").EnumerateArray().Select(delta => new StreamDelta(
-            delta.GetProperty("kind").GetString() == "reasoning", delta.GetProperty("text").GetString()!))];
+        var outDeltas = new List<StreamDelta>();
+        foreach (var delta in result.GetProperty("deltas").EnumerateArray())
+        {
+            var kind = delta.GetProperty("kind").GetString();
+            if (kind == "text")
+                outDeltas.Add(new StreamDelta(StreamDeltaKind.Text, delta.GetProperty("text").GetString()!));
+            else if (kind == "reasoning")
+                outDeltas.Add(new StreamDelta(StreamDeltaKind.Reasoning, delta.GetProperty("text").GetString()!));
+        }
+        if (result.TryGetProperty("tool_deltas", out var toolDeltas) && toolDeltas.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var delta in toolDeltas.EnumerateArray())
+            {
+                var kind = delta.GetProperty("kind").GetString();
+                if (kind == "tool_call_start")
+                    outDeltas.Add(new StreamDelta(
+                        StreamDeltaKind.ToolCallStart,
+                        string.Empty,
+                        delta.GetProperty("id").GetString(),
+                        delta.GetProperty("name").GetString()));
+                else if (kind == "tool_call_arguments")
+                    outDeltas.Add(new StreamDelta(
+                        StreamDeltaKind.ToolCallArguments,
+                        delta.GetProperty("arguments_delta").GetString()!,
+                        delta.GetProperty("id").GetString()));
+            }
+        }
+        return outDeltas;
     }
 
     /// <summary>

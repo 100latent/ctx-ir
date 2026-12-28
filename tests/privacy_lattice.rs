@@ -49,10 +49,7 @@ fn oracle() -> FramingAwareOracle {
 }
 
 fn label(disclosure: DisclosureScope, provenance: ProvenanceOrigin) -> SecurityLabel {
-    SecurityLabel {
-        disclosure,
-        ..SecurityLabel::with(AuthorityTier::ExternalObservation, provenance)
-    }
+    SecurityLabel::with(AuthorityTier::ExternalObservation, provenance).with_disclosure(disclosure)
 }
 
 fn marker(tag: &str) -> String {
@@ -86,10 +83,8 @@ fn base(provider: ProviderTarget, policy: AttemptPolicy) -> ContextBuilder {
         .system("sys", "You answer questions.")
         .user_with_label(
             "What changed?",
-            SecurityLabel {
-                disclosure: DisclosureScope::Public,
-                ..SecurityLabel::trusted(AuthorityTier::UserInput)
-            },
+            SecurityLabel::trusted(AuthorityTier::UserInput)
+                .with_disclosure(DisclosureScope::Public),
         )
 }
 
@@ -170,10 +165,10 @@ fn caveat_sets() -> Vec<AttemptPolicy> {
         ),
         policy(vec![Caveat::MaxDisclosure(DisclosureScope::Public)], true),
     ];
-    for cap in DisclosureScope::ALL {
+    for &cap in DisclosureScope::ALL {
         out.push(policy(vec![Caveat::MaxDisclosure(cap)], false));
     }
-    for cap in ProvenanceOrigin::ALL {
+    for &cap in ProvenanceOrigin::ALL {
         out.push(policy(vec![Caveat::MaxProvenance(cap)], false));
     }
     out
@@ -185,8 +180,8 @@ fn caveat_sets() -> Vec<AttemptPolicy> {
 fn every_disclosure_and_provenance_under_every_caveat_reaches_the_wire_or_not() {
     let mut checked = 0usize;
     for p in caveat_sets() {
-        for disclosure in DisclosureScope::ALL {
-            for provenance in ProvenanceOrigin::ALL {
+        for &disclosure in DisclosureScope::ALL {
+            for &provenance in ProvenanceOrigin::ALL {
                 let l = label(disclosure, provenance);
                 let expected = expected_refusal(&p, &l);
                 let tag = format!("{disclosure:?}-{provenance:?}");
@@ -242,7 +237,7 @@ fn every_disclosure_and_provenance_under_every_caveat_reaches_the_wire_or_not() 
 #[test]
 fn disclosable_only_admits_public_and_nothing_above_it() {
     let p = policy(vec![Caveat::DisclosableOnly], false);
-    for disclosure in DisclosureScope::ALL {
+    for &disclosure in DisclosureScope::ALL {
         let tag = format!("do-{disclosure:?}");
         let input = base(ProviderTarget::OpenAI, p.clone())
             .unit(data_unit(
@@ -264,7 +259,7 @@ fn disclosable_only_admits_public_and_nothing_above_it() {
 #[test]
 fn no_external_content_blocks_outside_supplied_as_well_as_web() {
     let p = policy(vec![Caveat::NoExternalContent], false);
-    for provenance in ProvenanceOrigin::ALL {
+    for &provenance in ProvenanceOrigin::ALL {
         let tag = format!("nx-{provenance:?}");
         let input = base(ProviderTarget::Gemini, p.clone())
             .unit(data_unit(
@@ -315,7 +310,7 @@ fn secret_never_reaches_any_provider_in_any_form() {
     let secret_digest = sha256_hex(secret.as_bytes());
     let atom_digest = canonical_atom_digest(&ContentAtom::Text(secret.clone())).unwrap();
     for provider in PROVIDERS {
-        for provenance in ProvenanceOrigin::ALL {
+        for &provenance in ProvenanceOrigin::ALL {
             let p = {
                 let mut policy = AttemptPolicy::default();
                 policy.irreversible_actions = true;
@@ -399,10 +394,7 @@ fn secret_required_unit_history_part_and_tool_result_refuse() {
             "lookup",
             marker("s"),
             false,
-            SecurityLabel {
-                disclosure: DisclosureScope::Secret,
-                ..SecurityLabel::tool_output()
-            },
+            SecurityLabel::tool_output().with_disclosure(DisclosureScope::Secret),
         )
         .build()
         .unwrap();
@@ -415,10 +407,10 @@ fn secret_required_unit_history_part_and_tool_result_refuse() {
 #[test]
 fn secret_reasoning_is_dropped_not_replayed() {
     let input = base(ProviderTarget::Anthropic, AttemptPolicy::default())
-        .assistant_label(SecurityLabel {
-            disclosure: DisclosureScope::Secret,
-            ..SecurityLabel::sender_supplied(AuthorityTier::UserInput)
-        })
+        .assistant_label(
+            SecurityLabel::sender_supplied(AuthorityTier::UserInput)
+                .with_disclosure(DisclosureScope::Secret),
+        )
         .reasoning(
             ProviderTarget::Anthropic,
             marker("think"),
@@ -758,9 +750,8 @@ fn fact_input(tag: &str, label: SecurityLabel, required: bool) -> FactSegmentInp
 
 #[test]
 fn compaction_reconciled_facts_are_held_to_the_policy() {
-    let trusted_fact = |d: DisclosureScope| SecurityLabel {
-        disclosure: d,
-        ..SecurityLabel::trusted(AuthorityTier::AuthoritativeFact)
+    let trusted_fact = |d: DisclosureScope| {
+        SecurityLabel::trusted(AuthorityTier::AuthoritativeFact).with_disclosure(d)
     };
     let layout = conversation(
         ProviderTarget::Anthropic,
@@ -808,13 +799,14 @@ fn compaction_reconciled_facts_are_held_to_the_policy() {
             &oracle(),
         )
         .unwrap_err();
-        assert_eq!(
+        assert!(matches!(
             err,
             CompileError::RequiredRefusedByPolicy {
-                unit_id: format!("fact-{tag}"),
-                reason
-            }
-        );
+                unit_id: ref u,
+                reason: r,
+                ..
+            } if u == &format!("fact-{tag}") && r == reason
+        ));
     }
 }
 
@@ -935,10 +927,7 @@ fn a_stored_layout_relabelled_past_the_policy_is_refused_before_lowering() {
     )
     .user_with_label(
         "web text",
-        SecurityLabel {
-            disclosure: DisclosureScope::Public,
-            ..SecurityLabel::external_web()
-        },
+        SecurityLabel::external_web().with_disclosure(DisclosureScope::Public),
     )
     .build()
     .unwrap();

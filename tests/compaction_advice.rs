@@ -49,21 +49,13 @@ fn tool_turn(index: u32, words: usize, result_label: SecurityLabel) -> TurnGroup
         vec![
             TurnPartNode::new(
                 format!("t{index}-call"),
-                TurnPartRole::AssistantToolUse {
-                    call_id: call_id.clone(),
-                    tool_name: "lookup".into(),
-                    arguments: json!({"n": index}),
-                },
+                TurnPartRole::assistant_tool_use(call_id.clone(), "lookup", json!({"n": index})),
                 SecurityLabel::sender_supplied(AuthorityTier::UserInput),
                 "",
             ),
             TurnPartNode::new(
                 format!("t{index}-result"),
-                TurnPartRole::ToolResult {
-                    call_id,
-                    tool_name: "lookup".into(),
-                    is_error: false,
-                },
+                TurnPartRole::tool_result(call_id, "lookup", false),
                 result_label,
                 ContentAtom::Text("it is so ".repeat(words / 2)),
             ),
@@ -414,11 +406,11 @@ fn thinking_turn(index: u32) -> TurnGroup {
         0,
         TurnPartNode::new(
             format!("t{index}-thinking"),
-            TurnPartRole::AssistantReasoning {
-                origin: ProviderTarget::Anthropic,
-                signature: Some("sig".repeat(100)),
-                redacted: false,
-            },
+            TurnPartRole::assistant_reasoning(
+                ProviderTarget::Anthropic,
+                Some("sig".repeat(100)),
+                false,
+            ),
             SecurityLabel::sender_supplied(AuthorityTier::UserInput),
             ContentAtom::Text("let me check ".repeat(100)),
         ),

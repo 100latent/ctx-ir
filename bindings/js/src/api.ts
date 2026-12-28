@@ -404,8 +404,15 @@ export class ContextBuilder extends Turn {
   }
 
   /** Memory your application wrote. Dropped by priority when the budget is tight. */
-  memory(id: string, content: Content, priority: Priority = "P2Normal"): this {
-    return this.unit("memory", { id, content: contentSpec(content), priority });
+  memory(
+    id: string,
+    content: Content,
+    priority: Priority = "P2Normal",
+    options: { label?: Label } = {},
+  ): this {
+    const fields: Record<string, unknown> = { id, content: contentSpec(content), priority };
+    if (options.label !== undefined) fields["label"] = options.label;
+    return this.unit("memory", fields);
   }
 
   /** Search results, pages or documents. Use `"ExternalWeb"` for anything from the web. */
@@ -414,8 +421,16 @@ export class ContextBuilder extends Turn {
     content: Content,
     provenance: Provenance,
     priority: Priority = "P2Normal",
+    options: { label?: Label } = {},
   ): this {
-    return this.unit("retrieved", { id, content: contentSpec(content), provenance, priority });
+    const fields: Record<string, unknown> = {
+      id,
+      content: contentSpec(content),
+      provenance,
+      priority,
+    };
+    if (options.label !== undefined) fields["label"] = options.label;
+    return this.unit("retrieved", fields);
   }
 
   /**
@@ -545,10 +560,23 @@ export class Reply {
   }
 }
 
-/** Text to show while a reply is still arriving. */
-export interface StreamDelta {
-  kind: "text" | "reasoning";
-  text: string;
+/** Text, reasoning, or tool-call progress to show while a reply is still arriving. */
+export type StreamDelta =
+  | { kind: "text" | "reasoning"; text: string }
+  | { kind: "tool_call_start"; id: string; name: string }
+  | { kind: "tool_call_arguments"; id: string; arguments_delta: string };
+
+interface WireToolDelta {
+  kind: string;
+  id?: string;
+  name?: string;
+  arguments_delta?: string;
+}
+
+interface WireDeltasResult {
+  deltas: { kind: string; text?: string }[];
+  tool_deltas?: WireToolDelta[];
+  consumed: number;
 }
 
 /**
@@ -573,20 +601,41 @@ export class ReplyStream {
     this.#provider = call("provider", { layout });
   }
 
-  /** Takes the next bytes and returns the text they completed. */
+  /** Takes the next bytes and returns the text, reasoning, or tool deltas they completed. */
   push(data: Uint8Array): StreamDelta[] {
     const text = this.#decoder.decode(data, { stream: true });
     this.#received += text;
     this.#pending += text;
     if (!text.includes("\n")) return [];
-    const result = call<{ deltas: StreamDelta[]; consumed: number }>("stream_deltas", {
+    const result = call<WireDeltasResult>("stream_deltas", {
       provider: this.#provider,
       data: this.#pending,
     });
     // `consumed` counts bytes of UTF-8, not characters.
     const rest = new TextEncoder().encode(this.#pending).subarray(result.consumed);
     this.#pending = new TextDecoder("utf-8", { ignoreBOM: true }).decode(rest);
-    return result.deltas;
+    const out: StreamDelta[] = [];
+    for (const d of result.deltas) {
+      if ((d.kind === "text" || d.kind === "reasoning") && typeof d.text === "string") {
+        out.push({ kind: d.kind, text: d.text });
+      }
+    }
+    for (const td of result.tool_deltas ?? []) {
+      if (td.kind === "tool_call_start" && typeof td.id === "string" && typeof td.name === "string") {
+        out.push({ kind: "tool_call_start", id: td.id, name: td.name });
+      } else if (
+        td.kind === "tool_call_arguments" &&
+        typeof td.id === "string" &&
+        typeof td.arguments_delta === "string"
+      ) {
+        out.push({
+          kind: "tool_call_arguments",
+          id: td.id,
+          arguments_delta: td.arguments_delta,
+        });
+      }
+    }
+    return out;
   }
 
   /** Takes one event that a client library has already decoded. */
@@ -641,11 +690,16 @@ export class Layout {
   }
 
   /**
-   * Reads the model's reply to this request, as text or parsed JSON. Parse it with the layout
-   * whose request you sent: that decides how far the reply is trusted.
+   * Reads the model's reply to this request, as text, UTF-8 bytes, or parsed JSON. Parse it
+   * with the layout whose request you sent: that decides how far the reply is trusted.
    */
-  parseReply(body: string | object): Reply {
-    const text = typeof body === "string" ? body : JSON.stringify(body);
+  parseReply(body: string | Uint8Array | object): Reply {
+    const text =
+      typeof body === "string"
+        ? body
+        : body instanceof Uint8Array
+          ? new TextDecoder().decode(body)
+          : JSON.stringify(body);
     return new Reply(call("parse_reply", { layout: this.#json, body: text }));
   }
 
@@ -741,9 +795,20 @@ export class Layout {
     settings: Record<string, unknown>,
     incomingTokens: number,
   ): Record<string, unknown> {
+    const keyMap: Record<string, string> = {
+      triggerBp: "trigger_bp",
+      targetBp: "target_bp",
+      keepRecentTurns: "keep_recent_turns",
+      summaryTokens: "summary_tokens",
+      minSavingBp: "min_saving_bp",
+    };
+    const normalized: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(settings)) {
+      normalized[keyMap[k] ?? k] = v;
+    }
     return call("compaction_advice", {
       layout: this.#json,
-      settings,
+      settings: normalized,
       incoming_tokens: incomingTokens,
     });
   }
@@ -766,6 +831,26 @@ export class Layout {
       force_irreversible_actions: options.forceIrreversibleActions ?? false,
       force_blind_evaluation: options.forceBlindEvaluation ?? false,
       extra_caveats: options.extraCaveats ?? [],
+    });
+  }
+
+  /**
+   * Forks a privilege-attenuated child session, optionally appends `turn`/`deltas`, and
+   * compiles it while preserving this layout's `tokenScale` and `disclosure`.
+   */
+  forkAndCompile(
+    childExecutionId: string,
+    options: ForkSubagentOptions & { turn?: Turn; deltas?: readonly Delta[] } = {},
+  ): Compiled {
+    return this.#next("fork_and_compile", {
+      child_execution_id: childExecutionId,
+      allow_narrowed_tools: options.allowNarrowedTools ?? false,
+      allowed_tool_names: options.allowedToolNames ?? [],
+      force_irreversible_actions: options.forceIrreversibleActions ?? false,
+      force_blind_evaluation: options.forceBlindEvaluation ?? false,
+      extra_caveats: options.extraCaveats ?? [],
+      ops: turnOps(options.turn),
+      deltas: deltaSpecs(options.deltas),
     });
   }
 

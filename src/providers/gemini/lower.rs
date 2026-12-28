@@ -11,9 +11,12 @@ use crate::replay::{bound_state_for, is_replayable, is_signed_text_part};
 /// them.
 const RESERVED_REQUEST_KEYS: &[&str] = &[
     "cachedContent",
+    "cached_content",
     "contents",
     "generationConfig",
     "systemInstruction",
+    "system_instruction",
+    "tool_config",
     "tools",
 ];
 
@@ -209,6 +212,11 @@ fn emit_tools(b: &mut WireJsonBuilder, layout: &L2Layout) -> Result<(), L3Error>
 
 fn emit_tool_config(b: &mut WireJsonBuilder, layout: &L2Layout) -> Result<(), L3Error> {
     if let Some(tc) = &layout.request_params.tool_choice {
+        if layout.zone0_tool_catalog.is_empty() && layout.server_tools.is_empty() {
+            return Err(L3Error::ValidationFailed(
+                "Gemini tool_choice requires at least one declared or server tool".into(),
+            ));
+        }
         if layout.request_params.extra.contains_key("toolConfig") {
             return Err(L3Error::ValidationFailed(
                 "request_params.extra may not set `toolConfig` when typed tool_choice is set"
@@ -306,6 +314,11 @@ pub(crate) fn lower_cached_split(
     if cached_content_name.trim().is_empty() {
         return Err(L3Error::ValidationFailed(
             "cached_content_name must not be empty".into(),
+        ));
+    }
+    if ttl_seconds == Some(0) {
+        return Err(L3Error::ValidationFailed(
+            "Gemini cached content ttl_seconds must be greater than 0".into(),
         ));
     }
     if conversation_is_empty(layout) && layout.opening_turn.is_none() {

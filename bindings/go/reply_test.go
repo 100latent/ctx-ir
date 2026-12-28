@@ -82,7 +82,17 @@ func TestStreamGivesTheSameReplyHoweverItIsCut(t *testing.T) {
 	layout := must[*Compiled](t)(agent(Settings{}).Compile()).Layout
 	whole := must[*Reply](t)(layout.ParseReply([]byte(replyBody)))
 	data := []byte("data: " + strings.Join(replyEvents, "\n\ndata: ") + "\n\n")
-	want := []StreamDelta{{"reasoning", "Hm."}, {"text", "Let me "}, {"text", "look 📦"}}
+	wantWhole := []StreamDelta{
+		{Kind: "reasoning", Text: "Hm."},
+		{Kind: "text", Text: "Let me "},
+		{Kind: "text", Text: "look 📦"},
+		{Kind: "tool_call_start", ID: "c1", Name: "lookup"},
+		{Kind: "tool_call_arguments", ID: "c1", ArgumentsDelta: `{"id": "7", "n": 9007199254740993}`},
+	}
+	wantSplit := append([]StreamDelta(nil), wantWhole...)
+	// Stateless stream_deltas cannot carry the Anthropic content_block_start ID
+	// across separate Push calls when the start and delta events are split.
+	wantSplit[4].ID = ""
 	for _, size := range []int{1, 5, len(data)} {
 		stream := must[*ReplyStream](t)(layout.StreamReply())
 		var got []StreamDelta
@@ -91,8 +101,12 @@ func TestStreamGivesTheSameReplyHoweverItIsCut(t *testing.T) {
 			got = append(got, must[[]StreamDelta](t)(stream.Push(rest[:n]))...)
 			rest = rest[n:]
 		}
+		want := wantSplit
+		if size == len(data) {
+			want = wantWhole
+		}
 		if !reflect.DeepEqual(got, want) {
-			t.Errorf("deltas in pieces of %d: %v", size, got)
+			t.Errorf("deltas in pieces of %d: got %+v, want %+v", size, got, want)
 		}
 		if reply := must[*Reply](t)(stream.Finish()); !reflect.DeepEqual(reply, whole) {
 			t.Errorf("reply in pieces of %d: %+v", size, reply)
@@ -129,6 +143,25 @@ func TestStreamLengthCancellingInvalidUTF8(t *testing.T) {
 	want := []StreamDelta{{Kind: "text", Text: "\uFFFD"}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestDecodeToolDeltasIgnoresUnknownKinds(t *testing.T) {
+	raw := []json.RawMessage{
+		json.RawMessage(`{"kind":"tool_call_start","id":"tu_1","name":"lookup"}`),
+		json.RawMessage(`{"kind":"future_tool_event","id":123,"nested":{"ok":true}}`),
+		json.RawMessage(`{"kind":"tool_call_arguments","id":"tu_1","arguments_delta":"{\"id\":7}"}`),
+	}
+	got, err := decodeToolDeltas(raw)
+	if err != nil {
+		t.Fatalf("decodeToolDeltas failed: %v", err)
+	}
+	want := []StreamDelta{
+		{Kind: "tool_call_start", ID: "tu_1", Name: "lookup"},
+		{Kind: "tool_call_arguments", ID: "tu_1", ArgumentsDelta: `{"id":7}`},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
 

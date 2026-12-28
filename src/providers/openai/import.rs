@@ -50,6 +50,16 @@ pub fn import_openai_chat(
                                     let b64 = data
                                         .strip_prefix("data:application/pdf;base64,")
                                         .unwrap_or(data);
+                                    if b64.len() > crate::media::MAX_PDF_BASE64_LEN {
+                                        return Err(malformed(
+                                            &ppath,
+                                            format!(
+                                                "{} base64 bytes; the limit is {}",
+                                                b64.len(),
+                                                crate::media::MAX_PDF_BASE64_LEN
+                                            ),
+                                        ));
+                                    }
                                     let bytes = crate::media::base64_decode(b64)
                                         .map_err(|e| malformed(&ppath, e.to_string()))?;
                                     let atom = ContentAtom::pdf_bytes(&bytes, None)
@@ -68,6 +78,16 @@ pub fn import_openai_chat(
                                             ))
                                         }
                                     };
+                                    if data.len() > crate::media::MAX_AUDIO_BASE64_LEN {
+                                        return Err(malformed(
+                                            &ppath,
+                                            format!(
+                                                "{} base64 bytes; the limit is {}",
+                                                data.len(),
+                                                crate::media::MAX_AUDIO_BASE64_LEN
+                                            ),
+                                        ));
+                                    }
                                     let bytes = crate::media::base64_decode(data)
                                         .map_err(|e| malformed(&ppath, e.to_string()))?;
                                     let atom = ContentAtom::audio_bytes(mime, &bytes)
@@ -218,6 +238,29 @@ fn openai_text(content: &Value, path: &str) -> Result<String, ImportError> {
     }
 }
 
+fn openai_responses_input_file(p: &Value, path: &str) -> Result<ContentAtom, ImportError> {
+    if let Some(url) = p["file_url"].as_str() {
+        ContentAtom::pdf_url(url, None).map_err(|e| malformed(path, e.to_string()))
+    } else {
+        let data = p["file_data"].as_str().unwrap_or("");
+        let b64 = data
+            .strip_prefix("data:application/pdf;base64,")
+            .unwrap_or(data);
+        if b64.len() > crate::media::MAX_PDF_BASE64_LEN {
+            return Err(malformed(
+                path,
+                format!(
+                    "{} base64 bytes; the limit is {}",
+                    b64.len(),
+                    crate::media::MAX_PDF_BASE64_LEN
+                ),
+            ));
+        }
+        let bytes = crate::media::base64_decode(b64).map_err(|e| malformed(path, e.to_string()))?;
+        ContentAtom::pdf_bytes(&bytes, None).map_err(|e| malformed(path, e.to_string()))
+    }
+}
+
 /// Imports an OpenAI Responses API `input` (or `output`) item array into [`ImportedConversation`].
 /// `developer`/`system` items and optional `instructions` land in [`ImportedConversation::system`].
 pub fn import_openai_responses(
@@ -263,16 +306,19 @@ pub fn import_openai_responses(
                     Value::String(s) => ContentAtom::Text(s.clone()),
                     Value::Array(parts) => {
                         let mut texts = Vec::new();
-                        let mut first_image = None;
+                        let mut first_media = None;
                         for (pi, p) in parts.iter().enumerate() {
                             let ppath = format!("{path}.output[{pi}]");
                             match p["type"].as_str().unwrap_or("") {
                                 "input_text" | "output_text" | "text" => {
                                     texts.push(text_of(&p["text"], &ppath)?)
                                 }
-                                "input_image" if first_image.is_none() => {
+                                "input_image" if first_media.is_none() => {
                                     let url = p["image_url"].as_str().unwrap_or("");
-                                    first_image = Some(image_from_url(&ppath, url)?);
+                                    first_media = Some(image_from_url(&ppath, url)?);
+                                }
+                                "input_file" if first_media.is_none() => {
+                                    first_media = Some(openai_responses_input_file(p, &ppath)?);
                                 }
                                 other => {
                                     return Err(ImportError::UnsupportedContent {
@@ -282,15 +328,15 @@ pub fn import_openai_responses(
                                 }
                             }
                         }
-                        if let Some(img) = first_image {
+                        if let Some(media) = first_media {
                             if !texts.is_empty() {
                                 return Err(ImportError::UnsupportedContent {
                                     path: format!("{path}.output"),
-                                    kind: "mixed text and image in function_call_output"
+                                    kind: "mixed text and media in function_call_output"
                                         .to_string(),
                                 });
                             }
-                            img
+                            media
                         } else {
                             ContentAtom::Text(texts.join("\n"))
                         }
@@ -340,21 +386,7 @@ pub fn import_openai_responses(
                                             );
                                         }
                                         "input_file" => {
-                                            let atom = if let Some(url) = p["file_url"].as_str() {
-                                                ContentAtom::pdf_url(url, None)
-                                                    .map_err(|e| malformed(&ppath, e.to_string()))?
-                                            } else {
-                                                let data = p["file_data"].as_str().unwrap_or("");
-                                                let b64 = data
-                                                    .strip_prefix("data:application/pdf;base64,")
-                                                    .unwrap_or(data);
-                                                let bytes = crate::media::base64_decode(b64)
-                                                    .map_err(|e| {
-                                                        malformed(&ppath, e.to_string())
-                                                    })?;
-                                                ContentAtom::pdf_bytes(&bytes, None)
-                                                    .map_err(|e| malformed(&ppath, e.to_string()))?
-                                            };
+                                            let atom = openai_responses_input_file(p, &ppath)?;
                                             g.push(
                                                 TurnPartRole::UserText,
                                                 labels.user.clone(),

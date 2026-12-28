@@ -63,21 +63,17 @@ fn erase_handles_execution_and_subjects_zone3_zone0_fail_closed_and_opaque_tool_
             ),
             TurnPartNode::new(
                 "c0",
-                TurnPartRole::AssistantToolUse {
-                    call_id: "call_1".to_owned(),
-                    tool_name: "lookup".to_owned(),
-                    arguments: json!({"secret_ssn": "123-45-6789"}),
-                },
+                TurnPartRole::assistant_tool_use(
+                    "call_1",
+                    "lookup",
+                    json!({"secret_ssn": "123-45-6789"}),
+                ),
                 call_label,
                 "",
             ),
             TurnPartNode::new(
                 "r0",
-                TurnPartRole::ToolResult {
-                    call_id: "call_1".to_owned(),
-                    tool_name: "lookup".to_owned(),
-                    is_error: false,
-                },
+                TurnPartRole::tool_result("call_1", "lookup", false),
                 SecurityLabel::tool_output(),
                 "ok",
             ),
@@ -432,6 +428,11 @@ fn gateway_capabilities_streaming_headers_and_gemini_cached_split() {
     let gem = ContextBuilder::new(ProviderTarget::Gemini, "gemini-4-neon")
         .context_profile(ContextProfile::two_segment())
         .tool_choice(ctx_ir::l0::ToolChoice::Auto)
+        .tool(
+            "lookup",
+            "Look up a record.",
+            json!({"type": "object", "properties": {}}),
+        )
         .system("sys", "Be concise.")
         .retrieved(
             "doc",

@@ -1,0 +1,212 @@
+name: Release Test Gate
+
+on:
+  workflow_call:
+    inputs:
+      expected_tag:
+        description: Optional tag name (e.g. v0.3.0) to validate manifest versions against
+        type: string
+        required: false
+        default: ""
+  workflow_dispatch:
+    inputs:
+      expected_tag:
+        description: Optional tag name (e.g. v0.3.0) to validate manifest versions against
+        type: string
+        required: false
+        default: ""
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-gate:
+    name: Rust gate (matrix, docs, examples, package + unpack, deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Check manifest and lockfile versions are in sync
+        run: |
+          if [[ -n "${{ inputs.expected_tag }}" ]]; then
+            python3 scripts/check_versions.py "${{ inputs.expected_tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            python3 scripts/check_versions.py "${GITHUB_REF_NAME}"
+          else
+            python3 scripts/check_versions.py
+          fi
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy (default features lib + all targets)
+        run: |
+          cargo clippy --no-default-features --lib -- -D warnings
+          cargo clippy --all-targets -- -D warnings
+      - name: Run tests (no-default-features, all-targets, all-features, doc)
+        run: |
+          cargo test --no-default-features --lib
+          cargo test --all-targets
+          cargo test --all-features --all-targets
+          cargo test --doc
+      - name: Check rustdoc (-D warnings) for default and all features
+        run: |
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+      - name: Run Rust examples
+        run: |
+          cargo run --example compile_demo --features unstable-internals
+          cargo run --example agent_loop
+      - name: Package crate and verify unpacked tarball compiles and passes tests
+        run: |
+          cargo package --allow-dirty
+          CRATE_FILE="$(ls target/package/*.crate | head -n 1)"
+          UNPACK_DIR="$(mktemp -d)"
+          tar -xzf "${CRATE_FILE}" -C "${UNPACK_DIR}"
+          INNER_DIR="$(find "${UNPACK_DIR}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          cargo test --manifest-path "${INNER_DIR}/Cargo.toml" --features unstable-internals --lib
+          cargo test --manifest-path "${INNER_DIR}/Cargo.toml" --features unstable-internals --doc
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --all-features
+          command: check
+          command-arguments: advisories licenses bans
+
+  msrv-gate:
+    name: MSRV 1.85 gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: Check MSRV 1.85 (no-default-features lib + all targets)
+        run: |
+          cargo check --no-default-features --lib
+          cargo check --all-targets
+
+  compat-and-templates:
+    name: Compatibility & chat templates gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Chat template checks
+        run: |
+          python -m pip install jinja2==3.1.6
+          python scripts/chat_template_check.py
+      - name: Install cargo-semver-checks
+        run: cargo install cargo-semver-checks --version 0.52.0 --locked
+      - name: SemVer and golden wire checks
+        run: scripts/check_compatibility.sh
+
+  sdk-bindings-gate:
+    name: All 6 SDK bindings & examples gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: bindings/go/go.mod
+          cache-dependency-path: bindings/go/go.sum
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: maven
+          cache-dependency-path: bindings/java/pom.xml
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "27"
+          elixir-version: "1.18"
+      - name: bindings/core & workspace checks
+        working-directory: bindings
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p ctx-ir-wasm --target wasm32-unknown-unknown -- -D warnings
+          cargo test --locked -p ctx-ir-bindings-core
+      - name: Python wheel, tests, mypy & examples
+        working-directory: bindings/python
+        run: |
+          pip install "maturin>=1.9,<2" pytest mypy
+          maturin build --locked --out dist
+          pip install dist/*.whl
+          pytest
+          mypy python examples
+          python examples/compile_demo.py
+          python examples/agent_loop.py
+      - name: TypeScript build, tests, examples & pack dry-run
+        working-directory: bindings/js
+        run: |
+          npm ci
+          npm run build
+          npm test
+          npx tsc --noEmit -p examples
+          node examples/compile_demo.ts
+          node examples/agent_loop.ts
+          npm pack --dry-run
+      - name: Go WASM, vet, race tests & examples
+        working-directory: bindings/go
+        run: |
+          go generate
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
+          go run ./examples/compile_demo
+          go run ./examples/agent_loop
+      - name: Java & Kotlin package, tests & examples
+        working-directory: bindings/java
+        run: |
+          mvn -B -q package
+          JAR="$(ls target/ctx-ir-*.jar | grep -vE 'sources|javadoc' | head -n 1)"
+          mvn -B -q dependency:build-classpath -DincludeScope=test -Dmdep.outputFile=target/test-classpath.txt
+          javac --release 17 -Xlint:all -Werror \
+            -cp "${JAR}:$(cat target/test-classpath.txt)" \
+            -d target/examples examples/java/CompileDemo.java examples/java/AgentLoop.java
+          java -cp "target/examples:${JAR}:$(cat target/test-classpath.txt)" CompileDemo
+          java -cp "target/examples:${JAR}:$(cat target/test-classpath.txt)" AgentLoop
+          java -cp "target/test-classes:${JAR}:$(cat target/test-classpath.txt)" CompileDemoKt
+          java -cp "target/test-classes:${JAR}:$(cat target/test-classpath.txt)" AgentLoopKt
+      - name: C# format, tests & examples
+        working-directory: bindings/csharp
+        run: |
+          dotnet format --verify-no-changes src/CtxIr.csproj
+          dotnet test tests
+          dotnet run --project examples/CompileDemo
+          dotnet run --project examples/AgentLoop
+      - name: Elixir format, tests & examples
+        working-directory: bindings/elixir
+        run: |
+          mix format --check-formatted
+          mix test --warnings-as-errors
+          mix run examples/compile_demo.exs
+          mix run examples/agent_loop.exs
+
+  fuzz-gate:
+    name: Fuzz targets compile gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Check all fuzz target binaries compile
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins

@@ -41,6 +41,10 @@ defmodule CtxIr do
   @type content :: String.t() | Image.t() | term
   @type layout :: String.t()
   @type fact_status :: :verified | :disputed | :provisional
+  @type stream_delta ::
+          {:text | :reasoning, String.t()}
+          | {:tool_call_start, String.t(), String.t()}
+          | {:tool_call_arguments, String.t(), String.t()}
   @type result :: {:ok, Compiled.t()} | {:error, Error.t()}
 
   @providers %{
@@ -113,6 +117,8 @@ defmodule CtxIr do
       {tool, provenance} -> {tool, provenance}
     end)
   end
+
+  defp setting(:tool_choice, {:tool, name}), do: %{"Tool" => name}
 
   defp setting(name, value)
        when name in [
@@ -356,7 +362,9 @@ defmodule CtxIr do
   """
   @spec parse_reply(layout, String.t() | map) :: {:ok, Reply.t()} | {:error, Error.t()}
   def parse_reply(layout, body) when is_map(body), do: parse_reply(layout, JSON.encode!(body))
-  def parse_reply(layout, body), do: call_reply(:parse_reply, %{layout: layout, body: body})
+
+  def parse_reply(layout, body) when is_binary(body),
+    do: call_reply(:parse_reply, %{layout: layout, body: String.replace_invalid(body)})
 
   @doc "Loads a reply from its `json`."
   @spec load_reply(String.t()) :: {:ok, Reply.t()} | {:error, Error.t()}
@@ -377,11 +385,12 @@ defmodule CtxIr do
   end
 
   @doc """
-  Takes the next bytes, in pieces of any size. Returns the text they completed, as
-  `{:text, text}` and `{:reasoning, text}`.
+  Takes the next bytes, in pieces of any size. Returns the deltas they completed, as
+  `{:text, text}`, `{:reasoning, text}`, `{:tool_call_start, id, name}`, and
+  `{:tool_call_arguments, id, arguments_delta}`.
   """
   @spec push(ReplyStream.t(), binary) ::
-          {:ok, [{:text | :reasoning, String.t()}], ReplyStream.t()} | {:error, Error.t()}
+          {:ok, [stream_delta], ReplyStream.t()} | {:error, Error.t()}
   def push(%ReplyStream{} = stream, data) do
     stream = %{stream | received: [stream.received, data], pending: stream.pending <> data}
 
@@ -399,7 +408,12 @@ defmodule CtxIr do
         with {:ok, result} <- call(:stream_deltas, %{provider: stream.provider, data: lines}) do
           used = raw_consumed(raw, lines, result["consumed"])
           pending = binary_part(stream.pending, used, byte_size(stream.pending) - used)
-          {:ok, Enum.map(result["deltas"], &delta/1), %{stream | pending: pending}}
+
+          deltas =
+            Enum.flat_map(result["deltas"], &delta/1) ++
+              Enum.flat_map(result["tool_deltas"] || [], &tool_delta/1)
+
+          {:ok, deltas, %{stream | pending: pending}}
         end
     end
   end
@@ -434,12 +448,25 @@ defmodule CtxIr do
     end
   end
 
-  defp delta(%{"kind" => "text", "text" => text}), do: {:text, text}
-  defp delta(%{"kind" => "reasoning", "text" => text}), do: {:reasoning, text}
+  defp delta(%{"kind" => "text", "text" => text}), do: [{:text, text}]
+  defp delta(%{"kind" => "reasoning", "text" => text}), do: [{:reasoning, text}]
+  defp delta(_other), do: []
+
+  defp tool_delta(%{"kind" => "tool_call_start", "id" => id, "name" => name}),
+    do: [{:tool_call_start, id, name}]
+
+  defp tool_delta(%{
+         "kind" => "tool_call_arguments",
+         "id" => id,
+         "arguments_delta" => arguments_delta
+       }),
+       do: [{:tool_call_arguments, id, arguments_delta}]
+
+  defp tool_delta(_other), do: []
 
   @doc "Takes one event that a client library has already decoded. Otherwise like `push/2`."
   @spec push_event(ReplyStream.t(), map) ::
-          {:ok, [{:text | :reasoning, String.t()}], ReplyStream.t()} | {:error, Error.t()}
+          {:ok, [stream_delta], ReplyStream.t()} | {:error, Error.t()}
   def push_event(stream, event), do: push(stream, "data: #{JSON.encode!(event)}\n\n")
 
   @doc """
@@ -598,6 +625,15 @@ defmodule CtxIr do
         extra_caveats: []
       )
 
+    extra_caveats =
+      Enum.map(opts[:extra_caveats], fn
+        caveat when is_atom(caveat) and not is_boolean(caveat) and not is_nil(caveat) ->
+          camelize(caveat)
+
+        caveat ->
+          caveat
+      end)
+
     call(:fork_subagent, %{
       layout: layout,
       child_execution_id: child_execution_id,
@@ -605,7 +641,7 @@ defmodule CtxIr do
       allowed_tool_names: opts[:allowed_tool_names],
       force_irreversible_actions: opts[:force_irreversible_actions],
       force_blind_evaluation: opts[:force_blind_evaluation],
-      extra_caveats: opts[:extra_caveats]
+      extra_caveats: extra_caveats
     })
   end
 

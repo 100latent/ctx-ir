@@ -351,13 +351,23 @@ def test_a_stream_gives_the_same_reply(size):
     layout = agent().compile().layout
     stream, data = layout.stream_reply(), sse(ANTHROPIC_EVENTS)
     deltas = [d for i in range(0, len(data), size) for d in stream.push(data[i : i + size])]
-    assert [(d.kind, d.text) for d in deltas] == [
+    assert [(d.kind, d.text) for d in deltas if d.kind in ("reasoning", "text")] == [
         ("reasoning", "Hm."), ("text", "Let me "), ("text", "look 📦"),
+    ]
+    assert [(d.kind, d.id, d.name) for d in deltas if d.kind == "tool_call_start"] == [
+        ("tool_call_start", "c1", "lookup"),
+    ]
+    assert [d.arguments_delta for d in deltas if d.kind == "tool_call_arguments"] == [
+        '{"id": "7", "n": 9007199254740993}',
     ]
     assert stream.finish() == layout.parse_reply(ANTHROPIC_BODY)
 
     decoded = layout.stream_reply()
-    assert [d.text for e in ANTHROPIC_EVENTS for d in decoded.push_event(e)] == [d.text for d in deltas]
+    assert [
+        (d.kind, d.text, d.name, d.arguments_delta)
+        for e in ANTHROPIC_EVENTS
+        for d in decoded.push_event(e)
+    ] == [(d.kind, d.text, d.name, d.arguments_delta) for d in deltas]
     assert decoded.finish() == stream.finish()
 
 
@@ -656,11 +666,28 @@ def test_max_disclosure_and_error_detail():
         == "request"
     )
 
+    assert (
+        kind(
+            ContextBuilder(
+                "Anthropic",
+                "claude-sonnet-5-5",
+                tool_permissions={"publish": "safe"},
+                max_disclosure={"publish": "Public"},
+            )
+            .system("sys", "Be concise.")
+            .tool("publish", "Publish text.", {"type": "object"})
+            .user("internal note")
+            .compile
+        )
+        == "policy"
+    )
+
     layout = (
         ContextBuilder(
             "Anthropic",
             "claude-sonnet-5-5",
             tool_permissions={"publish": "safe"},
+            mixed_tool_rule="RefuseCalls",
             max_disclosure={"publish": "Public"},
         )
         .system("sys", "Be concise.")
@@ -752,9 +779,133 @@ def test_reply_stream_invalid_utf8_before_event_boundary():
     deltas = stream.push(b": \xff\n\n: partial\n")
     assert deltas == []
     deltas.extend(stream.push(b"\n" + sse(ANTHROPIC_EVENTS)))
-    assert [(d.kind, d.text) for d in deltas] == [
+    assert [(d.kind, d.text) for d in deltas if d.kind in ("reasoning", "text")] == [
         ("reasoning", "Hm."),
         ("text", "Let me "),
         ("text", "look 📦"),
     ]
+    assert [
+        (d.kind, d.id, d.name, d.arguments_delta)
+        for d in deltas
+        if d.kind.startswith("tool_call_")
+    ] == [
+        ("tool_call_start", "c1", "lookup", None),
+        ("tool_call_arguments", "c1", None, '{"id": "7", "n": 9007199254740993}'),
+    ]
     assert stream.finish() == layout.parse_reply(ANTHROPIC_BODY)
+
+
+def test_erase_layout_string_has_no_erased_plaintext_or_key_id():
+    first = agent().compile()
+    key_label = {
+        "authority": "UserInput",
+        "provenance": "SenderSupplied",
+        "content_key_ids": ["key-b1-secret"],
+    }
+    appended = first.layout.append(
+        deltas=[
+            Delta("d-secret", "PLAINTEXT_ERASE_ME", key_label),
+            Delta("d-keep", "PLAINTEXT_KEEP_ME", "app_state"),
+        ]
+    )
+    erased = appended.layout.erase(key_ids=["key-b1-secret"])
+    layout_json = erased.layout.to_json()
+    assert isinstance(layout_json, str)
+    assert "PLAINTEXT_ERASE_ME" not in layout_json
+    assert "key-b1-secret" not in layout_json
+    assert "PLAINTEXT_KEEP_ME" in layout_json
+
+
+def test_compaction_advice_default_settings():
+    compiled = agent().compile()
+    default_advice = compiled.layout.compaction_advice(incoming_tokens=100)
+    none_advice = compiled.layout.compaction_advice(None, 100)
+    empty_advice = compiled.layout.compaction_advice({}, 100)
+    assert default_advice == none_advice == empty_advice
+    assert default_advice["urgency"] == "NotNeeded"
+
+
+def test_reply_stream_tool_deltas():
+    layout = agent().compile().layout
+    stream = layout.stream_reply()
+    deltas = stream.push(sse(ANTHROPIC_EVENTS))
+    starts = [d for d in deltas if d.kind == "tool_call_start"]
+    args = [d for d in deltas if d.kind == "tool_call_arguments"]
+    assert [(d.id, d.name, d.arguments_delta) for d in starts] == [("c1", "lookup", None)]
+    assert [(d.id, d.name, d.arguments_delta) for d in args] == [
+        ("c1", None, '{"id": "7", "n": 9007199254740993}'),
+    ]
+    assert stream.finish() == layout.parse_reply(ANTHROPIC_BODY)
+
+
+def test_previously_untested_context_spec_fields():
+    import base64
+
+    # OpenAI Responses: include_encrypted_reasoning + reasoning_summary
+    resp_compiled = (
+        ContextBuilder(
+            "OpenAiResponses",
+            "gpt-6.2-sol",
+            include_encrypted_reasoning=True,
+            reasoning_summary="Concise",
+        )
+        .system("sys", "Be concise.")
+        .user("Explain briefly.")
+        .compile()
+    )
+    resp_body = json.loads(resp_compiled.body)
+    assert resp_body["include"] == ["reasoning.encrypted_content"]
+    assert resp_body["reasoning"]["summary"] == "concise"
+
+    # Gemini: include_thoughts + multimodal_tool_responses
+    png = Image.from_bytes(base64.b64decode(PNG_1X1), "image/png")
+    gem_compiled = (
+        ContextBuilder(
+            "Gemini",
+            "gemini-4-neon",
+            include_thoughts=True,
+            multimodal_tool_responses=True,
+        )
+        .system("sys", "Describe the image.")
+        .tool("screenshot", "Capture screen.", {"type": "object", "properties": {}})
+        .user("Take a screenshot.")
+        .tool_call("c1", "screenshot", {})
+        .tool_result("c1", "screenshot", png)
+        .compile()
+    )
+    gem_body = json.loads(gem_compiled.body)
+    assert gem_body["generationConfig"]["thinkingConfig"]["includeThoughts"] is True
+    fn_parts = [
+        p["functionResponse"]
+        for c in gem_body["contents"]
+        for p in c["parts"]
+        if "functionResponse" in p
+    ]
+    assert fn_parts and "parts" in fn_parts[0]
+
+    # Anthropic: capabilities override
+    caps = {
+        "provider": "Anthropic",
+        "max_cache_breakpoints": 2,
+        "reserved_tail_breakpoints": 0,
+        "cache_lookback_blocks": 10,
+        "min_cacheable_tokens": 1024,
+        "cache_key_param": False,
+        "replays_reasoning": True,
+        "thinking": "Adaptive",
+        "effort_levels": ["Low", "Medium", "High"],
+        "can_disable_reasoning": True,
+        "use_max_tokens_field": False,
+        "omit_false_tool_strict": False,
+        "omit_model_field": True,
+        "anthropic_version_body": "bedrock-2023-05-31",
+    }
+    cap_compiled = (
+        ContextBuilder("Anthropic", "claude-sonnet-5-5", capabilities=caps)
+        .system("sys", "Be concise.")
+        .user("Hello.")
+        .compile()
+    )
+    cap_body = json.loads(cap_compiled.body)
+    assert cap_body["anthropic_version"] == "bedrock-2023-05-31"
+    assert "model" not in cap_body

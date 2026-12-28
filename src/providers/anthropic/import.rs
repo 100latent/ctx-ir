@@ -175,6 +175,16 @@ fn anthropic_document(src: &Value, path: &str) -> Result<ContentAtom, ImportErro
                 ));
             }
             let data = src["data"].as_str().unwrap_or("");
+            if data.len() > crate::media::MAX_PDF_BASE64_LEN {
+                return Err(malformed(
+                    path,
+                    format!(
+                        "{} base64 bytes; the limit is {}",
+                        data.len(),
+                        crate::media::MAX_PDF_BASE64_LEN
+                    ),
+                ));
+            }
             let bytes =
                 crate::media::base64_decode(data).map_err(|e| malformed(path, e.to_string()))?;
             ContentAtom::pdf_bytes(&bytes, None).map_err(|e| malformed(path, e.to_string()))
@@ -203,41 +213,43 @@ fn anthropic_tool_result_content(content: &Value, path: &str) -> Result<ContentA
             if blocks.len() == 1 && blocks[0]["type"].as_str() == Some("image") {
                 return anthropic_image(&blocks[0]["source"], &format!("{path}.content[0]"));
             }
+            if blocks.len() == 1 && blocks[0]["type"].as_str() == Some("document") {
+                return anthropic_document(&blocks[0]["source"], &format!("{path}.content[0]"));
+            }
             let mut texts = Vec::new();
-            let mut first_image: Option<ContentAtom> = None;
+            let mut first_media: Option<ContentAtom> = None;
             for (i, b) in blocks.iter().enumerate() {
+                let ipath = format!("{path}.content[{i}]");
                 match b["type"].as_str() {
-                    Some("text") => {
-                        texts.push(text_of(&b["text"], &format!("{path}.content[{i}]"))?)
+                    Some("text") => texts.push(text_of(&b["text"], &ipath)?),
+                    Some("image") if first_media.is_none() => {
+                        first_media = Some(anthropic_image(&b["source"], &ipath)?);
                     }
-                    Some("image") if first_image.is_none() => {
-                        first_image = Some(anthropic_image(
-                            &b["source"],
-                            &format!("{path}.content[{i}]"),
-                        )?);
+                    Some("document") if first_media.is_none() => {
+                        first_media = Some(anthropic_document(&b["source"], &ipath)?);
                     }
-                    Some("image") => {
+                    Some("image" | "document") => {
                         return Err(ImportError::UnsupportedContent {
-                            path: format!("{path}.content[{i}]"),
-                            kind: "multiple images in a single tool_result".to_string(),
+                            path: ipath,
+                            kind: "multiple media blocks in a single tool_result".to_string(),
                         })
                     }
                     other => {
                         return Err(ImportError::UnsupportedContent {
-                            path: format!("{path}.content[{i}]"),
+                            path: ipath,
                             kind: format!("tool_result {}", other.unwrap_or("?")),
                         })
                     }
                 }
             }
-            if let Some(img) = first_image {
+            if let Some(media) = first_media {
                 if !texts.is_empty() {
                     return Err(ImportError::UnsupportedContent {
                         path: path.to_string(),
-                        kind: "mixed text and image in a single tool_result".to_string(),
+                        kind: "mixed text and media in a single tool_result".to_string(),
                     });
                 }
-                return Ok(img);
+                return Ok(media);
             }
             Ok(ContentAtom::Text(texts.join("\n")))
         }

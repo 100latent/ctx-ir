@@ -7,8 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+### Wire changes
+Prompt caches are reset once for requests that use these features:
+- Anthropic: MCP beta header updated from deprecated `mcp-client-2025-04-04` to `mcp-client-2025-11-20` (`mcp_servers` + `mcp_toolset`), and rolling `lookback_bp` is gated on `caps.reserved_tail_breakpoints > 0`.
+- OpenAI Responses: `ServerTool::RemoteMcp` emits `require_approval` when set (`Some(...)`) and `parse_responses` parses `"mcp_approval_request"` as a `ServerToolExchange` (tainting `ExternalWeb`).
+- All providers: `server_tools` participate in `compute_frozen_prefix_digest` when non-empty and are canonically sorted by JCS JSON when `sort_tools` is enabled.
+
 ### Minimum Rust version
 - Raised the minimum supported Rust version from 1.75 to 1.85, which current dependencies (`sha2` 0.11) need.
+
+### Pre-release SemVer, schema, security & release-gate fixes (v0.3.0)
+- **Public API & SemVer lock-in freeze (breaking)**:
+  - Bumped `L0_SCHEMA_VERSION = 2` (reads `1..=2`) and `LAYOUT_VERSION = 2` (reads `1..=2`).
+  - Changed `AuthorityTier::ALL`, `DisclosureScope::ALL`, `ProvenanceOrigin::ALL`, `OptionalZone::ALL` and `WIRE_*_MIME_TYPES` to `&'static [...]` slices.
+  - Added `#[non_exhaustive]` across extensible public structs and enum struct variants (`SecurityLabel`, `Retention`, `ContentAtom::{MediaRef, DigestOnlyRef}`, `TurnPartRole::{AssistantToolUse, ToolResult, AssistantReasoning}`, `HeuristicParams`, `WireFraming`, `BpeCounter`, `SourceState`, `StaleAction`, `StreamDelta::{ToolCallStart, ToolCallArguments}`, `StaleCause::SourceChanged`, `CacheBreak::History`, and error struct variants) with matching constructors/builders.
+  - Unified `MediaSource` back to `Base64` / `Url` with optional `detail` and `page_count` (`#[serde(alias)]` keeps `Base64WithOptions` / `UrlWithOptions` loading).
+  - Defaulted `StructuredOutput::strict` to `true` on serde deserialization.
+  - Re-exported `LiveErasureReport` at the crate root, added `docsrs` `doc(cfg)` on `Session::audit_manifest`, and resolved all default-feature rustdoc warnings (`-D warnings`).
+- **Security, erasure & disclosure enforcement**:
+  - `Session::erase` now scrubs `rendered_snapshot.layout` so erased plaintext never lingers in persisted `SessionSnapshot.rendered_layout`, while retaining `rendered_visible_floor` so post-erasure `authorize_tool_call` remains monotonic.
+  - Fixed `L2Layout::erase` over-erasure by dropping `aggregated_label` expansion and skipping `STALE_NOTICE_ID` expansion, and added post-erase `TailBudgetExceeded` verification.
+  - Under `MixedToolRule::RedactContent`, content exceeding `ToolPermissions::max_disclosure` is excluded fail-closed (no digest stub) with `IfcRefusalReason::ToolDisclosureExceeded` / `OmissionReason::ToolDisclosureBlocked`.
+  - Validated `ServerTool` definitions (`FileSearch.vector_store_ids` non-empty, `RemoteMcp.require_approval` values) and gated web-touching server tools (`WebSearch`, `UrlContext`, `RemoteMcp`) against `Confidential` / `max_disclosure` / policy egress rules in L1 and L2.
+  - Upgraded HMAC envelopes (`hmac_signing_input` / `binding_hmac_input`) with domain tags and length-prefixed `alg`/`kid`/`version`/`payload`, verifying signature/MAC before checking outer version.
+  - Hardened `audit` (`find_system_boundary_ranges` covers privileged provider keys; `verify_shredded_audit_internal` checks bounds and `slot_index` alignment).
+- **Providers, caching, streaming & importers**:
+  - Rejected `ttl_seconds == Some(0)` / `"0s"`; rejected Gemini `tool_choice` without tools; added Gemini snake_case reserved keys (`cached_content`, `system_instruction`, `tool_config`) and pre-decode base64 size caps across importers; shared `check_https_url` validation.
+  - Added PDF tool-result import in Anthropic (`document`) and OpenAI Responses (`input_file`); deduplicated repeated full function names in `ChatAccumulator`; avoided double-hashing opaque handles in `HistoryEditor` and `project_atom`; cleared `tool_choice` / `parallel_tool_calls` in `fork_subagent` when no tools survive.
+- **Bindings & 6-SDK parity**:
+  - `bindings/core`: added `WRAPPER_VERSION = 1` header-first check, persisted `rendered_visible_floor`, upgraded `SignLayout`/`VerifySignedLayout` to domain-separated `version: 1`, defaulted `StructuredOutputDto.strict` to `true`, and added `disclosure` to `CompileL0`.
+  - Python, TypeScript/JS, Go, Java/Kotlin, C#, and Elixir: added `tool_call_start` / `tool_call_arguments` stream delta decoding (ignoring unknown future kinds), B1 erasure assertions, and `ContextSpec` coverage; fixed JS conditional `web.d.ts` exports, Python explicit JSON field extraction + `CompactionSettings` default, Go `ReasoningSummary` constants + `TokenScalePtr`, Java null-collection guards, C# `StreamDeltaKind`, and Elixir atom `extra_caveats` camelization.
+- **Release automation & regression tests**:
+  - Added reusable `.github/workflows/release-test.yml` (`workflow_call` + `workflow_dispatch`) and upgraded `.github/workflows/release.yml` (gated on `release-test.yml`, `dry_run` default `true`, `python` in checksums, `github-release` job with `SHA256SUMS.txt`, safe `run:` secret/private-marker guards).
+  - Expanded `scripts/check_versions.py`, `scripts/bump_version.py`, and `scripts/check_compatibility.sh`, and added `tests/v030_release_regressions.rs`.
+- **Post-PR #44 audit rebase fixes**:
+  - Tightened `ifc::is_redacted_json` to strict per-key validation (rejecting arrays, internal keys `"d"`/`"h"`/`"id"`, non-`u64` numbers, and overflowing `string(len=...)`) and updated `is_redacted_atom` to check `DigestOnlyRef` and `Fact` directly.
+  - Unified strict `media::validate_https_url` (rejecting backslashes, empty hosts before `:port`, and malformed IPv6/ports) across media URLs, `providers::check::check_https_url`, and `l1::validate_server_tools` (`RemoteMcp`).
+  - Added `EncryptionScope::normalized` (called from `SecurityLabel::normalized`), rejected `ToolPermissions::max_disclosure` keys absent from `max_provenance` in `validate_policy`, verified `zone1_tenant_header` in `L2Layout::verify`, included `opening_turn` in `l2::measure_prefix_tokens`, and verified layouts before signing in `stored::to_signed_json` / `to_hmac_signed_json`.
+  - Hardened `audit::{plan_erasure, shred_bundle, verify_shredded_audit*}` to expand `security_label.content_key_ids` over non-dense `segment_map` entries and reject non-transitive shreds leaving erased keys intact; resolved `call_id` via `item_id` in OpenAI Responses streaming deltas; rejected OpenAI `tool_choice`/`parallel_tool_calls` without non-empty `tools`.
+  - `bindings/core` & SDKs: propagated stored `disclosure` to unlabeled tool outputs in `append_reply`; added `fork_and_compile` (preserving `token_scale` and `disclosure`); rejected leading `ReadFrom`/`DerivedFrom` before any history item and label-only `append` requests; allowed optional `label` on Zone 4 `memory`/`retrieved` units; accepted `Uint8Array` in JS `Layout.parseReply` and camelCase `CompactionSettings` in JS `Layout.compactionAdvice`; fixed Java `Image.ofUrl` null `mimeType` NPE; added Elixir `{:tool, name}` `tool_choice` mapping and UTF-8 sanitization in `parse_reply`; ignored `*.pyc` in `.gitignore`.
 
 ### Waves 0–3: Security hardening, provider controls, multimodal, server tools, caching, session/erasure, BPE, bindings, fuzzing & CI
 - **Security & soundness hardening**: tightened `is_redacted_json` key allowlist & digit-only length check; checked `compute_usable_budget`, Zone 3 `blind_evaluation`, Zone 4 `escaped_xml` + IFC redaction, cross-turn `call_id` uniqueness, and delta media validation in `L1Plan::verify` / `L2Layout::verify`; computed `attempt_taint` after `leading_trim`; omitted reasoning-only empty turns and mapped `HiredDelegationPrivateWithOutside` -> `OmissionReason::HiredDelegationMixBlocked`; updated `HistoryEditor` to match `opaque_handle` and re-redact stale parts; checked policy/taint, duplicate top-level `"role"` keys, and top-level `"tools"` in `audit::verify_independent_audit`; added `"cachedContent"` to Gemini reserved keys; propagated parent lineage in `fork_subagent`; auto-labeled imported assistant output in `ContextBuilder::import` (with `import_unlabeled` opt-out).

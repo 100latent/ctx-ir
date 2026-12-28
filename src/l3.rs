@@ -147,7 +147,7 @@ impl WireRequest {
                 betas.push("code-execution-2025-05-22");
             }
             if text.contains("\"mcp_toolset\"") {
-                betas.push("mcp-client-2025-04-04");
+                betas.push("mcp-client-2025-11-20");
             }
             if !betas.is_empty() {
                 headers.push(("anthropic-beta", betas.join(",")));
@@ -205,40 +205,49 @@ pub enum L3Error {
     SerializationError(String),
     EmptyConversation,
     InvalidGenerationBudget(String),
+    #[non_exhaustive]
     TemplateShapeMismatch {
         chunks: usize,
         slots: usize,
     },
+    #[non_exhaustive]
     SegmentCountMismatch {
         expected: usize,
         actual: usize,
     },
+    #[non_exhaustive]
     SlotIndexMismatch {
         expected: usize,
         actual: usize,
     },
+    #[non_exhaustive]
     SlotDigestMismatch {
         slot_index: usize,
         expected: String,
         actual: String,
     },
+    #[non_exhaustive]
     InvalidUtf8Segment {
         slot_index: usize,
     },
+    #[non_exhaustive]
     InvalidJsonSegment {
         slot_index: usize,
         detail: String,
     },
+    #[non_exhaustive]
     EnvelopeMismatch {
         detail: String,
     },
     ValidationFailed(String),
     /// The model does not support the [`Reasoning`](crate::reasoning::Reasoning) setting.
+    #[non_exhaustive]
     UnsupportedReasoning {
         model_id: String,
         detail: String,
     },
     /// The lowered request, as measured by the oracle, exceeds the usable input budget.
+    #[non_exhaustive]
     FinalBudgetExceeded {
         measured_tokens: u32,
         usable_budget: u32,

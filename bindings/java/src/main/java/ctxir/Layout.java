@@ -42,6 +42,9 @@ public record Layout(String json) {
     }
 
     private static List<Map<String, Object>> specs(List<Delta> deltas) {
+        if (deltas == null || deltas.isEmpty()) {
+            return List.of();
+        }
         return deltas.stream()
                 .<Map<String, Object>>map(delta -> {
                     Map<String, Object> spec = new LinkedHashMap<>();
@@ -91,25 +94,27 @@ public record Layout(String json) {
      */
     public Compiled appendReply(
             Reply reply, List<ToolOutput> outputs, Turn then, List<Delta> deltas, List<String> derivedFrom) {
-        List<Map<String, Object>> results = outputs.stream()
-                .map(output -> {
-                    Map<String, Object> spec = new LinkedHashMap<>();
-                    spec.put("call_id", output.callId());
-                    spec.put("content", History.content(output.content()));
-                    spec.put("label", output.label());
-                    spec.put("is_error", output.isError());
-                    if (output.sources() != null && !output.sources().isEmpty()) {
-                        spec.put("sources", output.sources());
-                    }
-                    return spec;
-                })
-                .toList();
+        List<Map<String, Object>> results = outputs == null
+                ? List.of()
+                : outputs.stream()
+                        .map(output -> {
+                            Map<String, Object> spec = new LinkedHashMap<>();
+                            spec.put("call_id", output.callId());
+                            spec.put("content", History.content(output.content()));
+                            spec.put("label", output.label());
+                            spec.put("is_error", output.isError());
+                            if (output.sources() != null && !output.sources().isEmpty()) {
+                                spec.put("sources", output.sources());
+                            }
+                            return spec;
+                        })
+                        .toList();
         return Compiled.from(call(
                 "append_reply",
                 Map.of(
                         "reply", reply.json(),
                         "outputs", results,
-                        "derived_from", derivedFrom,
+                        "derived_from", derivedFrom == null ? List.of() : derivedFrom,
                         "ops", ops(then),
                         "deltas", specs(deltas))));
     }
@@ -136,7 +141,12 @@ public record Layout(String json) {
     public Compiled compact(int turns, String summaryId, String summary, List<Fact> facts, List<Label> sources) {
         return Compiled.from(call(
                 "compact",
-                Map.of("turns", turns, "summary_id", summaryId, "summary", summary, "facts", facts, "sources", sources)));
+                Map.of(
+                        "turns", turns,
+                        "summary_id", summaryId,
+                        "summary", summary,
+                        "facts", facts == null ? List.of() : facts,
+                        "sources", sources == null ? List.of() : sources)));
     }
 
     /**

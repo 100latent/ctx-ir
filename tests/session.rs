@@ -83,10 +83,10 @@ fn a_session_sends_the_same_bytes_as_the_functions_it_wraps() {
             .unwrap();
         assert_eq!(session.layout(), &layout.unwrap());
         let (_, step) = session.render().unwrap();
-        assert_eq!(
+        assert!(matches!(
             step.cache_change.unwrap().first_break,
-            Some(CacheBreak::History { index: 0 })
-        );
+            Some(CacheBreak::History { index: 0, .. })
+        ));
     }
 }
 
