@@ -193,6 +193,7 @@ jobs:
         working-directory: bindings/go
         run: |
           go generate
+          gofmt -d .
           test -z "$(gofmt -l .)"
           go vet ./...
           go test -race ./...
@@ -265,4 +266,6 @@ jobs:
         uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          arguments: --all-features check advisories licenses bans
+          arguments: --all-features
+          command: check
+          command-arguments: advisories licenses bans

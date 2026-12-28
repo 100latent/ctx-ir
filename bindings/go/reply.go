@@ -77,15 +77,15 @@ func ParseStoredReply(text string) (*Reply, error) {
 
 func reply(name string, args map[string]any) (*Reply, error) {
 	var r struct {
-		ID                 string          `json:"id"`
-		Model              string          `json:"model"`
-		Text               string          `json:"text"`
-		Reasoning          string          `json:"reasoning"`
-		ToolCalls          []ToolCall      `json:"tool_calls"`
-		StopReason         StopReason      `json:"stop_reason"`
-		OtherStopReason    string          `json:"other_stop_reason"`
-		Usage              *Usage          `json:"usage"`
-		DiscardedToolCalls int             `json:"discarded_tool_calls"`
+		ID                  string            `json:"id"`
+		Model               string            `json:"model"`
+		Text                string            `json:"text"`
+		Reasoning           string            `json:"reasoning"`
+		ToolCalls           []ToolCall        `json:"tool_calls"`
+		StopReason          StopReason        `json:"stop_reason"`
+		OtherStopReason     string            `json:"other_stop_reason"`
+		Usage               *Usage            `json:"usage"`
+		DiscardedToolCalls  int               `json:"discarded_tool_calls"`
 		Label               json.RawMessage   `json:"label"`
 		Citations           []json.RawMessage `json:"citations"`
 		ServerToolExchanges []json.RawMessage `json:"server_tool_exchanges"`

@@ -104,13 +104,14 @@ func main() {
 		log.Fatalf("expected preserved prefix after delta: %s", cache.Summary)
 	}
 
+	facts := []ctxir.Fact{
+		{ID: "fact-sla-confirmed", Statement: "SLA-99 dual sign-off confirmed.", Status: ctxir.Verified},
+	}
 	compacted, err := delta.Layout.Compact(ctxir.Compaction{
 		Turns:     1,
 		SummaryID: "summary-t0",
 		Summary:   "Confirmed SLA-99 requires dual sign-off.",
-		Facts: []ctxir.Fact{
-			{ID: "fact-sla-confirmed", Statement: "SLA-99 dual sign-off confirmed.", Status: ctxir.Verified},
-		},
+		Facts:     facts,
 	})
 	if err != nil {
 		log.Fatal(err)
