@@ -108,7 +108,7 @@ jobs:
           # The oldest supported version; the wheel is abi3.
           python-version: "3.10"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
