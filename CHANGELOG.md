@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **`Session::authorize_tool_call` (F75)**: after checking the rendered snapshot and floor, also checks the session's current policy (so `tighten_policy` applies immediately before the next render) against the rendered visible label/floor and any web-touching server tools.
+- **OpenAI Chat `url_citation` taint (F79)**: `parse_chat` now parses `message.annotations` entries with `type == "url_citation"` into `citations` and `ServerToolExchange::new("url_citation", ...)` (included in `taints_external_web()`).
+- **Gemini reserved alias (F76)**: added `"generation_config"` to Gemini `RESERVED_REQUEST_KEYS`.
+- **Canonical `RawJson` (F26)**: `materialize` now verifies `canonicalize_json_value(&val)` matches the raw bytes verbatim for `SlotEncoding::RawJson`, rejecting duplicate keys, unicode-escaped keys, non-canonical numbers, and internal whitespace.
+- **WASM UTF-8 (F58)**: `ctx_ir_handle` rejects invalid UTF-8 request bytes with a `request` error instead of `from_utf8_lossy`.
+- **CI permissions (F37)**: added top-level `permissions: contents: read` to `.github/workflows/ci.yml`.
+
+### Fixed
+- **`Session::tighten_policy` (F39 partial)**: updates `self.l0_digest` to `res.receipt.l0_digest` after recompiling under the tighter policy.
+- **`import_gemini_contents` (F20)**: tracks used call IDs so generated `gemini-call-N` IDs never collide with explicit `functionCall.id` values.
+- **JS `refuseNonFinite` (F71)**: exported `refuseNonFinite` from `bindings/js/src/core.ts` and passed it to `JSON.stringify` in `ReplyStream.pushEvent` and `Layout.parseReply`.
+- **Compatibility & calibration scripts (F36 partial, F73, F74)**: `scripts/check_compatibility.sh` uses `--diff-filter=MDRT` and anchors `Wire changes` headings; `scripts/token_calibration.py` preserves `sources.anthropic` metadata when reusing cached counts; `scripts/chat_template_check.py` docstring accurately describes `passthrough` mode.
+- **Fuzz target (F63)**: added a payload-derived-digest `RawJson` single-slot template to `fuzz/fuzz_targets/lift_envelope.rs`.
+- **Regression suites**: added `tests/soundness_audit_2.rs` (34 tests) and `bindings/core/tests/soundness_audit_2.rs` (3 tests), covering both the re-applied fixes above and regression guards for findings resolved in `0.3.0`.
+
 ### Added
 - `ContextBuilder::pinned_group` and `L0ContextInput::pinned_group` (`l0::PinnedGroup`): units that share a token cap of their own and are each kept whole or left out, in the order given, before the other optional content is fitted. New errors `CompileError::PinnedGroupOverCap` and `L0Error::InvalidPinnedGroup`, and `BudgetAllocation::pinned_group_used` in the receipt. Requests without a group are unchanged. The language bindings have no builder method for it yet; a raw input passed to `compile_l0` can carry one. ctx-ir 0.3.0 and older ignore the group in a stored input.
 

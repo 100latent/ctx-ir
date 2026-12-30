@@ -84,9 +84,11 @@ def main():
     gemma = gemma_processor(args.gemma_model)
     claude = anthropic_counter(args.anthropic_model)
 
+    old_data = {}
     old = {}
     if OUT.exists():
-        old = {s["name"]: s for s in json.loads(OUT.read_text())["samples"]}
+        old_data = json.loads(OUT.read_text())
+        old = {s["name"]: s for s in old_data.get("samples", [])}
 
     samples = []
     for name, text in SAMPLES.items():
@@ -102,11 +104,16 @@ def main():
             entry["anthropic"] = old[name]["anthropic"]
         samples.append(entry)
 
+    old_anthropic_meta = old_data.get("sources", {}).get("anthropic")
     meta = {
         "openai": "tiktoken o200k_base",
         "gemini": "gemma3_cleaned_262144_v2.spiece.model (sentencepiece, no BOS)",
-        "anthropic": f"/v1/messages/count_tokens, model {args.anthropic_model}, "
-        "minus the framing of a one-token message",
+        "anthropic": (
+            f"/v1/messages/count_tokens, model {args.anthropic_model}, "
+            "minus the framing of a one-token message"
+            if claude or not old_anthropic_meta
+            else old_anthropic_meta
+        ),
     }
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(

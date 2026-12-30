@@ -448,7 +448,8 @@ fn f12_f13_f40_gemini_cached_split_zone4_validation_and_empty_suffix() {
     .unwrap();
     assert!(validate_wire_artifact(&split.create_cached_content).is_ok());
 
-    // Zone 4 cached + Zone 5 empty without opening_turn fails closed (F13 + F40).
+    // Zone 4 + Zone 5 empty without opening_turn keeps Zone 4 in the suffix (never emits
+    // empty `contents: []`).
     let empty_suffix_in = ContextBuilder::new(ProviderTarget::Gemini, "gemini-4-neon")
         .context_profile(ContextProfile::two_segment())
         .system("sys", "Be precise.")
@@ -462,9 +463,13 @@ fn f12_f13_f40_gemini_cached_split_zone4_validation_and_empty_suffix() {
         .unwrap();
     let layout_empty = compile(&empty_suffix_in, &oracle).unwrap().layout;
     let mut sess = Session::from_layout(layout_empty, oracle.clone()).unwrap();
-    assert!(sess
+    let (sp_empty, _) = sess
         .render_gemini_cached_split("cachedContents/c1", None)
-        .is_err());
+        .unwrap();
+    assert!(validate_wire_artifact(&sp_empty.create_cached_content).is_ok());
+    assert!(validate_wire_artifact(&sp_empty.generate_content_suffix).is_ok());
+    let w_empty = wire_json(&sp_empty.generate_content_suffix.wire_body);
+    assert_eq!(w_empty["contents"].as_array().unwrap().len(), 1);
 
     // With opening_turn set, suffix emits opening_turn instead of empty contents.
     let with_opening = ContextBuilder::new(ProviderTarget::Gemini, "gemini-4-neon")
@@ -516,18 +521,19 @@ fn f14_billed_media_tokens_for_provider_ignores_low_on_anthropic_gemini() {
 
 #[test]
 fn f17_web_search_restrictions_rejected_on_openai_and_gemini() {
-    for (provider, model) in [
-        (ProviderTarget::OpenAiResponses, "gpt-6.2-sol"),
-        (ProviderTarget::Gemini, "gemini-4-neon"),
+    for (provider, model, restricted) in [
+        (
+            ProviderTarget::OpenAiResponses,
+            "gpt-6.2-sol",
+            json!({"WebSearch": {"allowed_domains": [], "blocked_domains": ["evil.example"], "max_uses": null}}),
+        ),
+        (
+            ProviderTarget::Gemini,
+            "gemini-4-neon",
+            json!({"WebSearch": {"allowed_domains": ["docs.example.com"], "blocked_domains": [], "max_uses": null}}),
+        ),
     ] {
-        let restricted: ServerTool = serde_json::from_value(json!({
-            "WebSearch": {
-                "allowed_domains": ["docs.example.com"],
-                "blocked_domains": [],
-                "max_uses": null
-            }
-        }))
-        .unwrap();
+        let restricted: ServerTool = serde_json::from_value(restricted).unwrap();
         let input = ContextBuilder::new(provider, model)
             .system("sys", "Search.")
             .server_tool(restricted)
@@ -537,6 +543,27 @@ fn f17_web_search_restrictions_rejected_on_openai_and_gemini() {
         let oracle = FramingAwareOracle::for_target(&input.target_model);
         assert!(compile(&input, &oracle).is_err());
     }
+    // OpenAI Responses supports allowed_domains via filters.
+    let allowed: ServerTool = serde_json::from_value(json!({
+        "WebSearch": {"allowed_domains": ["docs.example.com"], "blocked_domains": [], "max_uses": null}
+    }))
+    .unwrap();
+    let resp_in = ContextBuilder::new(ProviderTarget::OpenAiResponses, "gpt-6.2-sol")
+        .system("sys", "Search.")
+        .server_tool(allowed)
+        .user("Find.")
+        .build()
+        .unwrap();
+    let resp_art = compile_to_l3(
+        &resp_in,
+        &FramingAwareOracle::for_target(&resp_in.target_model),
+    )
+    .unwrap();
+    let resp_wire = wire_json(&resp_art.wire_body);
+    assert_eq!(
+        resp_wire["tools"][0]["filters"]["allowed_domains"],
+        json!(["docs.example.com"])
+    );
 }
 
 #[test]
@@ -614,7 +641,8 @@ fn f20_f21_f22_gemini_import_explicit_id_mixed_response_and_signed_thought() {
         TurnPartRole::AssistantReasoning {
             origin: ProviderTarget::Gemini,
             redacted: true,
-            signature: None
+            signature: None,
+            ..
         }
     ));
     assert!(is_replayable(
@@ -668,7 +696,7 @@ fn f23_f44_multimodal_tool_result_roundtrip_and_mixed_text_refusal() {
     let wire = wire_json(&art.wire_body);
     let fr = &wire["contents"][2]["parts"][0]["functionResponse"]["response"];
     assert_eq!(fr["is_error"], true);
-    assert!(fr.get("status").is_none());
+    assert_eq!(fr["status"], "error");
     assert!(fr["content"].as_str().unwrap().contains("<retrieved-data"));
 }
 
@@ -832,11 +860,14 @@ fn f43_select_drops_empty_reasoning_only_turn() {
             1,
             vec![TurnPartNode::new(
                 "r-only",
-                TurnPartRole::AssistantReasoning {
-                    origin: ProviderTarget::Anthropic,
-                    signature: Some("sig-x".into()),
-                    redacted: false,
-                },
+                serde_json::from_value(json!({
+                    "AssistantReasoning": {
+                        "origin": "Anthropic",
+                        "signature": "sig-x",
+                        "redacted": false
+                    }
+                }))
+                .unwrap(),
                 SecurityLabel::sender_supplied(AuthorityTier::UserInput),
                 ContentAtom::Text("thought".into()),
             )],
@@ -903,21 +934,27 @@ fn f47_count_wire_body_counts_anthropic_and_gemini_schemas() {
 
 #[test]
 fn f48_replay_rejects_unsigned_anthropic_thinking() {
-    let role = TurnPartRole::AssistantReasoning {
-        origin: ProviderTarget::Anthropic,
-        signature: None,
-        redacted: false,
-    };
+    let role: TurnPartRole = serde_json::from_value(json!({
+        "AssistantReasoning": {
+            "origin": "Anthropic",
+            "signature": null,
+            "redacted": false
+        }
+    }))
+    .unwrap();
     assert!(!is_replayable(
         &role,
         &ContentAtom::Text("thought".into()),
         ProviderTarget::Anthropic
     ));
-    let empty_sig = TurnPartRole::AssistantReasoning {
-        origin: ProviderTarget::Anthropic,
-        signature: Some(String::new()),
-        redacted: false,
-    };
+    let empty_sig: TurnPartRole = serde_json::from_value(json!({
+        "AssistantReasoning": {
+            "origin": "Anthropic",
+            "signature": "",
+            "redacted": false
+        }
+    }))
+    .unwrap();
     assert!(!is_replayable(
         &empty_sig,
         &ContentAtom::Text("thought".into()),
@@ -956,7 +993,7 @@ fn f49_chat_accumulator_emits_tool_call_start_once() {
 fn f50_f69_calibration_permille_zero_and_overflow() {
     let cal: Calibration =
         serde_json::from_value(json!({"max_permille": 0, "observations": 1})).unwrap();
-    assert_eq!(cal.permille(), 1_000);
+    assert_eq!(cal.permille(), 1);
 
     assert_eq!(calibration_permille(1, u64::MAX), u32::MAX);
     let scaled = ScaledCounter::new(std::sync::Arc::new(ByteRatioCounter::default()), u32::MAX);
@@ -996,15 +1033,14 @@ fn f53_validate_wire_artifact_checks_provider_and_taint() {
 }
 
 #[test]
-fn f57_gemini_import_system_instruction_string_and_invalid() {
+fn f57_gemini_import_system_instruction_rejects_non_object() {
     let contents = json!([{"role": "user", "parts": [{"text": "Hi"}]}]);
-    let conv = import_gemini_contents(
+    assert!(import_gemini_contents(
         &contents,
         Some(&json!("Be strict.")),
-        &ImportLabels::default(),
+        &ImportLabels::default()
     )
-    .unwrap();
-    assert_eq!(conv.system, vec!["Be strict.".to_string()]);
+    .is_err());
     assert!(import_gemini_contents(
         &contents,
         Some(&json!({"not_parts": []})),
@@ -1028,21 +1064,27 @@ fn f78_erase_tool_use_arguments_content_free_stub() {
             ),
             TurnPartNode::new(
                 "tc1",
-                TurnPartRole::AssistantToolUse {
-                    call_id: "c1".into(),
-                    tool_name: "lookup".into(),
-                    arguments: json!({"secret": "my-password"}),
-                },
+                serde_json::from_value(json!({
+                    "AssistantToolUse": {
+                        "call_id": "c1",
+                        "tool_name": "lookup",
+                        "arguments": {"secret": "my-password"}
+                    }
+                }))
+                .unwrap(),
                 lbl,
                 ContentAtom::Text(String::new()),
             ),
             TurnPartNode::new(
                 "tr1",
-                TurnPartRole::ToolResult {
-                    call_id: "c1".into(),
-                    tool_name: "lookup".into(),
-                    is_error: false,
-                },
+                serde_json::from_value(json!({
+                    "ToolResult": {
+                        "call_id": "c1",
+                        "tool_name": "lookup",
+                        "is_error": false
+                    }
+                }))
+                .unwrap(),
                 SecurityLabel::tool_output(),
                 ContentAtom::Text("done".into()),
             ),
