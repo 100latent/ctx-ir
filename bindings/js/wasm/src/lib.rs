@@ -32,9 +32,16 @@ pub unsafe extern "C" fn ctx_ir_free(ptr: *mut u8, len: usize) {
 pub unsafe extern "C" fn ctx_ir_handle(ptr: *mut u8, len: usize) -> u64 {
     // SAFETY: the caller hands over a buffer from `ctx_ir_alloc`.
     let request = unsafe { take(ptr, len) };
-    let response = ctx_ir_bindings_core::handle_enveloped(&String::from_utf8_lossy(&request))
-        .into_bytes()
-        .into_boxed_slice();
+    let response = match std::str::from_utf8(&request) {
+        Ok(text) => ctx_ir_bindings_core::handle_enveloped(text),
+        Err(e) => {
+            let msg = format!("request is not valid UTF-8: {e}");
+            let escaped = msg.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("{{\"error\":{{\"kind\":\"request\",\"message\":\"{escaped}\"}}}}")
+        }
+    }
+    .into_bytes()
+    .into_boxed_slice();
     drop(request);
     let len = response.len() as u64;
     let ptr = Box::into_raw(response).cast::<u8>() as usize as u64;

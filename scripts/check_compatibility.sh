@@ -26,11 +26,11 @@ fi
 echo "Baseline: $baseline"
 failed=0
 
-changed_goldens="$(git diff --name-only --diff-filter=MDR "$baseline" -- tests/golden)"
+changed_goldens="$(git diff --name-only --diff-filter=MDRT "$baseline" -- tests/golden)"
 if [[ -n "$changed_goldens" ]]; then
   # Pass if CHANGELOG.md adds a 'Wire changes' heading OR adds lines under an existing
   # '### Wire changes' heading in the diff (e.g. second PR adding bullets under [Unreleased]).
-  if git diff "$baseline" -- CHANGELOG.md | grep -Eq '^\+#+ Wire changes'; then
+  if git diff "$baseline" -- CHANGELOG.md | grep -Eq '^\+#{2,4} Wire changes[[:space:]]*$'; then
     echo "Provider requests changed, and the changelog adds a 'Wire changes' section."
   elif awk '/^## \[Unreleased\]/{u=1; next} /^## \[/{u=0} u && /^### Wire changes/{w=1; next} w && /^###/{w=0} w && /^- /{found=1} END{exit !found}' CHANGELOG.md \
     && git diff "$baseline" -- CHANGELOG.md | grep -Eq '^\+- '; then

@@ -209,7 +209,7 @@ impl AttemptPolicy {
     }
 
     /// The most tainted provenance `tool` may act under, or `None` when it is not listed.
-    fn tool_limit(&self, tool: &str) -> Option<ProvenanceOrigin> {
+    pub(crate) fn tool_limit(&self, tool: &str) -> Option<ProvenanceOrigin> {
         let listed = match &self.tool_permissions {
             Some(p) => *p.max_provenance.get(tool)?,
             None => ProvenanceOrigin::ExternalWeb,

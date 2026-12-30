@@ -8,8 +8,9 @@ Inputs:
   tests/data/chat_templates/*.jinja        templates (see the README there)
 
 Each request is rendered two ways:
-  passthrough  messages as sent: plain `apply_chat_template`, and vLLM before it learned
-               to rewrite `developer` messages.
+  passthrough  plain `apply_chat_template` without rewriting `developer` messages,
+               with tool-call arguments parsed to objects (templates iterate them with
+               `.items()` / `|items`).
   vllm-0.34    vLLM 0.34's preprocessing: `developer` messages become one leading
                `system` message when the template does not mention `developer`
                (vllm/renderers/hf.py, _convert_developer_to_system and

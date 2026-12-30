@@ -303,6 +303,7 @@ impl ServerToolExchange {
                 | "mcp_tool_result"
                 | "grounding"
                 | "url_context"
+                | "url_citation"
         )
     }
 }

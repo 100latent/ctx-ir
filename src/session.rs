@@ -332,6 +332,59 @@ impl<O: MeasureOracle> Session<O> {
                 }
             }
         }
+        // Apply current policy (e.g. from tighten_policy) immediately, still evaluated
+        // against the rendered visible label/floor so unrendered appends stay TOCTOU-free.
+        self.layout
+            .verify()
+            .map_err(ToolCallRefusal::InvalidLayout)?;
+        let rendered_vis = self.rendered_snapshot.layout.visible_label();
+        let eff_vis = match &self.rendered_visible_floor {
+            Some(floor) => rendered_vis.join(floor).normalized(),
+            None => rendered_vis,
+        };
+        let eff_policy = &self.layout.policy;
+        let offered_now = self
+            .layout
+            .zone0_tool_catalog()
+            .iter()
+            .any(|t| t.tool.name == tool);
+        let max_now = match eff_policy.tool_limit(tool) {
+            Some(max) if offered_now => max,
+            _ => return Err(ToolCallRefusal::NotOffered { tool: tool.into() }),
+        };
+        let touches_web = self
+            .rendered_snapshot
+            .layout
+            .server_tools()
+            .iter()
+            .chain(self.layout.server_tools().iter())
+            .any(|s| s.touches_external_web());
+        let vis_prov = if touches_web {
+            eff_vis.provenance.max(ProvenanceOrigin::ExternalWeb)
+        } else {
+            eff_vis.provenance
+        };
+        if vis_prov > max_now {
+            return Err(ToolCallRefusal::ContentAboveLimit {
+                tool: tool.into(),
+                max: max_now,
+                visible: vis_prov,
+            });
+        }
+        if let Some(max_disc) = eff_policy
+            .tool_permissions
+            .as_ref()
+            .and_then(|p| p.max_disclosure.get(tool))
+            .copied()
+        {
+            if eff_vis.disclosure > max_disc {
+                return Err(ToolCallRefusal::DisclosureAboveLimit {
+                    tool: tool.into(),
+                    max: max_disc,
+                    visible: eff_vis.disclosure,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -489,6 +542,7 @@ impl<O: MeasureOracle> Session<O> {
         l0.policy = tighter;
         let res = compile(&l0, &self.oracle)?;
         self.layout = res.layout;
+        self.l0_digest = res.receipt.l0_digest.clone();
         self.changed_since_request = true;
         Ok(())
     }

@@ -80,7 +80,7 @@ function exports(): Exports {
 }
 
 /** JSON.stringify turns NaN and Infinity into null, which would drop a setting silently. */
-function refuseNonFinite(key: string, value: unknown): unknown {
+export function refuseNonFinite(key: string, value: unknown): unknown {
   if (typeof value === "number" && !Number.isFinite(value)) {
     throw new TypeError(`${key} must be a finite number`);
   }
