@@ -14,6 +14,7 @@ const RESERVED_REQUEST_KEYS: &[&str] = &[
     "cached_content",
     "contents",
     "generationConfig",
+    "generation_config",
     "systemInstruction",
     "system_instruction",
     "tool_config",

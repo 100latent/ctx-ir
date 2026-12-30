@@ -4,7 +4,7 @@
  * read the same way.
  */
 
-import { call } from "./core.js";
+import { call, refuseNonFinite } from "./core.js";
 
 export { CtxIrError, type BudgetShortfall, type ErrorKind } from "./core.js";
 
@@ -640,7 +640,9 @@ export class ReplyStream {
 
   /** Takes one event that a client library has already decoded. */
   pushEvent(event: object): StreamDelta[] {
-    return this.push(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+    return this.push(
+      new TextEncoder().encode(`data: ${JSON.stringify(event, refuseNonFinite)}\n\n`),
+    );
   }
 
   /**
@@ -699,7 +701,7 @@ export class Layout {
         ? body
         : body instanceof Uint8Array
           ? new TextDecoder().decode(body)
-          : JSON.stringify(body);
+          : JSON.stringify(body, refuseNonFinite);
     return new Reply(call("parse_reply", { layout: this.#json, body: text }));
   }
 

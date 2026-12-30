@@ -92,6 +92,22 @@ pub(crate) fn parse_chat(body: &Value) -> Result<Reply, ResponseError> {
         Some(other) => StopReason::Other(other.to_string()),
         None => return Err(malformed("choices[0].finish_reason", "expected a string")),
     };
+    let mut citations = Vec::new();
+    let mut server_tool_exchanges = Vec::new();
+    for ann in message["annotations"].as_array().into_iter().flatten() {
+        if ann["type"].as_str() == Some("url_citation") {
+            let uc = ann.get("url_citation").unwrap_or(ann);
+            citations.push(crate::response::Citation::new(
+                owned(&uc["title"]),
+                owned(&uc["url"]),
+                None,
+            ));
+            server_tool_exchanges.push(crate::response::ServerToolExchange::new(
+                "url_citation",
+                ann.clone(),
+            ));
+        }
+    }
     let u = &body["usage"];
     let n = |v: &Value| v.as_u64().unwrap_or(0);
     Ok(Reply {
@@ -106,8 +122,8 @@ pub(crate) fn parse_chat(body: &Value) -> Result<Reply, ResponseError> {
             output_tokens: n(&u["completion_tokens"]),
             reasoning_tokens: n(&u["completion_tokens_details"]["reasoning_tokens"]),
         }),
-        citations: Vec::new(),
-        server_tool_exchanges: Vec::new(),
+        citations,
+        server_tool_exchanges,
     }
     // A forced tool choice ends in `stop`, as do calls from some compatible servers.
     .normalize_tool_use())

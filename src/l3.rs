@@ -515,11 +515,25 @@ pub fn materialize(
                             .into(),
                     });
                 }
-                let _: serde_json::Value =
+                let raw_str = std::str::from_utf8(raw)
+                    .map_err(|_| L3Error::InvalidUtf8Segment { slot_index: idx })?;
+                let val: serde_json::Value =
                     serde_json::from_slice(raw).map_err(|e| L3Error::InvalidJsonSegment {
                         slot_index: idx,
                         detail: e.to_string(),
                     })?;
+                let canonical = crate::l0::canonicalize_json_value(&val).map_err(|e| {
+                    L3Error::InvalidJsonSegment {
+                        slot_index: idx,
+                        detail: e.to_string(),
+                    }
+                })?;
+                if canonical.as_bytes() != raw_str.as_bytes() {
+                    return Err(L3Error::InvalidJsonSegment {
+                        slot_index: idx,
+                        detail: "RawJson segment is not canonical JSON".into(),
+                    });
+                }
                 out.extend_from_slice(raw);
             }
         }

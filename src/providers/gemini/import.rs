@@ -102,6 +102,7 @@ pub fn import_gemini_contents(
 
     let mut g = Grouper::new(labels);
     let mut pending_by_name: HashMap<String, VecDeque<String>> = HashMap::new();
+    let mut used_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut call_seq = 0u32;
 
     for (ci, content) in list.iter().enumerate() {
@@ -200,15 +201,21 @@ pub fn import_gemini_contents(
                     );
                 }
                 let name = text_of(&fc["name"], &format!("{ppath}.functionCall.name"))?;
-                let id = fc
+                let id = match fc
                     .get("id")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
+                {
+                    Some(explicit) => explicit.to_string(),
+                    None => loop {
                         call_seq += 1;
-                        format!("gemini-call-{call_seq}")
-                    });
+                        let candidate = format!("gemini-call-{call_seq}");
+                        if !used_ids.contains(&candidate) {
+                            break candidate;
+                        }
+                    },
+                };
+                used_ids.insert(id.clone());
                 let args = match fc.get("args") {
                     None | Some(Value::Null) => serde_json::json!({}),
                     Some(v @ Value::Object(_)) => v.clone(),
