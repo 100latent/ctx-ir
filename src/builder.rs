@@ -260,6 +260,19 @@ impl ContextBuilder {
         self
     }
 
+    /// Units that share a cap of `max_tokens` and are each kept whole or left out, in this
+    /// order, before the other optional content is fitted. Name units added to this builder
+    /// by ID, required ones included if they should count against the cap. See
+    /// [`crate::l0::PinnedGroup`].
+    pub fn pinned_group<I, S>(mut self, unit_ids: I, max_tokens: u32) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.input.pinned_group = Some(crate::l0::PinnedGroup::new(unit_ids, max_tokens));
+        self
+    }
+
     /// Sampling temperature. Non-finite values are ignored.
     pub fn temperature(mut self, t: f64) -> Self {
         self.input.request_params.temperature = serde_json::Number::from_f64(t);

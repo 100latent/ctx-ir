@@ -1044,3 +1044,38 @@ fn f46c_label_only_append_is_rejected() {
     }));
     assert_eq!(err.kind, "request");
 }
+
+/// A raw L0 input can carry a pinned group, and one whose required units are over its cap
+/// is an input problem: compacting history, the usual answer to `budget`, does not help.
+#[test]
+fn compile_l0_honours_a_pinned_group() {
+    let input = |cap: u32| {
+        let input = ctx_ir::builder::ContextBuilder::new(
+            ctx_ir::l0::ProviderTarget::Anthropic,
+            "claude-sonnet-5-5",
+        )
+        .system("brief", "Close the March books.")
+        .memory(
+            "long",
+            "word ".repeat(3_000),
+            ctx_ir::l0::PriorityTier::P1High,
+        )
+        .memory(
+            "short",
+            "Post reversals last.",
+            ctx_ir::l0::PriorityTier::P1High,
+        )
+        .pinned_group(["brief", "long", "short"], cap)
+        .user("Begin.")
+        .build()
+        .expect("valid");
+        json!({ "call": "compile_l0", "input": input })
+    };
+    let compiled = call(input(1_000));
+    let body = compiled["body"].as_str().unwrap();
+    assert!(body.contains("Post reversals last.") && !body.contains("word word"));
+
+    let err = call_err(input(1));
+    assert_eq!(err.kind, "input");
+    assert!(err.budget_shortfall.is_none());
+}

@@ -22,6 +22,7 @@ use crate::tokens::{
 
 mod admit;
 mod budget;
+mod pinned;
 mod select;
 
 pub use budget::{compute_usable_budget, water_fill_integer};
@@ -70,6 +71,13 @@ pub enum CompileError {
     StaleRequired {
         unit_id: String,
     },
+    /// The required units of the [`crate::l0::PinnedGroup`] measure over its cap. Raise the
+    /// cap, shorten them or take them out of the group; compacting history does not help.
+    #[non_exhaustive]
+    PinnedGroupOverCap {
+        required_tokens: u32,
+        max_tokens: u32,
+    },
     /// The attempt as a whole breaks a policy rule that each item met on its own (see
     /// `ifc::check_attempt_taint`).
     AttemptRefusedByPolicy(IfcRefusalReason),
@@ -113,6 +121,13 @@ impl fmt::Display for CompileError {
             Self::StaleRequired { unit_id } => {
                 write!(f, "required unit '{unit_id}' is out of date: a source it came from has changed")
             }
+            Self::PinnedGroupOverCap {
+                required_tokens,
+                max_tokens,
+            } => write!(
+                f,
+                "the pinned group's required units need {required_tokens} tokens, more than its cap of {max_tokens}"
+            ),
             Self::AttemptRefusedByPolicy(reason) => {
                 write!(f, "attempt refused by IFC policy: {reason:?}")
             }
@@ -483,6 +498,10 @@ pub struct BudgetAllocation {
     pub mandatory_used: u32,
     pub optional_allocated_by_zone: [u32; 4],
     pub optional_used_by_zone: [u32; 4],
+    /// Tokens of the optional units kept from [`crate::l0::L0ContextInput::pinned_group`],
+    /// which are not counted in the zones.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub pinned_group_used: u32,
     pub total_used: u32,
 }
 
@@ -836,8 +855,8 @@ pub(crate) fn verify_projected_part_with_tools(
 /// Lowers `L0ContextInput` through IFC admission, headroom reservation, fail-closed
 /// mandatory checks, and strictly monotonic 4-slot integer water-filling into `L1Plan`.
 ///
-/// Three stages: `admit` decides what policy lets in, `budget` splits the tokens, and
-/// `select` picks what fits.
+/// Four stages: `admit` decides what policy lets in, `budget` splits the tokens, `pinned`
+/// fits the pinned group if there is one, and `select` picks what fits of the rest.
 pub fn compile_l0_to_l1(
     input: &L0ContextInput,
     oracle: &dyn MeasureOracle,
@@ -852,9 +871,13 @@ pub fn compile_l0_to_l1(
     let fixed_overhead =
         budget::measure_fixed(input, oracle).saturating_add(prepared.notice_reserve);
 
-    let admission = admit::admit(input, oracle)?;
-    let budget = budget::allocate(usable_input_budget, fixed_overhead, &admission)?;
-    let selection = select::select(input, oracle, admission, budget.zone_caps)?;
+    let mut admission = admit::admit(input, oracle)?;
+    let mandatory = budget::mandatory(usable_input_budget, fixed_overhead, &admission)?;
+    let pinned =
+        pinned::select_pinned(input.pinned_group.as_ref(), &mut admission, mandatory.room)?;
+    let pinned_group_used = pinned.used;
+    let zone_caps = budget::zone_caps(mandatory.room - pinned_group_used, &admission);
+    let selection = select::select(input, oracle, admission, pinned, zone_caps)?;
 
     // Every item was judged on its own above; judge the attempt as a whole too.
     check_attempt_taint(&input.policy, &selection.attempt_taint)
@@ -902,10 +925,14 @@ pub fn compile_l0_to_l1(
         budget: BudgetAllocation {
             usable_input_budget,
             fixed_overhead,
-            mandatory_used: budget.mandatory_used,
-            optional_allocated_by_zone: budget.zone_caps,
+            mandatory_used: mandatory.used,
+            optional_allocated_by_zone: zone_caps,
             optional_used_by_zone: selection.used_by_zone,
-            total_used: budget.mandatory_total.saturating_add(optional_total_used),
+            pinned_group_used,
+            total_used: mandatory
+                .total
+                .saturating_add(pinned_group_used)
+                .saturating_add(optional_total_used),
         },
     })
 }
@@ -1102,6 +1129,7 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            pinned_group: None,
             lineage: Default::default(),
             server_tools: Vec::new(),
             schema_version: 1,
@@ -1141,6 +1169,7 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            pinned_group: None,
             lineage: Default::default(),
             server_tools: Vec::new(),
             schema_version: 1,
@@ -1291,6 +1320,7 @@ mod tests {
                 request_params: Default::default(),
                 context_profile: Default::default(),
                 opening_turn: None,
+                pinned_group: None,
                 lineage: Default::default(),
             server_tools: Vec::new(),
                 schema_version: 1,
@@ -1371,6 +1401,7 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            pinned_group: None,
             lineage: Default::default(),
             server_tools: Vec::new(),
             schema_version: 1,

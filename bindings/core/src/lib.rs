@@ -137,6 +137,8 @@ impl From<CompileError> for BindingError {
             CompileError::StaleRequired { .. } => "stale",
             CompileError::CompactionError(_) => "compaction",
             CompileError::DeltaError(_) | CompileError::InconsistentState(_) => "state",
+            // Not "budget": compacting or a larger budget does not help, a new cap does.
+            CompileError::PinnedGroupOverCap { .. } => "input",
             _ => "input",
         };
         Self::new(kind, e)

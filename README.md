@@ -151,7 +151,7 @@ cargo run --example agent_loop
 
 1. **Zero I/O & Deterministic Replay:** Pure Rust over `serde`, `serde_json`, and `sha2`. `digest_l0` produces strict RFC 8785 JCS canonical JSON digests (including UTF-16 key ordering and ECMA-262 number formatting).
 2. **Exhaustive Finite-Lattice IFC:** `evaluate_ifc` is total over the entire finite Cartesian product of `(AttemptPolicy, SecurityLabel, AtomClass, RetentionClass)` and verified across `2,764,800` states in unit tests.
-3. **Fail-Closed Headroom & Strict Budget Monotonicity:** Reserves `output_headroom` plus the reasoning reserve up front, fails closed if required units overflow or exceed budget, and guarantees `selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2`.
+3. **Fail-Closed Headroom & Strict Budget Monotonicity:** Reserves `output_headroom` plus the reasoning reserve up front, fails closed if required units overflow or exceed budget, and guarantees `selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2` (with a `pinned_group`, for budgets that leave room for its whole cap).
 4. **Prompt-Cache Prefix Stability & Taint-Safe Compaction:** 6-zone layout prevents volatile tail changes (`append_delta`) or per-execution IDs from invalidating Zones 0–4; Zones 0–3 accept strictly `TrustedDeterministic` units; `compact_turns` enforces IFC on summaries/facts and preserves `SecurityLabel::join` and `content_key_ids`.
 5. **Byte-Exact Invertible Wire Lens:** `materialize()` and `lift_envelope()` verify `slot_index` and `expected_decoded_digest` and account for 100% of `wire_body` bytes across Anthropic, OpenAI Chat Completions, OpenAI Responses, and Gemini (`GenerateContent`).
 

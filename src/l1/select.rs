@@ -1,6 +1,7 @@
 //! Selection: which admitted optional units and turns fit their zone's cap.
 
 use super::admit::{omitted_turn, Admission, OptionalCandidate};
+use super::pinned::PinnedSelection;
 use super::{AdmittedTurn, AdmittedUnit, CompileError, MeasureOracle, OmissionRecord};
 use crate::compaction::without_reasoning;
 use crate::ifc::{
@@ -22,11 +23,12 @@ pub(super) struct Selection {
 }
 
 /// Fills each zone up to its cap in priority order, then history from the newest turn
-/// back. Mandatory units and pinned turns are always kept.
+/// back. Mandatory units, pinned turns and what the pinned group kept stay as they are.
 pub(super) fn select(
     input: &L0ContextInput,
     oracle: &dyn MeasureOracle,
     admission: Admission,
+    pinned: PinnedSelection,
     zone_caps: [u32; 4],
 ) -> Result<Selection, CompileError> {
     let Admission {
@@ -37,6 +39,12 @@ pub(super) fn select(
         mandatory_taint: mut attempt_taint,
     } = admission;
     let mut used_by_zone = [0u32; 4];
+
+    for unit in &pinned.units {
+        attempt_taint = attempt_taint.join(&unit.label);
+    }
+    units.extend(pinned.units);
+    omissions.extend(pinned.omissions);
 
     // Sort optional units within each zone deterministically by (Reverse(tier), Reverse(score_bp), unit_id)
     for zone_items in &mut optional_by_zone {

@@ -838,10 +838,64 @@ pub struct L0ContextInput {
     /// Provider-executed server tools (web search, code execution, remote MCP, etc.).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub server_tools: Vec<ServerTool>,
+    /// Units that share a cap of their own and are each kept whole or left out, before the
+    /// other optional content is fitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_group: Option<PinnedGroup>,
+}
+
+/// Units fitted together, ahead of the other optional content, under a cap of their own.
+///
+/// Use it for a small, ordered selection made elsewhere, such as the brief, handover notes
+/// and memory an agent starts with, where one long item should not cost the shorter ones
+/// after it their place.
+///
+/// The group's required units take up the cap first; if they measure over it, the compile
+/// fails with [`crate::CompileError::PinnedGroupOverCap`]. Then each optional unit, in the
+/// order of `unit_ids`, is kept whole if it fits what is left of both the cap and the
+/// budget. If it does not, it is left out and the next one is tried. A unit of the group is
+/// never cut to an alternate form, and its tier and score do not matter. Policy still comes
+/// first: it can refuse a unit or replace it with a redacted stub, which then counts at the
+/// stub's size. What the group does not use goes to the rest.
+///
+/// **A larger budget can leave a unit out.** Fitting without a group keeps, at a larger
+/// budget, everything it kept at a smaller one. With a group that holds only where the
+/// smaller budget still has room for the whole cap once overhead and required content are
+/// counted. Below that, more room can admit a long unit early in the group and leave none
+/// for a shorter one after it, or for content outside the group. A budget retry
+/// ([`crate::receipt::CompilationReceipt::budget_retries`]) fits again in less room, so it
+/// can bring a compile below that point.
+///
+/// ctx-ir 0.3.0 and older ignore the group when they read a stored input that has one.
+///
+/// The group applies to one compile from L0. A layout does not remember it, so
+/// [`crate::Session::tighten_policy`] fits what was kept by the ordinary rules.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PinnedGroup {
+    /// IDs of units in [`L0ContextInput::units`], each named once, in the order to try them.
+    pub unit_ids: Vec<String>,
+    /// Most tokens the group's units may take together, required ones included, as the
+    /// size oracle measures them.
+    pub max_tokens: u32,
 }
 
 // Constructors for the input types. The types are `#[non_exhaustive]`, so callers build
 // them here and set anything else by field; a field added later then breaks no one.
+
+impl PinnedGroup {
+    /// A group of `unit_ids`, in this order, that may take `max_tokens` together.
+    pub fn new<I, S>(unit_ids: I, max_tokens: u32) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            unit_ids: unit_ids.into_iter().map(Into::into).collect(),
+            max_tokens,
+        }
+    }
+}
 
 impl FactBlock {
     /// A fact with no standing score and no metadata.
@@ -955,6 +1009,7 @@ impl L0ContextInput {
             request_params: RequestParams::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            pinned_group: None,
             lineage: Default::default(),
             server_tools: Vec::new(),
         }
@@ -1332,6 +1387,9 @@ pub enum L0Error {
     UnattachedLineage,
     /// The policy sets [`AttemptPolicy::tool_permissions`] but does not list this tool.
     ToolWithoutPermission(String),
+    /// The [`PinnedGroup`] is empty, names a unit twice, or names one that is not in the
+    /// input.
+    InvalidPinnedGroup(String),
 }
 
 impl fmt::Display for L0Error {
@@ -1380,6 +1438,7 @@ impl fmt::Display for L0Error {
             Self::ToolWithoutPermission(tool) => {
                 write!(f, "tool '{tool}' is offered but tool_permissions does not list it")
             }
+            Self::InvalidPinnedGroup(detail) => write!(f, "pinned group: {detail}"),
         }
     }
 }
@@ -1414,7 +1473,8 @@ pub fn canonical_atom_digest(atom: &ContentAtom) -> Result<String, L0Error> {
 ///   `tool_permissions`
 /// - consistent `unit.authority == unit.label.authority`
 /// - strict ordered 1:1 tool exchanges with globally unique `call_id`s across `history`
-/// - a non-blank `opening_turn` when one is set.
+/// - a non-blank `opening_turn` when one is set
+/// - a `pinned_group` that names units of this input, each once, when one is set.
 pub fn validate_l0_input(input: &L0ContextInput) -> Result<(), L0Error> {
     if !(OLDEST_L0_SCHEMA_VERSION..=L0_SCHEMA_VERSION).contains(&input.schema_version) {
         return Err(L0Error::UnsupportedSchemaVersion(input.schema_version));
@@ -1449,6 +1509,25 @@ pub fn validate_l0_input(input: &L0ContextInput) -> Result<(), L0Error> {
         validate_media(&unit.id, &unit.atom)?;
         for alt in &unit.alternates {
             validate_media(&unit.id, &alt.atom)?;
+        }
+    }
+
+    if let Some(group) = &input.pinned_group {
+        if group.unit_ids.is_empty() {
+            return Err(L0Error::InvalidPinnedGroup("it names no units".into()));
+        }
+        let mut in_group = HashSet::new();
+        for id in &group.unit_ids {
+            if !seen_units.contains(id.as_str()) {
+                return Err(L0Error::InvalidPinnedGroup(format!(
+                    "no unit has the id '{id}'"
+                )));
+            }
+            if !in_group.insert(id.as_str()) {
+                return Err(L0Error::InvalidPinnedGroup(format!(
+                    "it names '{id}' twice"
+                )));
+            }
         }
     }
 

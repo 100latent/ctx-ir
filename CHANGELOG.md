@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ContextBuilder::pinned_group` and `L0ContextInput::pinned_group` (`l0::PinnedGroup`): units that share a token cap of their own and are each kept whole or left out, in the order given, before the other optional content is fitted. New errors `CompileError::PinnedGroupOverCap` and `L0Error::InvalidPinnedGroup`, and `BudgetAllocation::pinned_group_used` in the receipt. Requests without a group are unchanged. The language bindings have no builder method for it yet; a raw input passed to `compile_l0` can carry one. ctx-ir 0.3.0 and older ignore the group in a stored input.
+
 ## [0.3.0] - 2026-12-28
 
 ### Wire changes
