@@ -8,14 +8,14 @@ use crate::l0::{ContentAtom, L0ContextInput, ProvenanceOrigin, TargetModelSpec};
 /// Water-filling weights of `[DurableFacts, MissionMemory, SupplementalHistoryUnits, TurnHistory]`.
 const ZONE_WEIGHTS: [u32; 4] = [4, 3, 2, 3];
 
-/// The budget split that selection works within.
-pub(super) struct Budget {
+/// What the content that must be sent takes from the budget.
+pub(super) struct Mandatory {
     /// Tokens of mandatory units and pinned turns.
-    pub(super) mandatory_used: u32,
-    /// `mandatory_used` plus the fixed overhead.
-    pub(super) mandatory_total: u32,
-    /// Cap per slot: `[DurableFacts, MissionMemory, SupplementalHistoryUnits, TurnHistory]`.
-    pub(super) zone_caps: [u32; 4],
+    pub(super) used: u32,
+    /// `used` plus the fixed overhead.
+    pub(super) total: u32,
+    /// Tokens left for optional content.
+    pub(super) room: u32,
 }
 
 /// Tokens every request to this target pays, whatever is selected.
@@ -59,39 +59,39 @@ pub(super) fn measure_fixed(input: &L0ContextInput, oracle: &dyn MeasureOracle) 
         .saturating_add(opening_turn_cost)
 }
 
-/// Fails closed if the mandatory content does not fit, then water-fills the rest of the
-/// budget over the optional slots.
-pub(super) fn allocate(
+/// Measures the mandatory content and fails closed if it does not fit.
+pub(super) fn mandatory(
     usable_input_budget: u32,
     fixed_overhead: u32,
     admission: &Admission,
-) -> Result<Budget, CompileError> {
+) -> Result<Mandatory, CompileError> {
     let over_budget = |required_tokens| CompileError::MandatoryBudgetExceeded {
         required_tokens,
         usable_budget: usable_input_budget,
     };
     let unit_costs = admission.mandatory_units.iter().map(|u| u.token_cost);
     let pinned_costs = admission.history.pinned.iter().map(|t| t.token_cost);
-    let mandatory_used =
+    let used =
         checked_sum_u32(unit_costs.chain(pinned_costs)).ok_or_else(|| over_budget(u32::MAX))?;
-    let mandatory_total = fixed_overhead
-        .checked_add(mandatory_used)
+    let total = fixed_overhead
+        .checked_add(used)
         .ok_or_else(|| over_budget(u32::MAX))?;
-    if mandatory_total > usable_input_budget {
-        return Err(over_budget(mandatory_total));
-    }
+    let room = usable_input_budget
+        .checked_sub(total)
+        .ok_or_else(|| over_budget(total))?;
+    Ok(Mandatory { used, total, room })
+}
 
+/// Water-fills `room` over the optional slots. Returns the cap per slot:
+/// `[DurableFacts, MissionMemory, SupplementalHistoryUnits, TurnHistory]`.
+pub(super) fn zone_caps(room: u32, admission: &Admission) -> [u32; 4] {
     let mut demands = [0u32; 4];
     for (demand, zone) in demands.iter_mut().zip(&admission.optional_by_zone) {
         *demand = saturating_sum_u32(zone.iter().map(|c| c.unit.token_cost));
     }
     demands[3] = saturating_sum_u32(admission.history.candidates.iter().map(|t| t.token_cost));
 
-    Ok(Budget {
-        mandatory_used,
-        mandatory_total,
-        zone_caps: water_fill_integer(usable_input_budget - mandatory_total, demands, ZONE_WEIGHTS),
-    })
+    water_fill_integer(room, demands, ZONE_WEIGHTS)
 }
 
 /// Computes usable input budget after deducting `output_headroom` and the reasoning reserve.

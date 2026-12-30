@@ -118,6 +118,7 @@ Borrowed directly from multi-level compiler design: **a separate IR level is jus
    - First, measure all admitted `Required` units using `MeasureOracle` (accounting for full serialized `ToolDefinition` JSON, `AssistantToolUse` arguments, XML escaping expansion, and each image's `media::billed_media_tokens`) using overflow-checked `u64` sums. If `required_cost > usable_input_budget`, fail closed with `CompileError::MandatoryBudgetExceeded`.
    - Second, distribute remaining budget across **4 independent slots** (`[DurableFacts, MissionMemory, SupplementalHistoryUnits, TurnHistory]`) via weighted integer water-filling (`[4, 3, 2, 3]`), redistributing capacity only from slots whose full demand is satisfied. Because `TurnHistory` has its own independent slot, admitting an optional unit at `B2 > B1` can never evict a previously admitted turn.
    - Third, **strict prefix/suffix selection**: stop at the first item or turn that cannot fit and record every dropped unit and dropped turn in `L1Plan::omissions`, guaranteeing `selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2`.
+   - **Pinned group (optional).** `L0ContextInput::pinned_group` names units that share a cap, `max_tokens`, and is fitted after the mandatory check and before water-filling. Its required units use the cap first, and measuring over it fails closed with `CompileError::PinnedGroupOverCap`. Then each optional unit, in the group's order, is kept whole if it fits what is left of both the cap and the budget, and is otherwise omitted (`BudgetExceeded`) and the next is tried. No alternate form is used. Units already left out by policy or lineage are passed over, and one that policy redacted counts at its stub's size. The tokens kept are `BudgetAllocation::pinned_group_used`; the remaining budget is water-filled over the other content. Within one fit, `selected(B1) <= selected(B2)` then holds only where `B1` leaves room for the whole cap after overhead and mandatory content: below that, a larger budget can admit a longer unit earlier in the group and displace a shorter one.
    - Fourth, **narrow boxes-and-glue**: alternate `RepresentationForm` (`Medium | Compact | CompressedSchema | ByteRangeExcerpt | Pointer`) is permitted **only** when `verifiable_claim == false` and `canonical_atom_digest(&alt.atom) == alt.producer_digest_sha256`. `L1Plan` strips unselected alternates and unredacted raw payloads.
 
 ### 4.3 `L1 -> L2`: Explicit 6-Zone Prefix Layout, `append_delta`, & `compact_turns`
@@ -185,7 +186,7 @@ Shared invertible lens primitives:
 - Zero I/O, zero ambient state, deterministic output across platforms.
 - Exhaustively tested finite-lattice IFC rules across `2,764,800` Cartesian states.
 - Fail-closed headroom and required-unit budgeting with overflow-checked `u64` arithmetic.
-- Strictly monotonic 4-way integer water-filling (`selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2`).
+- Strictly monotonic 4-way integer water-filling (`selected(B1) <= selected(B2)` and `turns(B1) <= turns(B2)` for all `B1 < B2`; with a pinned group, for budgets that leave room for its whole cap).
 - Byte-for-byte invertible `EnvelopeTemplate` round-trips with cryptographic slot-digest enforcement across Anthropic, OpenAI Chat Completions, OpenAI Responses, and Gemini (`GenerateContent`).
 
 ### Non-Goals

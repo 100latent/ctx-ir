@@ -840,6 +840,7 @@ mod tests {
             request_params: Default::default(),
             context_profile: Default::default(),
             opening_turn: None,
+            pinned_group: None,
             lineage: Default::default(),
             server_tools: Vec::new(),
             schema_version: 1,

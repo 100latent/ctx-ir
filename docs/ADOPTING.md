@@ -442,6 +442,35 @@ counts. To tighten the estimate:
 `compile_to_l3` uses it to recompile (up to `MAX_BUDGET_RETRIES` times) when the estimate
 was low. `tokens::ByteRatioCounter` keeps the old 4-bytes-per-token estimate.
 
+### A group with its own cap
+
+Optional content is normally filled by priority, and filling a zone stops at the first item
+that does not fit. That suits ranked content. It does not suit a short, ordered selection
+you made yourself, such as the brief, handover notes and memory an agent starts with, where
+one long note should not cost the shorter ones after it their place. Pin those as a group:
+
+```rust
+let input = ContextBuilder::new(ProviderTarget::Anthropic, "claude-sonnet-5-5")
+    .system("brief", "Close the March books.")
+    .memory("handover", "Accruals are posted.", PriorityTier::P1High)
+    .memory("lesson", "Post reversals last.", PriorityTier::P1High)
+    .pinned_group(["brief", "handover", "lesson"], 4_000)
+    .user("Begin.")
+    .build()?;
+```
+
+- Required units in the group take up its cap first. If they measure over it, the compile
+  fails with `CompileError::PinnedGroupOverCap`; compacting history does not help.
+- Each optional unit, in the order you gave, is then kept whole if it fits what is left of
+  the cap and of the budget. If it does not, it is left out, listed in the receipt, and the
+  next one is tried. Alternate forms are not used. Policy still comes first: it can refuse
+  a unit or replace it with a redacted stub, which then counts at the stub's size.
+- What the group does not use goes to the other content.
+
+Leave room for the whole cap after overhead and other required content. With less, a larger
+budget can admit a long unit early in the group and so leave out a shorter one that a
+smaller budget kept. The group applies to the compile you pass it to and is not stored in the layout.
+
 `max_output_tokens` and the reasoning reserve (below) are set aside before anything else is
 admitted. The request's output limit is their sum on every provider, because providers
 count reasoning against it.
