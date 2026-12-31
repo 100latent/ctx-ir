@@ -170,7 +170,7 @@
       }
     ],
     "model": "glm-5.3-flash",
-    "prompt_cache_key": "th:a51146d38077ff99:model:glm-5.3-flash:stable:806743ea64d9e611",
+    "prompt_cache_key": "th:a51146d38077ff99:model:glm-5.3-flash:stable:38b3fe5715dc000e",
     "tools": [
       {
         "function": {
@@ -215,7 +215,7 @@
       }
     ],
     "model": "glm-5.3-flash",
-    "prompt_cache_key": "th:a51146d38077ff99:model:glm-5.3-flash:stable:825d169d61583c4e"
+    "prompt_cache_key": "th:a51146d38077ff99:model:glm-5.3-flash:stable:8bded29df25dde26"
   },
   "system_opening_turn": {
     "max_completion_tokens": 4096,
@@ -230,7 +230,7 @@
       }
     ],
     "model": "glm-5.3-flash",
-    "prompt_cache_key": "th:a51146d38077ff99:model:glm-5.3-flash:stable:806743ea64d9e611",
+    "prompt_cache_key": "th:a51146d38077ff99:model:glm-5.3-flash:stable:38b3fe5715dc000e",
     "tools": [
       {
         "function": {
@@ -263,7 +263,7 @@
       }
     ],
     "model": "glm-5.3-flash",
-    "prompt_cache_key": "th:a51146d38077ff99:model:glm-5.3-flash:stable:806743ea64d9e611",
+    "prompt_cache_key": "th:a51146d38077ff99:model:glm-5.3-flash:stable:38b3fe5715dc000e",
     "tools": [
       {
         "function": {

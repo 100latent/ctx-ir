@@ -204,9 +204,15 @@ fn system_role_changes_only_the_instruction_messages() {
             rest(&sys, "system"),
             "{provider:?}"
         );
-        for key in ["tools", "model", "prompt_cache_key"] {
+        for key in ["tools", "model"] {
             assert_eq!(dev[key], sys[key], "{provider:?} {key}");
         }
+        // F45: `prompt_cache_key` reflects non-default `instruction_role` on OpenAI targets
+        // so `developer` and `system` instruction prefixes do not collide in cache routing.
+        assert_ne!(
+            dev["prompt_cache_key"], sys["prompt_cache_key"],
+            "{provider:?} prompt_cache_key"
+        );
     }
 }
 

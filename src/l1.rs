@@ -25,6 +25,7 @@ mod budget;
 mod pinned;
 mod select;
 
+pub(crate) use budget::measure_server_tools;
 pub use budget::{compute_usable_budget, water_fill_integer};
 
 /// Compilation errors across L0 -> L1 -> L2.
@@ -396,21 +397,34 @@ impl MeasureOracle for FramingAwareOracle {
                     .saturating_add(8),
             };
             // Render the part the way L2 lowers it.
-            let content_tokens = match render_turn_part(part) {
-                // An encrypted reasoning item: opaque bytes, not text.
-                Ok(text)
-                    if matches!(
-                        (&part.role, &part.atom),
-                        (
-                            TurnPartRole::AssistantReasoning { .. },
-                            ContentAtom::TypedJson(_)
-                        )
-                    ) =>
+            let content_tokens = match (&part.role, &part.atom) {
+                // A Gemini signed text part carries readable reasoning text plus an opaque
+                // thought signature: count the text normally and the signature by bytes.
+                (TurnPartRole::AssistantReasoning { .. }, ContentAtom::TypedJson(v))
+                    if crate::replay::is_signed_text_part(v) =>
                 {
-                    (text.len() as u64).div_ceil(4)
+                    let text_tokens = v["text"].as_str().map_or(0, |t| self.count(t));
+                    let sig_tokens = v["thoughtSignature"]
+                        .as_str()
+                        .map_or(0, |s| (s.len() as u64).div_ceil(4));
+                    text_tokens.saturating_add(sig_tokens)
                 }
-                Ok(text) => self.count(&text),
-                Err(_) => u64::from(u32::MAX),
+                _ => match render_turn_part(part) {
+                    // An encrypted reasoning item: opaque bytes, not text.
+                    Ok(text)
+                        if matches!(
+                            (&part.role, &part.atom),
+                            (
+                                TurnPartRole::AssistantReasoning { .. },
+                                ContentAtom::TypedJson(_)
+                            )
+                        ) =>
+                    {
+                        (text.len() as u64).div_ceil(4)
+                    }
+                    Ok(text) => self.count(&text),
+                    Err(_) => u64::from(u32::MAX),
+                },
             };
             let media_extra = u64::from(crate::media::billed_media_tokens_for(
                 &part.atom,
