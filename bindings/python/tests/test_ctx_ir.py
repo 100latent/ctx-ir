@@ -922,7 +922,7 @@ def test_image_detail_pdf_url_and_fork_model_override():
         .user_image(Image.from_bytes(base64.b64decode(PNG_1X1), "image/png").with_detail("Low"))
         .compile()
     )
-    assert '"detail":"low"' in img_compiled.body
+    assert b'"detail":"low"' in img_compiled.body
 
     pdf_compiled = (
         ContextBuilder("Anthropic", "claude-sonnet-5-5")
@@ -936,7 +936,7 @@ def test_image_detail_pdf_url_and_fork_model_override():
         .user("Summarize.")
         .compile()
     )
-    assert '"type":"document"' in pdf_compiled.body
+    assert b'"type":"document"' in pdf_compiled.body
 
     child = pdf_compiled.layout.fork_subagent(
         "child-f59",
