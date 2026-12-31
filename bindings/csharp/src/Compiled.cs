@@ -211,7 +211,7 @@ public sealed record Layout(string Json)
     public JsonElement ForkSubagent(string childExecutionId, ForkSubagentOptions? options = null)
     {
         var opts = options ?? new ForkSubagentOptions();
-        return Core.Call("fork_subagent", new()
+        var args = new Dictionary<string, object?>
         {
             ["layout"] = Json,
             ["child_execution_id"] = childExecutionId,
@@ -220,7 +220,10 @@ public sealed record Layout(string Json)
             ["force_irreversible_actions"] = opts.ForceIrreversibleActions,
             ["force_blind_evaluation"] = opts.ForceBlindEvaluation,
             ["extra_caveats"] = opts.ExtraCaveats ?? [],
-        });
+            ["handover_units"] = opts.HandoverUnits ?? [],
+        };
+        if (opts.TargetModelOverride is not null) args["target_model_override"] = opts.TargetModelOverride;
+        return Core.Call("fork_subagent", args);
     }
 
     /// <summary>Lowers a Gemini layout as an explicit <c>cachedContents</c> split.</summary>
@@ -267,6 +270,8 @@ public sealed record ForkSubagentOptions
     public bool ForceIrreversibleActions { get; init; }
     public bool ForceBlindEvaluation { get; init; }
     public IReadOnlyList<object>? ExtraCaveats { get; init; }
+    public IReadOnlyList<object>? HandoverUnits { get; init; }
+    public object? TargetModelOverride { get; init; }
 }
 
 /// <summary>Result of <see cref="Layout.GeminiCachedSplit"/>.</summary>

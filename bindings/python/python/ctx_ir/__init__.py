@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
 __all__ = [
+    "Audio",
+    "AudioMime",
     "CacheExplanation",
     "CompactionSettings",
     "Compiled",
@@ -45,10 +47,12 @@ __all__ = [
     "FactStatus",
     "GeminiCachedSplit",
     "Image",
+    "ImageDetail",
     "ImageMime",
     "Label",
     "Layout",
     "Lineage",
+    "Pdf",
     "Priority",
     "Provenance",
     "Provider",
@@ -92,6 +96,16 @@ Label = Union[
 the mapping sets ``disclosure``."""
 
 ImageMime = Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
+ImageDetail = Literal["Auto", "Low", "High"]
+AudioMime = Literal[
+    "audio/wav",
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/ogg",
+    "audio/flac",
+    "audio/mp4",
+    "audio/webm",
+]
 
 
 @dataclass(frozen=True)
@@ -117,9 +131,59 @@ class Image:
         ``dimensions`` lowers the token estimate from the worst case."""
         return cls({"url": {"url": url, "mime_type": mime_type, "dimensions": dimensions}})
 
+    def with_detail(self, detail: ImageDetail) -> Image:
+        """Returns a copy of this image with the given provider detail tier."""
+        kind, inner = next(iter(self._spec.items()))
+        return Image({kind: {**inner, "detail": detail}})
+
+
+@dataclass(frozen=True)
+class Pdf:
+    """A PDF document. Build one with :meth:`from_bytes`, :meth:`from_base64`, or :meth:`from_url`."""
+
+    _spec: Mapping[str, Any]
+
+    @classmethod
+    def from_bytes(cls, data: bytes, page_count: int | None = None) -> Pdf:
+        """A PDF document from raw bytes. The ``%PDF-`` signature is checked when compiling."""
+        return cls.from_base64(base64.b64encode(data).decode("ascii"), page_count=page_count)
+
+    @classmethod
+    def from_base64(cls, data: str, page_count: int | None = None) -> Pdf:
+        """A PDF document from base64 text, without a ``data:`` prefix."""
+        inner: dict[str, Any] = {"data": data}
+        if page_count is not None:
+            inner["page_count"] = page_count
+        return cls({"base64": inner})
+
+    @classmethod
+    def from_url(cls, url: str, page_count: int | None = None) -> Pdf:
+        """An ``https://`` PDF document the provider fetches."""
+        inner: dict[str, Any] = {"url": url}
+        if page_count is not None:
+            inner["page_count"] = page_count
+        return cls({"url": inner})
+
+
+@dataclass(frozen=True)
+class Audio:
+    """An audio clip. Build one with :meth:`from_bytes` or :meth:`from_base64`."""
+
+    _spec: Mapping[str, Any]
+
+    @classmethod
+    def from_bytes(cls, data: bytes, mime_type: AudioMime) -> Audio:
+        """An audio clip from raw bytes. Container magic bytes are checked when compiling."""
+        return cls.from_base64(base64.b64encode(data).decode("ascii"), mime_type=mime_type)
+
+    @classmethod
+    def from_base64(cls, data: str, mime_type: AudioMime) -> Audio:
+        """An audio clip from base64 text, without a ``data:`` prefix."""
+        return cls({"base64": {"mime_type": mime_type, "data": data}})
+
 
 Content = Any
-"""A string, an :class:`Image`, or anything ``json.dumps`` accepts."""
+"""A string, an :class:`Image`, a :class:`Pdf`, an :class:`Audio`, or anything ``json.dumps`` accepts."""
 
 
 def _content(content: Content) -> dict[str, Any]:
@@ -127,6 +191,10 @@ def _content(content: Content) -> dict[str, Any]:
         return {"text": content}
     if isinstance(content, Image):
         return {"image": content._spec}
+    if isinstance(content, Pdf):
+        return {"pdf": content._spec}
+    if isinstance(content, Audio):
+        return {"audio": content._spec}
     return {"json": content}
 
 
@@ -849,6 +917,8 @@ class Layout:
         force_irreversible_actions: bool = False,
         force_blind_evaluation: bool = False,
         extra_caveats: Sequence[str | Mapping[str, Any]] = (),
+        handover_units: Sequence[Mapping[str, Any]] = (),
+        target_model_override: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Spawns a privilege-attenuated child L0 input JSON object from this layout."""
         result: dict[str, Any] = _call(
@@ -860,6 +930,10 @@ class Layout:
             force_irreversible_actions=force_irreversible_actions,
             force_blind_evaluation=force_blind_evaluation,
             extra_caveats=list(extra_caveats),
+            handover_units=list(handover_units),
+            target_model_override=dict(target_model_override)
+            if target_model_override is not None
+            else None,
         )
         return result
 
@@ -872,6 +946,8 @@ class Layout:
         force_irreversible_actions: bool = False,
         force_blind_evaluation: bool = False,
         extra_caveats: Sequence[str | Mapping[str, Any]] = (),
+        handover_units: Sequence[Mapping[str, Any]] = (),
+        target_model_override: Mapping[str, Any] | None = None,
         turn: Turn | None = None,
         deltas: Sequence[Delta] = (),
     ) -> Compiled:
@@ -885,6 +961,10 @@ class Layout:
             force_irreversible_actions=force_irreversible_actions,
             force_blind_evaluation=force_blind_evaluation,
             extra_caveats=list(extra_caveats),
+            handover_units=list(handover_units),
+            target_model_override=dict(target_model_override)
+            if target_model_override is not None
+            else None,
             ops=_ops(turn),
             deltas=_deltas(deltas),
         )

@@ -19,6 +19,15 @@ export type Provenance =
 export type Disclosure = "Public" | "Internal" | "TenantRestricted" | "Confidential" | "Secret";
 export type FactStatus = "Verified" | "Disputed" | "Provisional";
 export type ImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+export type ImageDetail = "Auto" | "Low" | "High";
+export type AudioMime =
+  | "audio/wav"
+  | "audio/mpeg"
+  | "audio/mp3"
+  | "audio/ogg"
+  | "audio/flac"
+  | "audio/mp4"
+  | "audio/webm";
 
 /**
  * Where content came from: a preset, or fields of the Rust `SecurityLabel`. Both forms are
@@ -49,11 +58,7 @@ export class Image {
 
   /** An image from its raw bytes. The format is checked when the context compiles. */
   static fromBytes(data: Uint8Array, mimeType: ImageMime): Image {
-    let binary = "";
-    for (let i = 0; i < data.length; i += 0x8000) {
-      binary += String.fromCharCode(...data.subarray(i, i + 0x8000));
-    }
-    return Image.fromBase64(btoa(binary), mimeType);
+    return Image.fromBase64(encodeBase64(data), mimeType);
   }
 
   /** An image from base64 text, without a `data:` prefix. */
@@ -73,14 +78,80 @@ export class Image {
       url: { url, mime_type: options.mimeType, dimensions: options.dimensions },
     });
   }
+
+  /** Returns a copy of this image with the given provider detail tier. */
+  withDetail(detail: ImageDetail): Image {
+    const entries = Object.entries(this.spec as Record<string, Record<string, unknown>>);
+    const [kind, inner] = entries[0];
+    return new Image({ [kind]: { ...inner, detail } });
+  }
 }
 
-/** A string, an `Image`, or any JSON value. */
+function encodeBase64(data: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < data.length; i += 0x8000) {
+    binary += String.fromCharCode(...data.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+/** A PDF document. Build one with `Pdf.fromBytes`, `Pdf.fromBase64` or `Pdf.fromUrl`. */
+export class Pdf {
+  /** @internal */
+  readonly spec: object;
+
+  private constructor(spec: object) {
+    this.spec = spec;
+  }
+
+  /** A PDF document from raw bytes. The `%PDF-` signature is checked when compiling. */
+  static fromBytes(data: Uint8Array, pageCount?: number): Pdf {
+    return Pdf.fromBase64(encodeBase64(data), pageCount);
+  }
+
+  /** A PDF document from base64 text, without a `data:` prefix. */
+  static fromBase64(data: string, pageCount?: number): Pdf {
+    const inner: Record<string, unknown> = { data };
+    if (pageCount !== undefined) inner.page_count = pageCount;
+    return new Pdf({ base64: inner });
+  }
+
+  /** An `https://` PDF document the provider fetches. */
+  static fromUrl(url: string, pageCount?: number): Pdf {
+    const inner: Record<string, unknown> = { url };
+    if (pageCount !== undefined) inner.page_count = pageCount;
+    return new Pdf({ url: inner });
+  }
+}
+
+/** An audio clip. Build one with `Audio.fromBytes` or `Audio.fromBase64`. */
+export class Audio {
+  /** @internal */
+  readonly spec: object;
+
+  private constructor(spec: object) {
+    this.spec = spec;
+  }
+
+  /** An audio clip from raw bytes. Container magic bytes are checked when compiling. */
+  static fromBytes(data: Uint8Array, mimeType: AudioMime): Audio {
+    return Audio.fromBase64(encodeBase64(data), mimeType);
+  }
+
+  /** An audio clip from base64 text, without a `data:` prefix. */
+  static fromBase64(data: string, mimeType: AudioMime): Audio {
+    return new Audio({ base64: { mime_type: mimeType, data } });
+  }
+}
+
+/** A string, an `Image`, a `Pdf`, an `Audio`, or any JSON value. */
 export type Content = unknown;
 
 function contentSpec(content: Content): object {
   if (typeof content === "string") return { text: content };
   if (content instanceof Image) return { image: content.spec };
+  if (content instanceof Pdf) return { pdf: content.spec };
+  if (content instanceof Audio) return { audio: content.spec };
   return { json: content };
 }
 
@@ -833,6 +904,10 @@ export class Layout {
       force_irreversible_actions: options.forceIrreversibleActions ?? false,
       force_blind_evaluation: options.forceBlindEvaluation ?? false,
       extra_caveats: options.extraCaveats ?? [],
+      handover_units: options.handoverUnits ?? [],
+      ...(options.targetModelOverride !== undefined
+        ? { target_model_override: options.targetModelOverride }
+        : {}),
     });
   }
 
@@ -851,6 +926,10 @@ export class Layout {
       force_irreversible_actions: options.forceIrreversibleActions ?? false,
       force_blind_evaluation: options.forceBlindEvaluation ?? false,
       extra_caveats: options.extraCaveats ?? [],
+      handover_units: options.handoverUnits ?? [],
+      ...(options.targetModelOverride !== undefined
+        ? { target_model_override: options.targetModelOverride }
+        : {}),
       ops: turnOps(options.turn),
       deltas: deltaSpecs(options.deltas),
     });
@@ -914,6 +993,8 @@ export interface ForkSubagentOptions {
   forceIrreversibleActions?: boolean;
   forceBlindEvaluation?: boolean;
   extraCaveats?: readonly (string | Record<string, unknown>)[];
+  handoverUnits?: readonly Record<string, unknown>[];
+  targetModelOverride?: Record<string, unknown>;
 }
 
 export interface GeminiCachedSplit {

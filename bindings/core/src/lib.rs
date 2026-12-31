@@ -303,6 +303,10 @@ enum Request {
         force_blind_evaluation: bool,
         #[serde(default)]
         extra_caveats: Vec<Value>,
+        #[serde(default)]
+        handover_units: Vec<Value>,
+        #[serde(default)]
+        target_model_override: Option<Value>,
     },
     /// Fork a privilege-attenuated child session, optionally append history/deltas, and
     /// compile it while preserving the parent's `token_scale` and `disclosure`.
@@ -319,6 +323,10 @@ enum Request {
         force_blind_evaluation: bool,
         #[serde(default)]
         extra_caveats: Vec<Value>,
+        #[serde(default)]
+        handover_units: Vec<Value>,
+        #[serde(default)]
+        target_model_override: Option<Value>,
         #[serde(default)]
         ops: Vec<HistoryOp>,
         #[serde(default)]
@@ -871,6 +879,8 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             force_irreversible_actions,
             force_blind_evaluation,
             extra_caveats,
+            handover_units,
+            target_model_override,
         } => {
             let stored = Stored::parse(&layout)?;
             let spec = build_fork_spec(
@@ -880,6 +890,8 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
                 force_irreversible_actions,
                 force_blind_evaluation,
                 extra_caveats,
+                handover_units,
+                target_model_override,
             )?;
             let child = stored.session.fork(&spec)?;
             to_json(&child)
@@ -892,6 +904,8 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
             force_irreversible_actions,
             force_blind_evaluation,
             extra_caveats,
+            handover_units,
+            target_model_override,
             ops,
             deltas,
         } => {
@@ -903,6 +917,8 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
                 force_irreversible_actions,
                 force_blind_evaluation,
                 extra_caveats,
+                handover_units,
+                target_model_override,
             )?;
             let mut child_input = parent.session.fork(&spec)?;
             if !ops.is_empty() {
@@ -1055,6 +1071,7 @@ pub fn handle(request: &str) -> Result<String, BindingError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_fork_spec(
     child_execution_id: String,
     allow_narrowed_tools: bool,
@@ -1062,6 +1079,8 @@ fn build_fork_spec(
     force_irreversible_actions: bool,
     force_blind_evaluation: bool,
     extra_caveats: Vec<Value>,
+    handover_units: Vec<Value>,
+    target_model_override: Option<Value>,
 ) -> Result<SubagentForkSpec, BindingError> {
     let mut spec = SubagentForkSpec::new(child_execution_id);
     spec.allow_narrowed_tools = allow_narrowed_tools;
@@ -1072,6 +1091,15 @@ fn build_fork_spec(
         .into_iter()
         .map(|v| serde_json::from_value::<ctx_ir::l0::Caveat>(v).map_err(BindingError::request))
         .collect::<Result<Vec<_>, _>>()?;
+    spec.handover_units = handover_units
+        .into_iter()
+        .map(|v| serde_json::from_value::<ctx_ir::l0::SourceUnit>(v).map_err(BindingError::request))
+        .collect::<Result<Vec<_>, _>>()?;
+    spec.target_model_override = target_model_override
+        .map(|v| {
+            serde_json::from_value::<ctx_ir::l0::TargetModelSpec>(v).map_err(BindingError::request)
+        })
+        .transpose()?;
     Ok(spec)
 }
 

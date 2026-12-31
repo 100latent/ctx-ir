@@ -15,6 +15,7 @@ use ctx_ir::{
         StructuredOutput, TargetModelSpec, ToolChoice, TurnGroup,
     },
     lineage::{Lineage, StaleAction},
+    media::{base64_decode, ImageDetail, MediaError, MAX_AUDIO_BASE64_LEN, MAX_PDF_BASE64_LEN},
     permissions::{MixedToolRule, ToolPermissions},
     profile::{CacheSegment, CacheTtl, ContextProfile, TargetCapabilities, ThinkingMode},
     reasoning::{Reasoning, ReasoningEffort},
@@ -530,13 +531,15 @@ pub(crate) fn lineage(ops: Vec<LineageOp>) -> Lineage {
     })
 }
 
-/// Tagged, so JSON content that happens to look like an image stays JSON.
+/// Tagged, so JSON content that happens to look like media stays JSON.
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Content {
     Text(String),
     Json(Value),
     Image(Image),
+    Pdf(Pdf),
+    Audio(Audio),
 }
 
 #[derive(Deserialize)]
@@ -545,6 +548,8 @@ pub(crate) enum Image {
     Base64 {
         mime_type: String,
         data: String,
+        #[serde(default)]
+        detail: Option<ImageDetail>,
     },
     Url {
         url: String,
@@ -552,7 +557,30 @@ pub(crate) enum Image {
         mime_type: Option<String>,
         #[serde(default)]
         dimensions: Option<(u32, u32)>,
+        #[serde(default)]
+        detail: Option<ImageDetail>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Pdf {
+    Base64 {
+        data: String,
+        #[serde(default)]
+        page_count: Option<u32>,
+    },
+    Url {
+        url: String,
+        #[serde(default)]
+        page_count: Option<u32>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Audio {
+    Base64 { mime_type: String, data: String },
 }
 
 #[derive(Deserialize)]
@@ -589,13 +617,62 @@ impl DeltaSpec {
 
 impl Image {
     fn into_atom(self) -> Result<ContentAtom, BindingError> {
-        Ok(match self {
-            Self::Base64 { mime_type, data } => ContentAtom::image_base64(&mime_type, &data)?,
+        let (atom, detail) = match self {
+            Self::Base64 {
+                mime_type,
+                data,
+                detail,
+            } => (ContentAtom::image_base64(&mime_type, &data)?, detail),
             Self::Url {
                 url,
                 mime_type,
                 dimensions,
-            } => ContentAtom::image_url(&url, mime_type.as_deref(), dimensions)?,
+                detail,
+            } => (
+                ContentAtom::image_url(&url, mime_type.as_deref(), dimensions)?,
+                detail,
+            ),
+        };
+        Ok(match detail {
+            Some(d) => atom.with_image_detail(d),
+            None => atom,
+        })
+    }
+}
+
+impl Pdf {
+    fn into_atom(self) -> Result<ContentAtom, BindingError> {
+        Ok(match self {
+            Self::Base64 { data, page_count } => {
+                if data.len() > MAX_PDF_BASE64_LEN {
+                    return Err(MediaError::TooLarge(format!(
+                        "{} base64 bytes; the limit is {MAX_PDF_BASE64_LEN}",
+                        data.len()
+                    ))
+                    .into());
+                }
+                let bytes = base64_decode(&data)?;
+                ContentAtom::pdf_bytes(&bytes, page_count)?
+            }
+            Self::Url { url, page_count } => ContentAtom::pdf_url(&url, page_count)?,
+        })
+    }
+}
+
+impl Audio {
+    fn into_atom(self) -> Result<ContentAtom, BindingError> {
+        Ok(match self {
+            Self::Base64 { mime_type, data } => {
+                if data.len() > MAX_AUDIO_BASE64_LEN {
+                    return Err(MediaError::TooLarge(format!(
+                        "{} base64 bytes; the limit is {MAX_AUDIO_BASE64_LEN}",
+                        data.len()
+                    ))
+                    .into());
+                }
+                let bytes = base64_decode(&data)?;
+                ContentAtom::audio_bytes(&mime_type, &bytes)?
+            }
         })
     }
 }
@@ -606,6 +683,8 @@ impl Content {
             Self::Text(text) => ContentAtom::Text(text),
             Self::Json(value) => ContentAtom::TypedJson(value),
             Self::Image(image) => image.into_atom()?,
+            Self::Pdf(pdf) => pdf.into_atom()?,
+            Self::Audio(audio) => audio.into_atom()?,
         })
     }
 }

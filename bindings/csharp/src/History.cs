@@ -27,7 +27,7 @@ public abstract class History<T> where T : History<T>
     }
 
     internal static Dictionary<string, object?> Content(object? value) =>
-        new() { [value switch { string => "text", Image => "image", _ => "json" }] = value };
+        new() { [value switch { string => "text", Image => "image", Pdf => "pdf", Audio => "audio", _ => "json" }] = value };
 
     private T Add(string name, params (string, object?)[] fields)
     {

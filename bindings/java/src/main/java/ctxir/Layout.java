@@ -186,9 +186,29 @@ public record Layout(String json) {
             List<String> allowedToolNames,
             boolean forceIrreversibleActions,
             boolean forceBlindEvaluation,
-            List<?> extraCaveats) {
+            List<?> extraCaveats,
+            List<?> handoverUnits,
+            Map<String, ?> targetModelOverride) {
         public ForkSpec(String childExecutionId) {
-            this(childExecutionId, false, List.of(), false, false, List.of());
+            this(childExecutionId, false, List.of(), false, false, List.of(), List.of(), null);
+        }
+
+        public ForkSpec(
+                String childExecutionId,
+                boolean allowNarrowedTools,
+                List<String> allowedToolNames,
+                boolean forceIrreversibleActions,
+                boolean forceBlindEvaluation,
+                List<?> extraCaveats) {
+            this(
+                    childExecutionId,
+                    allowNarrowedTools,
+                    allowedToolNames,
+                    forceIrreversibleActions,
+                    forceBlindEvaluation,
+                    extraCaveats,
+                    List.of(),
+                    null);
         }
     }
 
@@ -225,6 +245,10 @@ public record Layout(String json) {
         args.put("force_blind_evaluation", spec.forceBlindEvaluation());
         List<?> caveats = spec.extraCaveats() == null ? List.of() : spec.extraCaveats();
         args.put("extra_caveats", caveats);
+        args.put("handover_units", spec.handoverUnits() == null ? List.of() : spec.handoverUnits());
+        if (spec.targetModelOverride() != null) {
+            args.put("target_model_override", spec.targetModelOverride());
+        }
         return call("fork_subagent", args);
     }
 

@@ -21,7 +21,7 @@ defmodule CtxIr do
   one of `t:label/0`; without one, content gets the default for its kind.
   """
 
-  alias CtxIr.{Compiled, Context, Error, Image, Lineage, Native, Reply, ReplyStream, Turn}
+  alias CtxIr.{Audio, Compiled, Context, Error, Image, Lineage, Native, Pdf, Reply, ReplyStream, Turn}
 
   @type provider :: :anthropic | :openai | :openai_responses | :gemini
   @type priority :: :critical | :high | :normal | :low
@@ -622,7 +622,9 @@ defmodule CtxIr do
         allowed_tool_names: [],
         force_irreversible_actions: false,
         force_blind_evaluation: false,
-        extra_caveats: []
+        extra_caveats: [],
+        handover_units: [],
+        target_model_override: nil
       )
 
     extra_caveats =
@@ -634,15 +636,23 @@ defmodule CtxIr do
           caveat
       end)
 
-    call(:fork_subagent, %{
+    args = %{
       layout: layout,
       child_execution_id: child_execution_id,
       allow_narrowed_tools: opts[:allow_narrowed_tools],
       allowed_tool_names: opts[:allowed_tool_names],
       force_irreversible_actions: opts[:force_irreversible_actions],
       force_blind_evaluation: opts[:force_blind_evaluation],
-      extra_caveats: extra_caveats
-    })
+      extra_caveats: extra_caveats,
+      handover_units: opts[:handover_units]
+    }
+
+    args =
+      if opts[:target_model_override],
+        do: Map.put(args, :target_model_override, opts[:target_model_override]),
+        else: args
+
+    call(:fork_subagent, args)
   end
 
   @doc "Lowers a Gemini layout as an explicit `cachedContents` split."
@@ -736,6 +746,8 @@ defmodule CtxIr do
 
   defp content(text) when is_binary(text), do: %{text: text}
   defp content(%Image{spec: spec}), do: %{image: spec}
+  defp content(%Pdf{spec: spec}), do: %{pdf: spec}
+  defp content(%Audio{spec: spec}), do: %{audio: spec}
   defp content(value), do: %{json: value}
 
   defp camelize(atom), do: atom |> Atom.to_string() |> Macro.camelize()
