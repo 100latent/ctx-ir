@@ -81,9 +81,13 @@ export class Image {
 
   /** Returns a copy of this image with the given provider detail tier. */
   withDetail(detail: ImageDetail): Image {
-    const entries = Object.entries(this.spec as Record<string, Record<string, unknown>>);
-    const [kind, inner] = entries[0];
-    return new Image({ [kind]: { ...inner, detail } });
+    const out: Record<string, Record<string, unknown>> = {};
+    for (const [kind, inner] of Object.entries(
+      this.spec as Record<string, Record<string, unknown>>,
+    )) {
+      out[kind] = { ...inner, detail };
+    }
+    return new Image(out);
   }
 }
 
