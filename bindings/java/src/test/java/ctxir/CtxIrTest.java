@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
@@ -516,16 +517,16 @@ class CtxIrTest {
     @Test
     void imageDetailPdfUrlAndForkModelOverride() throws Exception {
         byte[] pngBytes = Base64.getDecoder().decode(PNG_1X1);
-        Compiled imgCompiled = CtxIr.context(Provider.OPENAI, "gpt-5.4")
+        Compiled imgCompiled = new ContextBuilder(Provider.OPENAI, "gpt-5.4")
                 .system("sys", "Inspect.")
                 .user("What is this?")
                 .userImage(Image.ofBytes("image/png", pngBytes).withDetail("Low"))
                 .compile();
         assertTrue(imgCompiled.body().contains("\"detail\":\"low\""));
 
-        Compiled pdfCompiled = CtxIr.context(Provider.ANTHROPIC, "claude-sonnet-5-5")
+        Compiled pdfCompiled = new ContextBuilder(Provider.ANTHROPIC, "claude-sonnet-5-5")
                 .system("sys", "Read.")
-                .retrieved("doc-1", Pdf.ofUrl("https://example.com/a.pdf", 2), Provenance.OUTSIDE_SUPPLIED, Priority.P1_HIGH)
+                .retrieved("doc-1", Pdf.ofUrl("https://example.com/a.pdf", 2), Provenance.OUTSIDE_SUPPLIED, Priority.HIGH)
                 .user("Summarize.")
                 .compile();
         assertTrue(pdfCompiled.body().contains("\"type\":\"document\""));

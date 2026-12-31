@@ -56,7 +56,7 @@ defmodule CtxIr.Image do
     %__MODULE__{spec: %{url: %{url: url, mime_type: opts[:mime_type], dimensions: dimensions}}}
   end
 
-  @doc "Returns a copy of this image with the given provider detail tier (`\"Auto\"`, `\"Low\"`, or `\"High\"`)."
+  @doc "Returns a copy of this image with a provider detail tier: \"Auto\", \"Low\" or \"High\"."
   @spec with_detail(t, String.t()) :: t
   def with_detail(%__MODULE__{spec: spec}, detail) do
     [{kind, inner}] = Map.to_list(spec)

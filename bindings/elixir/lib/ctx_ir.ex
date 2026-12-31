@@ -21,7 +21,19 @@ defmodule CtxIr do
   one of `t:label/0`; without one, content gets the default for its kind.
   """
 
-  alias CtxIr.{Audio, Compiled, Context, Error, Image, Lineage, Native, Pdf, Reply, ReplyStream, Turn}
+  alias CtxIr.{
+    Audio,
+    Compiled,
+    Context,
+    Error,
+    Image,
+    Lineage,
+    Native,
+    Pdf,
+    Reply,
+    ReplyStream,
+    Turn
+  }
 
   @type provider :: :anthropic | :openai | :openai_responses | :gemini
   @type priority :: :critical | :high | :normal | :low

@@ -705,19 +705,23 @@ defmodule CtxIrTest do
   end
 
   test "image detail, PDF URL, and fork target_model_override" do
+    image = Image.from_binary(@png_1x1, "image/png") |> Image.with_detail("Low")
+
     img_compiled =
       CtxIr.new(:openai, "gpt-5.4")
       |> CtxIr.system("sys", "Inspect.")
       |> CtxIr.user("What is this?")
-      |> CtxIr.user_image(Image.from_binary(@png_1x1, "image/png") |> Image.with_detail("Low"))
+      |> CtxIr.user_image(image)
       |> compile!()
 
     assert img_compiled.body =~ ~s("detail":"low")
 
+    pdf = Pdf.from_url("https://example.com/a.pdf", page_count: 2)
+
     pdf_compiled =
       CtxIr.new(:anthropic, "claude-sonnet-5-5")
       |> CtxIr.system("sys", "Read.")
-      |> CtxIr.retrieved("doc-1", Pdf.from_url("https://example.com/a.pdf", page_count: 2), :outside_supplied, :high)
+      |> CtxIr.retrieved("doc-1", pdf, :outside_supplied, :high)
       |> CtxIr.user("Summarize.")
       |> compile!()
 

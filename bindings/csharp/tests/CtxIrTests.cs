@@ -490,16 +490,16 @@ public class CtxIrTests
     [Fact]
     public void ImageDetailPdfUrlAndForkModelOverride()
     {
-        var imgCompiled = CtxIr.Context(Provider.OpenAI, "gpt-5.4")
+        var imgCompiled = new ContextBuilder(Provider.OpenAi, "gpt-5.4")
             .System("sys", "Inspect.")
             .User("What is this?")
             .UserImage(Image.FromBytes("image/png", Convert.FromBase64String(Png1x1)).WithDetail("Low"))
             .Compile();
         Assert.Contains("\"detail\":\"low\"", imgCompiled.Body);
 
-        var pdfCompiled = CtxIr.Context(Provider.Anthropic, "claude-sonnet-5-5")
+        var pdfCompiled = new ContextBuilder(Provider.Anthropic, "claude-sonnet-5-5")
             .System("sys", "Read.")
-            .Retrieved("doc-1", Pdf.FromUrl("https://example.com/a.pdf", 2), Provenance.OutsideSupplied, Priority.P1High)
+            .Retrieved("doc-1", Pdf.FromUrl("https://example.com/a.pdf", 2), Provenance.OutsideSupplied, Priority.High)
             .User("Summarize.")
             .Compile();
         Assert.Contains("\"type\":\"document\"", pdfCompiled.Body);

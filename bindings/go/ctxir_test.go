@@ -663,7 +663,7 @@ func TestImageDetailPdfURLAndForkModelOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	imgCtx := New(OpenAI, "gpt-5.4")
+	imgCtx := New(OpenAI, "gpt-5.4", Settings{})
 	imgCtx.System("sys", "Inspect.")
 	imgCtx.User("What is this?")
 	imgCtx.UserImage(ImageBytes("image/png", pngBytes).WithDetail(ImageDetailLow))
@@ -672,9 +672,9 @@ func TestImageDetailPdfURLAndForkModelOverride(t *testing.T) {
 		t.Fatalf("expected detail=low in body: %s", imgCompiled.Body)
 	}
 
-	pdfCtx := New(Anthropic, "claude-sonnet-5-5")
+	pdfCtx := New(Anthropic, "claude-sonnet-5-5", Settings{})
 	pdfCtx.System("sys", "Read.")
-	pdfCtx.Retrieved("doc-1", PdfURL("https://example.com/a.pdf", 2), OutsideSupplied, P1High)
+	pdfCtx.Retrieved("doc-1", PdfURL("https://example.com/a.pdf", 2), OutsideSupplied, High)
 	pdfCtx.User("Summarize.")
 	pdfCompiled := must[*Compiled](t)(pdfCtx.Compile())
 	if !strings.Contains(string(pdfCompiled.Body), `"type":"document"`) {

@@ -913,11 +913,13 @@ def test_previously_untested_context_spec_fields():
 
 
 def test_image_detail_pdf_url_and_fork_model_override():
+    import base64
+
     img_compiled = (
         ContextBuilder("OpenAI", "gpt-5.4")
         .system("sys", "Inspect.")
         .user("What is this?")
-        .user_image(Image.from_base64(PNG_1X1, "image/png").with_detail("Low"))
+        .user_image(Image.from_bytes(base64.b64decode(PNG_1X1), "image/png").with_detail("Low"))
         .compile()
     )
     assert '"detail":"low"' in img_compiled.body
@@ -925,7 +927,12 @@ def test_image_detail_pdf_url_and_fork_model_override():
     pdf_compiled = (
         ContextBuilder("Anthropic", "claude-sonnet-5-5")
         .system("sys", "Read.")
-        .retrieved("doc-1", Pdf.from_url("https://example.com/a.pdf", page_count=2), "OutsideSupplied", "P1High")
+        .retrieved(
+            "doc-1",
+            Pdf.from_url("https://example.com/a.pdf", page_count=2),
+            "OutsideSupplied",
+            "P1High",
+        )
         .user("Summarize.")
         .compile()
     )
