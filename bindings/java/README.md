@@ -96,13 +96,13 @@ After building the WebAssembly module and packaging with Maven (`mvn -B -q packa
 ```bash
 mvn -B -q dependency:build-classpath -DincludeScope=test -Dmdep.outputFile=target/test-classpath.txt
 javac --release 17 -Xlint:all -Werror \
-  -cp "target/ctx-ir-0.2.0.jar:$(cat target/test-classpath.txt)" \
+  -cp "target/ctx-ir-0.4.0.jar:$(cat target/test-classpath.txt)" \
   -d target/examples examples/java/CompileDemo.java examples/java/AgentLoop.java
 
-java -cp "target/examples:target/ctx-ir-0.2.0.jar:$(cat target/test-classpath.txt)" CompileDemo
-java -cp "target/examples:target/ctx-ir-0.2.0.jar:$(cat target/test-classpath.txt)" AgentLoop
-java -cp "target/test-classes:target/ctx-ir-0.2.0.jar:$(cat target/test-classpath.txt)" CompileDemoKt
-java -cp "target/test-classes:target/ctx-ir-0.2.0.jar:$(cat target/test-classpath.txt)" AgentLoopKt
+java -cp "target/examples:target/ctx-ir-0.4.0.jar:$(cat target/test-classpath.txt)" CompileDemo
+java -cp "target/examples:target/ctx-ir-0.4.0.jar:$(cat target/test-classpath.txt)" AgentLoop
+java -cp "target/test-classes:target/ctx-ir-0.4.0.jar:$(cat target/test-classpath.txt)" CompileDemoKt
+java -cp "target/test-classes:target/ctx-ir-0.4.0.jar:$(cat target/test-classpath.txt)" AgentLoopKt
 ```
 
 ## Development

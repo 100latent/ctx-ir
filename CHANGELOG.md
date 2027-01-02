@@ -14,7 +14,10 @@ their entries below describe the repository's history.
 
 ### Packaging and documentation
 - **Python distribution renamed** to `ctx-ir-compiler`. The import is still `ctx_ir`. An unrelated PyPI project is called `ctxir`. The package is still not on PyPI.
-- **Release workflow**: a tagged release now fails when `CARGO_REGISTRY_TOKEN` is missing. It used to skip crates.io and pass.
+- **Release workflow**: a tagged release now fails when `CARGO_REGISTRY_TOKEN` is missing. It used to skip crates.io and pass. A re-run skips a version that is already on crates.io. A tag with a pre-release suffix (`v0.4.0-rc.1`) makes a GitHub pre-release. Only the jobs that create the release or publish can write; the build jobs are read-only.
+- **`scripts/check_versions.py`**: given a tag, also checks that `CHANGELOG.md` has a dated section for that version, so a release cannot be tagged with its notes still under `Unreleased`.
+- **`scripts/bump_version.py`**: also updates the artifact file names in the TypeScript and Java READMEs, which still said 0.2.0.
+- **Release steps** in `STABILITY.md` now include a release candidate and the evidence CI cannot collect (live provider tests, timed fuzzing).
 - **README** and crate description lead with trust boundaries, and say what they depend on.
 - **Benchmarks**: added `docs/BENCHMARKS.md`, the offline `tests/cache_comparison.rs`, and a paid live comparison with a careful handwritten prompt. Both show a tie on caching.
 

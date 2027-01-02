@@ -33,7 +33,7 @@ The compiler stages (`audit`, `ifc`, `l1`, `l2`, `l3`) are private unless you tu
 `unstable-internals` feature:
 
 ```toml
-ctx-ir = { git = "https://github.com/100latent/ctx-ir", features = ["unstable-internals"] }
+ctx-ir = { version = "=X.Y.Z", features = ["unstable-internals"] }
 ```
 
 They are for auditors, tests and tools that need the zones, the budget plan or the wire
@@ -87,19 +87,31 @@ or when a supported version stops loading. `bindings/core` builds without
    `python3 scripts/bump_version.py X.Y.Z` to update all 7 manifests in lockstep
    (`Cargo.toml`, `bindings/Cargo.toml`, `bindings/js/package.json`,
    `bindings/js/package-lock.json`, `bindings/java/pom.xml`,
-   `bindings/csharp/src/CtxIr.csproj`, and `bindings/elixir/mix.exs`) and refresh
-   `bindings/Cargo.lock`.
+   `bindings/csharp/src/CtxIr.csproj`, and `bindings/elixir/mix.exs`), refresh
+   `bindings/Cargo.lock`, and update the artifact names in the binding READMEs.
 2. Run `python3 scripts/check_versions.py` and `scripts/check_compatibility.sh`, or trigger
    `.github/workflows/release-test.yml` via `workflow_dispatch` to execute the full
    repeatable pre-release matrix (Rust features/docs/package/MSRV/deny, chat templates,
    compatibility check, all 6 SDK suites + examples, and nightly fuzz gate).
-3. Merge, then tag the merge commit `vX.Y.Z`. Go needs its own tag, `bindings/go/vX.Y.Z`, on
-   a commit that includes the built `ctx_ir.wasm`.
+3. Collect the evidence CI cannot: run the live provider tests (`docs/LIVE_TESTS.md`) and
+   each `fuzz/` target for a fixed time on the commit you will tag, and put the results in
+   the release notes.
+4. For a minor release, cut a release candidate first. On a branch from the commit you will
+   tag, run `python3 scripts/bump_version.py X.Y.Z-rc.1`, commit, and push the tag
+   `vX.Y.Z-rc.1`. The candidate goes to crates.io and becomes a GitHub pre-release; the
+   branch is not merged.
+5. Set the date on the changelog section, merge, then tag the merge commit `vX.Y.Z`. Go
+   needs its own tag, `bindings/go/vX.Y.Z`, on a commit that includes the built
+   `ctx_ir.wasm`.
 
 Pushing a `vX.Y.Z` tag (or dispatching with `dry_run: true`, the default) triggers
-`.github/workflows/release.yml`. It runs `.github/workflows/release-test.yml` first, builds
-the shared `ctx_ir.wasm`, produces cross-platform wheels, packages, Elixir builds, and
-`SHA256SUMS.txt`, creates the GitHub Release on tagged/non-dry-run runs, and publishes to
-`crates.io` (the run fails if `CARGO_REGISTRY_TOKEN` is missing) plus any other registry whose token secret is configured and whose package is
-not guarded as private. Otherwise, depend on a release with
-`ctx-ir = { git = "https://github.com/100latent/ctx-ir", tag = "vX.Y.Z" }`.
+`.github/workflows/release.yml`. It runs `.github/workflows/release-test.yml` first, which
+fails when the tag and the manifests disagree or the changelog has no dated section for the
+version. It then builds the shared `ctx_ir.wasm`, produces cross-platform wheels, packages,
+Elixir builds, and `SHA256SUMS.txt`, creates the GitHub Release on tagged/non-dry-run runs,
+and publishes to `crates.io`. That needs the `CARGO_REGISTRY_TOKEN` repository secret; the
+run fails without it. Any other registry is published to only when its token secret is
+configured and its package is not guarded as private.
+
+A published crates.io version cannot be replaced, only yanked. If a release is wrong, fix
+it in the next patch version.

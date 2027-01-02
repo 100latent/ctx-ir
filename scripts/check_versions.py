@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Verify that ctx-ir and all 6 language binding manifests share the exact same version."""
+"""Verify that ctx-ir and all 6 language binding manifests share the exact same version.
+
+Given a tag or version, also check that the manifests are at that version and that
+CHANGELOG.md has a section for it.
+"""
 
 from __future__ import annotations
 
@@ -66,6 +70,25 @@ def read_versions() -> dict[str, str]:
     return versions
 
 
+def changelog_problem(version: str) -> str | None:
+    """Why CHANGELOG.md is not ready for a tag of `version`, or None when it is.
+
+    A release needs a dated section: `## [X.Y.Z] - YYYY-MM-DD`. A pre-release
+    (`X.Y.Z-rc.1`) is cut before the date is known, so it only needs a section for `X.Y.Z`.
+    """
+    base = version.split("-", 1)[0]
+    changelog = (ROOT / "CHANGELOG.md").read_text()
+    m = re.search(rf"^## \[{re.escape(base)}\][ \t]*(.*)$", changelog, re.MULTILINE)
+    if not m:
+        return f"CHANGELOG.md has no '## [{base}]' section"
+    if version == base and not re.fullmatch(r"- \d{4}-\d{2}-\d{2}", m.group(1).strip()):
+        return (
+            f"CHANGELOG.md section '## [{base}]' has no release date; "
+            f"expected '## [{base}] - YYYY-MM-DD'"
+        )
+    return None
+
+
 def main() -> int:
     versions = read_versions()
     unique = set(versions.values())
@@ -82,6 +105,10 @@ def main() -> int:
                 f"\nERROR: tag/expected version {expected} does not match manifests ({version})",
                 file=sys.stderr,
             )
+            return 1
+        problem = changelog_problem(version)
+        if problem:
+            print(f"\nERROR: {problem}", file=sys.stderr)
             return 1
     print(f"\nOK: all {len(versions)} manifests are at version {version}")
     return 0

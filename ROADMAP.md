@@ -7,7 +7,8 @@
 - Packaging & release readiness: `scripts/check_versions.py`, `scripts/bump_version.py`, shared `build-wasm` job in `release.yml`, `manylinux` Python wheels, Maven/NuGet/Hex metadata, `deny.toml`, `benches/compiler_bench.rs`, `docs/COOKBOOK.md`, `docs/THREAT_MODEL.md`.
 
 ## v0.4.0 — First Published Release (Current Cycle)
-- Tag and publish the Rust crate to **crates.io**. Nothing else: the bindings stay installable from the repository.
+- Tag and publish the Rust crate to **crates.io**. No other registry: the bindings stay installable from the repository, and their builds are attached to the GitHub Release with `SHA256SUMS.txt`.
+- Cut `v0.4.0-rc.1` first, so the tag-triggered release path runs once before the real tag.
 - Live provider tests (28 of 28 passed on 2027-01-01) and the handwritten-prompt comparison in `docs/BENCHMARKS.md`.
 
 ## v0.5.0 — Binding Registries & Ecosystem Adapters
