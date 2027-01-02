@@ -524,11 +524,177 @@ fn cached_after_repeat(live: &Live) -> u64 {
     best
 }
 
+// ----- ctx-ir against a careful handwritten prompt -----------------------------------------
+
+/// One user message per chain, each with the answer it must lead to.
+const CHAINS: [(&str, &str); 3] = [("A7", "144"), ("B2", "93"), ("C9", "15")];
+
+#[derive(Default)]
+struct Tally {
+    requests: u64,
+    input: u64,
+    cached: u64,
+    solved: usize,
+    usd: f64,
+}
+
+impl Tally {
+    fn add(&mut self, live: &Live, reply: &ModelResponse) {
+        let usage = reply.usage.expect("the provider reported no usage");
+        self.requests += 1;
+        self.input += usage.input_tokens;
+        self.cached += usage.cached_input_tokens;
+        self.usd += record_spend(&live.model, reply);
+    }
+
+    fn print(&self, name: &str, tasks: usize) {
+        println!(
+            "{name:<28} {}/{tasks} solved, {} requests, {} input tokens, {} cached ({:.1}%), ${:.4}",
+            self.solved,
+            self.requests,
+            self.input,
+            self.cached,
+            100.0 * self.cached as f64 / self.input as f64,
+            self.usd,
+        );
+    }
+}
+
+/// The clock goes in the newest message, where a careful author puts it.
+fn chain_question(round: u32, n: usize) -> String {
+    format!(
+        "Current time: 2027-01-01T1{round}:{n:02}:00Z\nStart at part {} and follow `next` until \
+         it is null, one lookup at a time. Look every part up again, even if you saw it \
+         before. Then reply with three times the sum of all the stocks, as a number only.",
+        CHAINS[n].0
+    )
+}
+
+fn has_number(text: &str, number: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_digit())
+        .any(|word| word == number)
+}
+
+fn comparison_rules() -> String {
+    let rules: String = (1..=240)
+        .map(|i| format!("Rule {i}: shelf {i} holds part number {}.\n", i * 7))
+        .collect();
+    format!("{}\n{rules}", salt())
+}
+
+fn comparison_builder(live: &Live, rules: &str, round: u32) -> ContextBuilder {
+    with_tool(live.builder(false))
+        .system("rules", rules)
+        .reasoning_mode(Reasoning::Off)
+        .user(chain_question(round, 0))
+}
+
+fn run_ctx_ir(live: &Live, round: u32, tally: &mut Tally) {
+    let builder = comparison_builder(live, &comparison_rules(), round);
+    let (mut session, mut request, _) = start(builder);
+    for (n, (_, answer)) in CHAINS.iter().enumerate() {
+        if n > 0 {
+            let next = session.next_turn().user(chain_question(round, n)).build();
+            session.append(next, vec![]).unwrap();
+            request = render(&mut session).0;
+        }
+        for _ in 0..8 {
+            let reply = live.send(&session, &request, false);
+            tally.add(live, &reply);
+            let outputs = run_tools(&reply);
+            session.append_response(&reply, &outputs).unwrap();
+            if outputs.is_empty() {
+                tally.solved += usize::from(has_number(&reply.text(), answer));
+                break;
+            }
+            request = render(&mut session).0;
+        }
+    }
+}
+
+/// The same conversation as plain Chat Completions messages, appended in order. Model
+/// settings are copied from a ctx-ir request so that only the prompt differs.
+fn run_handwritten(live: &Live, round: u32, tally: &mut Tally) {
+    let rules = comparison_rules();
+    let (session, mut request, _) = start(comparison_builder(live, &rules, round));
+    let mut body: Value = serde_json::from_slice(&request.wire_body).unwrap();
+    body["prompt_cache_key"] = json!(rules.lines().next().unwrap());
+    body["tools"] = json!([{"type": "function", "function": {
+        "name": "lookup_part",
+        "description": "Returns the stock of one part and the ID of the next part in its chain.",
+        "parameters": {
+            "type": "object",
+            "properties": {"id": {"type": "string", "description": "Part ID, such as A7"}},
+            "required": ["id"]
+        }
+    }}]);
+    let system = format!("You are a stock clerk. Look parts up; never guess a stock.\n\n{rules}");
+    let mut messages = vec![json!({"role": "system", "content": system})];
+    for (n, (_, answer)) in CHAINS.iter().enumerate() {
+        messages.push(json!({"role": "user", "content": chain_question(round, n)}));
+        for _ in 0..8 {
+            body["messages"] = json!(messages);
+            request.wire_body = serde_json::to_vec(&body).unwrap();
+            let reply = live.send(&session, &request, false);
+            tally.add(live, &reply);
+            let calls: Vec<Value> = reply
+                .tool_calls()
+                .map(|c| {
+                    json!({"id": c.call_id, "type": "function", "function":
+                        {"name": c.tool_name, "arguments": c.arguments.to_string()}})
+                })
+                .collect();
+            if calls.is_empty() {
+                tally.solved += usize::from(has_number(&reply.text(), answer));
+                messages.push(json!({"role": "assistant", "content": reply.text()}));
+                break;
+            }
+            let results: Vec<Value> = reply
+                .tool_calls()
+                .map(|c| {
+                    let part = lookup(c.arguments["id"].as_str().unwrap_or(""));
+                    json!({"role": "tool", "tool_call_id": c.call_id, "content": part.to_string()})
+                })
+                .collect();
+            messages.push(json!({"role": "assistant", "content": null, "tool_calls": calls}));
+            messages.extend(results);
+        }
+    }
+}
+
 mod openai_chat {
     use super::*;
 
     fn live() -> Live {
         Live::new(ProviderTarget::OpenAI)
+    }
+
+    /// Reports billed cache reads and solved tasks; see `docs/BENCHMARKS.md`. It asserts no
+    /// winner, because caching and answers vary between runs.
+    #[test]
+    #[ignore = "sends paid requests"]
+    fn comparison_with_handwritten_prompt() {
+        let live = live();
+        let rounds: u32 = setting("CTX_IR_LIVE_ROUNDS").map_or(3, |v| v.parse().expect("a number"));
+        assert!(
+            (1..=9).contains(&rounds),
+            "CTX_IR_LIVE_ROUNDS must be 1 to 9"
+        );
+        let (mut handwritten, mut ctx_ir) = (Tally::default(), Tally::default());
+        for round in 0..rounds {
+            // Alternate who goes first.
+            if round % 2 == 0 {
+                run_handwritten(&live, round, &mut handwritten);
+                run_ctx_ir(&live, round, &mut ctx_ir);
+            } else {
+                run_ctx_ir(&live, round, &mut ctx_ir);
+                run_handwritten(&live, round, &mut handwritten);
+            }
+        }
+        let tasks = rounds as usize * CHAINS.len();
+        println!("model {}, {rounds} rounds", live.model);
+        handwritten.print("careful handwritten prompt", tasks);
+        ctx_ir.print("ctx-ir", tasks);
     }
 
     #[test]

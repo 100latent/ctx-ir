@@ -6,7 +6,7 @@
 
   <groupId>io.github.100latent</groupId>
   <artifactId>ctx-ir</artifactId>
-  <version>0.3.0</version>
+  <version>0.4.0</version>
   <name>ctx-ir</name>
   <description>Context compiler for LLM agents: labelled inputs in, a budgeted, cache-stable provider request out</description>
   <url>https://github.com/100latent/ctx-ir</url>
