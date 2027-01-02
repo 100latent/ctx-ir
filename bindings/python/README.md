@@ -8,8 +8,11 @@ exact request body for Anthropic, OpenAI (Chat Completions and Responses) or Gem
 The package is not on PyPI yet. Install it from the repository (needs a Rust toolchain):
 
 ```bash
-pip install "ctx-ir @ git+https://github.com/100latent/ctx-ir#subdirectory=bindings/python"
+pip install "ctx-ir-compiler @ git+https://github.com/100latent/ctx-ir#subdirectory=bindings/python"
 ```
+
+The distribution is `ctx-ir-compiler` and the import is `ctx_ir`. The PyPI package `ctxir` is
+an unrelated project.
 
 ```python
 from ctx_ir import ContextBuilder, ToolOutput, Turn

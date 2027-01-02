@@ -100,6 +100,6 @@ Pushing a `vX.Y.Z` tag (or dispatching with `dry_run: true`, the default) trigge
 `.github/workflows/release.yml`. It runs `.github/workflows/release-test.yml` first, builds
 the shared `ctx_ir.wasm`, produces cross-platform wheels, packages, Elixir builds, and
 `SHA256SUMS.txt`, creates the GitHub Release on tagged/non-dry-run runs, and publishes to
-`crates.io` plus any other registry whose token secret is configured and whose package is
+`crates.io` (the run fails if `CARGO_REGISTRY_TOKEN` is missing) plus any other registry whose token secret is configured and whose package is
 not guarded as private. Otherwise, depend on a release with
 `ctx-ir = { git = "https://github.com/100latent/ctx-ir", tag = "vX.Y.Z" }`.

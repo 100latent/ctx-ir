@@ -251,14 +251,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Publish to crates.io (if token configured)
+      - name: Publish to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           if [ -n "${CARGO_REGISTRY_TOKEN:-}" ]; then
             cargo publish
           else
-            echo "CARGO_REGISTRY_TOKEN not configured; skipping crates.io publish."
+            echo "::error::CARGO_REGISTRY_TOKEN is not configured, so the crate was not published."
+            exit 1
           fi
 
   publish-pypi:
