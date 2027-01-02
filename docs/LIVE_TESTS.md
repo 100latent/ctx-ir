@@ -38,7 +38,7 @@ model without a listed price is counted at a high one.
   them otherwise.
 - **Caching**: a repeated prefix is read from the cache. For Gemini a miss is only reported,
   because Google does not promise implicit hits.
-- **Comparison**: the same OpenAI tasks with ctx-ir and with a careful handwritten prompt.
+- **Comparison**: the same OpenAI and Anthropic tasks with ctx-ir and with a careful handwritten prompt.
   It reports billed cache reads and solved tasks and picks no winner; see
   [BENCHMARKS.md](./BENCHMARKS.md).
 - **Anthropic**: a request after compacting in the middle of a tool loop is accepted, and the

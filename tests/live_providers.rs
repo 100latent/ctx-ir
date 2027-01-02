@@ -42,6 +42,7 @@ fn prices(model: &str) -> [f64; 4] {
     match model {
         "claude-sonnet-5-6" => [2.0, 0.10, 2.5, 10.0],
         "gpt-6-luna" => [0.10, 0.01, 0.125, 0.50],
+        "gpt-5.6-luna" => [0.20, 0.02, 0.25, 1.20],
         "gemini-3.6-flash" | "gemini-3.8-flash" => [0.75, 0.075, 0.75, 3.75],
         // High on purpose, so that the spending cap still holds for a model not listed.
         _ => [10.0, 10.0, 12.5, 50.0],
@@ -207,20 +208,25 @@ impl Live {
         )
     }
 
-    /// Sends a request, retrying while the provider is overloaded, and parses the reply.
-    fn send(&self, session: &Oracled, request: &L3WireArtifact, stream: bool) -> ModelResponse {
+    /// Sends a body, retrying while the provider is overloaded.
+    fn post_until_ok(&self, body: &[u8], stream: bool) -> Vec<u8> {
         let mut wait = 2;
-        let bytes = loop {
-            let (status, bytes) = self.post(&request.wire_body, stream);
+        loop {
+            let (status, bytes) = self.post(body, stream);
             if status == 200 {
-                break bytes;
+                return bytes;
             }
             let error = self.describe(status, &bytes);
             assert!(matches!(status, 429 | 500..=599) && wait <= 16, "{error}");
             eprintln!("  retrying in {wait}s after HTTP {status}");
             std::thread::sleep(std::time::Duration::from_secs(wait));
             wait *= 2;
-        };
+        }
+    }
+
+    /// Sends a request, retrying while the provider is overloaded, and parses the reply.
+    fn send(&self, session: &Oracled, request: &L3WireArtifact, stream: bool) -> ModelResponse {
+        let bytes = self.post_until_ok(&request.wire_body, stream);
         let context = session.response_context();
         let reply = if stream {
             let mut parser = context.stream();
@@ -534,6 +540,7 @@ struct Tally {
     requests: u64,
     input: u64,
     cached: u64,
+    written: u64,
     solved: usize,
     usd: f64,
 }
@@ -544,17 +551,19 @@ impl Tally {
         self.requests += 1;
         self.input += usage.input_tokens;
         self.cached += usage.cached_input_tokens;
+        self.written += usage.cache_write_tokens;
         self.usd += record_spend(&live.model, reply);
     }
 
     fn print(&self, name: &str, tasks: usize) {
         println!(
-            "{name:<28} {}/{tasks} solved, {} requests, {} input tokens, {} cached ({:.1}%), ${:.4}",
+            "{name:<28} {}/{tasks} solved, {} requests, {} input tokens, {} cached ({:.1}%), {} written, ${:.4}",
             self.solved,
             self.requests,
             self.input,
             self.cached,
             100.0 * self.cached as f64 / self.input as f64,
+            self.written,
             self.usd,
         );
     }
@@ -582,10 +591,11 @@ fn comparison_rules() -> String {
     format!("{}\n{rules}", salt())
 }
 
+/// Claude Sonnet 5.6 cannot turn reasoning off, so it gets its lowest level.
 fn comparison_builder(live: &Live, rules: &str, round: u32) -> ContextBuilder {
     with_tool(live.builder(false))
         .system("rules", rules)
-        .reasoning_mode(Reasoning::Off)
+        .reasoning_mode(effort_with_tools(live, ReasoningEffort::Low))
         .user(chain_question(round, 0))
 }
 
@@ -612,54 +622,105 @@ fn run_ctx_ir(live: &Live, round: u32, tally: &mut Tally) {
     }
 }
 
-/// The same conversation as plain Chat Completions messages, appended in order. Model
-/// settings are copied from a ctx-ir request so that only the prompt differs.
+/// The same conversation as plain provider JSON, appended in order and with the provider's
+/// recommended cache settings. Model settings are copied from a ctx-ir request so that only
+/// the prompt differs.
 fn run_handwritten(live: &Live, round: u32, tally: &mut Tally) {
+    let anthropic = live.provider == ProviderTarget::Anthropic;
     let rules = comparison_rules();
-    let (session, mut request, _) = start(comparison_builder(live, &rules, round));
+    let (session, request, _) = start(comparison_builder(live, &rules, round));
     let mut body: Value = serde_json::from_slice(&request.wire_body).unwrap();
-    body["prompt_cache_key"] = json!(rules.lines().next().unwrap());
-    body["tools"] = json!([{"type": "function", "function": {
-        "name": "lookup_part",
-        "description": "Returns the stock of one part and the ID of the next part in its chain.",
-        "parameters": {
-            "type": "object",
-            "properties": {"id": {"type": "string", "description": "Part ID, such as A7"}},
-            "required": ["id"]
-        }
-    }}]);
+    let description = "Returns the stock of one part and the ID of the next part in its chain.";
+    let schema = json!({
+        "type": "object",
+        "properties": {"id": {"type": "string", "description": "Part ID, such as A7"}},
+        "required": ["id"]
+    });
     let system = format!("You are a stock clerk. Look parts up; never guess a stock.\n\n{rules}");
-    let mut messages = vec![json!({"role": "system", "content": system})];
+    let mut messages = Vec::new();
+    if anthropic {
+        // One breakpoint after the system prompt, and one that follows the newest message.
+        let cache = json!({"type": "ephemeral"});
+        body["cache_control"] = cache.clone();
+        body["system"] = json!([{"type": "text", "text": system, "cache_control": cache}]);
+        body["tools"] = json!([{"name": "lookup_part", "description": description,
+            "input_schema": schema}]);
+    } else {
+        body["prompt_cache_key"] = json!(rules.lines().next().unwrap());
+        body["tools"] = json!([{"type": "function", "function": {"name": "lookup_part",
+            "description": description, "parameters": schema}}]);
+        messages.push(json!({"role": "system", "content": system}));
+    }
     for (n, (_, answer)) in CHAINS.iter().enumerate() {
         messages.push(json!({"role": "user", "content": chain_question(round, n)}));
         for _ in 0..8 {
             body["messages"] = json!(messages);
-            request.wire_body = serde_json::to_vec(&body).unwrap();
-            let reply = live.send(&session, &request, false);
+            let bytes = live.post_until_ok(&serde_json::to_vec(&body).unwrap(), false);
+            let raw: Value = serde_json::from_slice(&bytes).unwrap();
+            let reply = session.response_context().parse(&raw).unwrap();
             tally.add(live, &reply);
-            let calls: Vec<Value> = reply
-                .tool_calls()
-                .map(|c| {
-                    json!({"id": c.call_id, "type": "function", "function":
-                        {"name": c.tool_name, "arguments": c.arguments.to_string()}})
-                })
-                .collect();
-            if calls.is_empty() {
-                tally.solved += usize::from(has_number(&reply.text(), answer));
-                messages.push(json!({"role": "assistant", "content": reply.text()}));
-                break;
-            }
-            let results: Vec<Value> = reply
+            // The model's own message goes back as it came, thinking included.
+            messages.push(if anthropic {
+                json!({"role": "assistant", "content": raw["content"]})
+            } else {
+                let message = &raw["choices"][0]["message"];
+                let mut back = json!({"role": "assistant", "content": message["content"]});
+                if let Some(calls) = message.get("tool_calls") {
+                    back["tool_calls"] = calls.clone();
+                }
+                back
+            });
+            let results: Vec<(&str, String)> = reply
                 .tool_calls()
                 .map(|c| {
                     let part = lookup(c.arguments["id"].as_str().unwrap_or(""));
-                    json!({"role": "tool", "tool_call_id": c.call_id, "content": part.to_string()})
+                    (c.call_id, part.to_string())
                 })
                 .collect();
-            messages.push(json!({"role": "assistant", "content": null, "tool_calls": calls}));
-            messages.extend(results);
+            if results.is_empty() {
+                tally.solved += usize::from(has_number(&reply.text(), answer));
+                break;
+            }
+            if anthropic {
+                let blocks: Vec<Value> = results
+                    .iter()
+                    .map(|(id, part)| {
+                        json!({"type": "tool_result", "tool_use_id": id, "content": part})
+                    })
+                    .collect();
+                messages.push(json!({"role": "user", "content": blocks}));
+            } else {
+                messages.extend(results.iter().map(
+                    |(id, part)| json!({"role": "tool", "tool_call_id": id, "content": part}),
+                ));
+            }
         }
     }
+}
+
+/// Reports billed cache reads and solved tasks; see `docs/BENCHMARKS.md`. It asserts no
+/// winner, because caching and answers vary between runs.
+fn compare_with_handwritten(live: &Live) {
+    let rounds: u32 = setting("CTX_IR_LIVE_ROUNDS").map_or(3, |v| v.parse().expect("a number"));
+    assert!(
+        (1..=9).contains(&rounds),
+        "CTX_IR_LIVE_ROUNDS must be 1 to 9"
+    );
+    let (mut handwritten, mut ctx_ir) = (Tally::default(), Tally::default());
+    for round in 0..rounds {
+        // Alternate who goes first.
+        if round % 2 == 0 {
+            run_handwritten(live, round, &mut handwritten);
+            run_ctx_ir(live, round, &mut ctx_ir);
+        } else {
+            run_ctx_ir(live, round, &mut ctx_ir);
+            run_handwritten(live, round, &mut handwritten);
+        }
+    }
+    let tasks = rounds as usize * CHAINS.len();
+    println!("model {}, {rounds} rounds", live.model);
+    handwritten.print("careful handwritten prompt", tasks);
+    ctx_ir.print("ctx-ir", tasks);
 }
 
 mod openai_chat {
@@ -669,32 +730,10 @@ mod openai_chat {
         Live::new(ProviderTarget::OpenAI)
     }
 
-    /// Reports billed cache reads and solved tasks; see `docs/BENCHMARKS.md`. It asserts no
-    /// winner, because caching and answers vary between runs.
     #[test]
     #[ignore = "sends paid requests"]
     fn comparison_with_handwritten_prompt() {
-        let live = live();
-        let rounds: u32 = setting("CTX_IR_LIVE_ROUNDS").map_or(3, |v| v.parse().expect("a number"));
-        assert!(
-            (1..=9).contains(&rounds),
-            "CTX_IR_LIVE_ROUNDS must be 1 to 9"
-        );
-        let (mut handwritten, mut ctx_ir) = (Tally::default(), Tally::default());
-        for round in 0..rounds {
-            // Alternate who goes first.
-            if round % 2 == 0 {
-                run_handwritten(&live, round, &mut handwritten);
-                run_ctx_ir(&live, round, &mut ctx_ir);
-            } else {
-                run_ctx_ir(&live, round, &mut ctx_ir);
-                run_handwritten(&live, round, &mut handwritten);
-            }
-        }
-        let tasks = rounds as usize * CHAINS.len();
-        println!("model {}, {rounds} rounds", live.model);
-        handwritten.print("careful handwritten prompt", tasks);
-        ctx_ir.print("ctx-ir", tasks);
+        compare_with_handwritten(&live());
     }
 
     #[test]
@@ -807,6 +846,12 @@ mod anthropic {
 
     fn live() -> Live {
         Live::new(ProviderTarget::Anthropic)
+    }
+
+    #[test]
+    #[ignore = "sends paid requests"]
+    fn comparison_with_handwritten_prompt() {
+        compare_with_handwritten(&live());
     }
 
     #[test]

@@ -34,30 +34,37 @@ How to read it:
 
 ## Billed cache reads and task success
 
-`openai_chat::comparison_with_handwritten_prompt` in `tests/live_providers.rs` runs the same
-lookup tasks through both arms and reports the cached tokens OpenAI billed and how many tasks
-were solved. Both arms use the same model settings and a fresh prompt each round, and they
-take turns going first.
+`comparison_with_handwritten_prompt` in `tests/live_providers.rs` runs the same lookup tasks
+through both arms, on OpenAI Chat Completions and on Anthropic. It reports the cached tokens
+the provider billed and how many tasks were solved. Both arms use the same model settings and
+a fresh prompt each round, and they take turns going first. The handwritten arm sets a cache
+key on OpenAI. On Anthropic it puts one cache breakpoint after the system prompt and turns on
+automatic caching for the rest.
 
-Two runs on 2027-01-01 with `gpt-6-luna`:
+Results from 2027-01-01, with 27 requests per arm in each run. The three `gpt-6-luna` runs
+gave the same token counts, so only the last is shown:
 
-| Run | Arm | Tasks solved | Requests | Input tokens | Read from cache |
-|---|---|---|---|---|---|
-| 1 | Careful handwritten prompt | 9/9 | 27 | 98,436 | 86,814 (88.2%) |
-| 1 | ctx-ir | 9/9 | 27 | 102,801 | 90,519 (88.1%) |
-| 2 | Careful handwritten prompt | 9/9 | 27 | 98,436 | 86,814 (88.2%) |
-| 2 | ctx-ir | 9/9 | 27 | 102,801 | 90,519 (88.1%) |
+| Model | Run | Arm | Tasks solved | Input tokens | Read from cache | Cost |
+|---|---|---|---|---|---|---|
+| `claude-sonnet-5-6` | 1 | Careful handwritten prompt | 9/9 | 153,994 | 88.2% | $0.0686 |
+| `claude-sonnet-5-6` | 1 | ctx-ir | 9/9 | 159,939 | 88.1% | $0.0714 |
+| `claude-sonnet-5-6` | 2 | Careful handwritten prompt | 9/9 | 153,898 | 88.3% | $0.0683 |
+| `claude-sonnet-5-6` | 2 | ctx-ir | 9/9 | 159,859 | 88.1% | $0.0712 |
+| `gpt-5.6-luna` | 1 | Careful handwritten prompt | 9/9 | 98,436 | 88.2% | $0.0051 |
+| `gpt-5.6-luna` | 1 | ctx-ir | 9/9 | 102,585 | 88.1% | $0.0053 |
+| `gpt-6-luna` | 3 | Careful handwritten prompt | 9/9 | 98,436 | 88.2% | $0.0025 |
+| `gpt-6-luna` | 3 | ctx-ir | 9/9 | 102,801 | 88.1% | $0.0026 |
 
-Caching and task success are a tie, and ctx-ir is billed for slightly more input tokens. The
-tasks are easy enough that both arms solve them all, so this shows that ctx-ir does no harm
-here, not that it helps.
+Caching and task success are a tie on all three models. ctx-ir is billed for about 4% more
+input tokens and costs about 4% more. The tasks are easy enough that both arms solve them all,
+so this shows that ctx-ir does no harm here, not that it helps.
 
-To run it (this costs money and needs a key):
+To run it (this costs money and needs keys):
 
 ```bash
 CTX_IR_LIVE=1 cargo test --test live_providers comparison -- --ignored --nocapture --test-threads=1
 ```
 
 The default is 3 rounds of 3 tasks. That is enough to spot a broken arm and far too few to
-claim a small difference in task success. It covers OpenAI Chat Completions with reasoning
-off, and nothing else.
+claim a small difference in task success. Gemini and the OpenAI Responses API are not covered.
+OpenAI models that refuse tools in Chat Completions, such as `gpt-6.1-terra`, cannot be used.
