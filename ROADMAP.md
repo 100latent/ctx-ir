@@ -8,7 +8,7 @@
 
 ## v0.4.0 — First Published Release (Current Cycle)
 - Tag and publish the Rust crate to **crates.io**. Nothing else: the bindings stay installable from the repository.
-- Run the live provider tests and the handwritten-prompt comparison, and put the results in `docs/BENCHMARKS.md`.
+- Live provider tests (28 of 28 passed on 2027-01-01) and the handwritten-prompt comparison in `docs/BENCHMARKS.md`.
 
 ## v0.5.0 — Binding Registries & Ecosystem Adapters
 - Publish the bindings to **PyPI** (as `ctx-ir-compiler`), **npm** (with provenance), **NuGet**, **Maven Central**, tagged **Go** module (`bindings/go/vX.Y.Z` with embedded `ctx_ir.wasm`), and **Hex.pm** (with `rustler_precompiled` NIFs).

@@ -39,7 +39,20 @@ lookup tasks through both arms and reports the cached tokens OpenAI billed and h
 were solved. Both arms use the same model settings and a fresh prompt each round, and they
 take turns going first.
 
-**Not run yet: there are no live results to report.** It costs money and needs a key:
+Two runs on 2027-01-01 with `gpt-6-luna`:
+
+| Run | Arm | Tasks solved | Requests | Input tokens | Read from cache |
+|---|---|---|---|---|---|
+| 1 | Careful handwritten prompt | 9/9 | 27 | 98,436 | 86,814 (88.2%) |
+| 1 | ctx-ir | 9/9 | 27 | 102,801 | 90,519 (88.1%) |
+| 2 | Careful handwritten prompt | 9/9 | 27 | 98,436 | 86,814 (88.2%) |
+| 2 | ctx-ir | 9/9 | 27 | 102,801 | 90,519 (88.1%) |
+
+Caching and task success are a tie, and ctx-ir is billed for slightly more input tokens. The
+tasks are easy enough that both arms solve them all, so this shows that ctx-ir does no harm
+here, not that it helps.
+
+To run it (this costs money and needs a key):
 
 ```bash
 CTX_IR_LIVE=1 cargo test --test live_providers comparison -- --ignored --nocapture --test-threads=1

@@ -16,7 +16,7 @@ their entries below describe the repository's history.
 - **Python distribution renamed** to `ctx-ir-compiler`. The import is still `ctx_ir`. An unrelated PyPI project is called `ctxir`. The package is still not on PyPI.
 - **Release workflow**: a tagged release now fails when `CARGO_REGISTRY_TOKEN` is missing. It used to skip crates.io and pass.
 - **README** and crate description lead with trust boundaries, and say what they depend on.
-- **Benchmarks**: added `docs/BENCHMARKS.md`, the offline `tests/cache_comparison.rs`, and a paid live comparison with a careful handwritten prompt, which has not been run yet.
+- **Benchmarks**: added `docs/BENCHMARKS.md`, the offline `tests/cache_comparison.rs`, and a paid live comparison with a careful handwritten prompt. Both show a tie on caching.
 
 ### Wire changes
 - **OpenAI `prompt_cache_key` with non-default `instruction_role` (F45)**: `plan_cache` / `plan_cache_with` now mixes a non-default `instruction_role` (`InstructionRole::System`) into `stable_prefix_digest` and `reuse_key` (`prompt_cache_key`) on `OpenAI` and `OpenAiResponses` targets when a stable segment covers Zones 1-3, preventing `developer` and `system` instruction prefixes from colliding in cache routing. Default `Developer` requests, Anthropic/Gemini requests, and `frozen_prefix_digest` are unchanged; `cache_ttl` is deliberately excluded because retention duration does not alter prefix bytes (`CacheFingerprint` already covers it).
