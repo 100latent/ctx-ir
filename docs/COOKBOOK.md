@@ -92,7 +92,7 @@ with httpx.stream(
 ### TypeScript (`fetch` + Vercel AI SDK / Next.js Edge)
 
 ```ts
-import { ContextBuilder } from "ctx-ir";
+import { ContextBuilder } from "@100latent/ctx-ir";
 
 const compiled = new ContextBuilder("Anthropic", "claude-sonnet-5-5", {
   stream: true,
@@ -121,7 +121,7 @@ const reply = stream.finish();
 ```
 
 In bundlers (Next.js, Vite, Cloudflare Workers), conditional `"exports"` in
-`package.json` automatically route `"ctx-ir"` to the browser/edge build (`ctx-ir/web`).
+`package.json` automatically route `"@100latent/ctx-ir"` to the browser/edge build (`@100latent/ctx-ir/web`).
 Call `await init()` once before compiling.
 
 ### Go (`net/http`), Java (`HttpClient` / Spring AI), C# (`HttpClient` / `Microsoft.Extensions.AI`), Elixir (`Req` / `GenServer`)

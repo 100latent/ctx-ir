@@ -8,7 +8,7 @@
 import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { gzipSync } from "node:zlib";
-import { ContextBuilder, Turn } from "ctx-ir";
+import { ContextBuilder, Turn } from "@100latent/ctx-ir";
 
 function percentile(sorted: readonly number[], pct: number): number {
   const idx = Math.floor(((sorted.length - 1) * pct) / 100);

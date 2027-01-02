@@ -11,11 +11,11 @@ build it from the repository (needs a Rust toolchain):
 ```bash
 rustup target add wasm32-unknown-unknown
 cd bindings/js && npm ci && npm run build && npm pack
-npm install ./ctx-ir-0.4.0.tgz   # in your project, with the path to the file
+npm install ./100latent-ctx-ir-0.4.0.tgz   # in your project, with the path to the file
 ```
 
 ```ts
-import { ContextBuilder, type ToolOutput, Turn } from "ctx-ir";
+import { ContextBuilder, type ToolOutput, Turn } from "@100latent/ctx-ir";
 
 const first = new ContextBuilder("Anthropic", "claude-sonnet-5-5", {
   tenant: "acme",
@@ -74,10 +74,10 @@ labels, budgets and persistence. Names such as `"P1High"` are the same as in Rus
 ## Browsers and edge runtimes
 
 `ctx-ir` loads its WebAssembly file from disk, which suits Node.js, Bun and Deno. Elsewhere,
-import the same API from `ctx-ir/web` and load it once:
+import the same API from `@100latent/ctx-ir/web` and load it once:
 
 ```ts
-import { ContextBuilder, init } from "ctx-ir/web";
+import { ContextBuilder, init } from "@100latent/ctx-ir/web";
 await init(); // or init(module), init(bytes), init(fetch(url))
 ```
 

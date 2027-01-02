@@ -14,6 +14,7 @@ their entries below describe the repository's history.
 
 ### Packaging and documentation
 - **Python distribution renamed** to `ctx-ir-compiler`. The import is still `ctx_ir`. An unrelated PyPI project is called `ctxir`. The package is still not on PyPI.
+- **TypeScript package renamed** to `@100latent/ctx-ir`. Import from `@100latent/ctx-ir` and `@100latent/ctx-ir/web`; `npm pack` writes `100latent-ctx-ir-0.4.0.tgz`. The package is still not on npm.
 - **Release workflow**: a tagged release now fails when `CARGO_REGISTRY_TOKEN` is missing. It used to skip crates.io and pass. A re-run skips a version that is already on crates.io. A tag with a pre-release suffix (`v0.4.0-rc.1`) makes a GitHub pre-release. Only the jobs that create the release or publish can write; the build jobs are read-only.
 - **`scripts/check_versions.py`**: given a tag, also checks that `CHANGELOG.md` has a dated section for that version, so a release cannot be tagged with its notes still under `Unreleased`.
 - **`scripts/bump_version.py`**: also updates the artifact file names in the TypeScript and Java READMEs, which still said 0.2.0.

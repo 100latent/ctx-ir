@@ -12,7 +12,7 @@
 - Live provider tests (28 of 28 passed on 2027-01-01) and the handwritten-prompt comparison in `docs/BENCHMARKS.md`.
 
 ## v0.5.0 — Binding Registries & Ecosystem Adapters
-- Publish the bindings to **PyPI** (as `ctx-ir-compiler`), **npm** (with provenance), **NuGet**, **Maven Central**, tagged **Go** module (`bindings/go/vX.Y.Z` with embedded `ctx_ir.wasm`), and **Hex.pm** (with `rustler_precompiled` NIFs).
+- Publish the bindings to **PyPI** (as `ctx-ir-compiler`), **npm** (as `@100latent/ctx-ir`, with provenance), **NuGet**, **Maven Central**, tagged **Go** module (`bindings/go/vX.Y.Z` with embedded `ctx_ir.wasm`), and **Hex.pm** (with `rustler_precompiled` NIFs).
 - Add `MediaSource::FileId`, `gs://` URIs, video/audio URLs, per-segment Anthropic cache TTL (`1h` prefix + `5m` tail), and replayable server-tool exchanges in `ModelResponse::into_turn()`.
 - Ship thin raw-body adapters/starters for **Vercel AI SDK**, **LangGraph / PydanticAI**, **Microsoft.Extensions.AI (`IChatClient`)**, **Spring AI**, and **Elixir `Req`**.
 

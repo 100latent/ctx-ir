@@ -12,7 +12,7 @@ import {
   explainCache,
   type Receipt,
   Turn,
-} from "ctx-ir";
+} from "@100latent/ctx-ir";
 
 function readNumber(receipt: Receipt, field: string): number {
   const value = receipt[field];
