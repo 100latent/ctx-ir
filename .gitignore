@@ -6,3 +6,5 @@ __pycache__/
 .DS_Store
 **/*.rs.bk
 *.swp
+# Local secrets. Cargo packages untracked files that are not ignored.
+.env
