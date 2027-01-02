@@ -176,30 +176,84 @@ public sealed class Reasoning : ISpec
 [JsonConverter(typeof(SpecConverter<Image>))]
 public sealed class Image : ISpec
 {
-    private readonly object spec;
+    private readonly Dictionary<string, Dictionary<string, object?>> spec;
 
-    private Image(object spec) => this.spec = spec;
+    private Image(Dictionary<string, Dictionary<string, object?>> spec) => this.spec = spec;
 
     object ISpec.Spec => spec;
 
     /// <summary>An image from its raw bytes. The format is checked when the context compiles.</summary>
     public static Image FromBytes(string mimeType, ReadOnlySpan<byte> data) =>
-        new(new { base64 = new { mime_type = mimeType, data = Convert.ToBase64String(data) } });
+        new(new() { ["base64"] = new() { ["mime_type"] = mimeType, ["data"] = Convert.ToBase64String(data) } });
 
     /// <summary>
     /// An https image that the provider fetches. Gemini needs the MIME type. The size in pixels
     /// lowers the token estimate from the worst case.
     /// </summary>
     public static Image FromUrl(string url, string? mimeType = null, (uint Width, uint Height)? size = null) =>
-        new(new
+        new(new()
         {
-            url = new
+            ["url"] = new()
             {
-                url,
-                mime_type = mimeType,
-                dimensions = size is var (width, height) ? new[] { width, height } : null,
+                ["url"] = url,
+                ["mime_type"] = mimeType,
+                ["dimensions"] = size is var (width, height) ? new[] { width, height } : null,
             },
         });
+
+    /// <summary>Returns a copy of this image with the given provider detail tier (<c>"Auto"</c>, <c>"Low"</c>, or <c>"High"</c>).</summary>
+    public Image WithDetail(string detail)
+    {
+        var copy = new Dictionary<string, Dictionary<string, object?>>(spec.Count);
+        foreach (var (kind, inner) in spec)
+        {
+            var innerCopy = new Dictionary<string, object?>(inner) { ["detail"] = detail };
+            copy[kind] = innerCopy;
+        }
+        return new(copy);
+    }
+}
+
+/// <summary>A PDF document to send as the provider's native document block.</summary>
+[JsonConverter(typeof(SpecConverter<Pdf>))]
+public sealed class Pdf : ISpec
+{
+    private readonly object spec;
+
+    private Pdf(object spec) => this.spec = spec;
+
+    object ISpec.Spec => spec;
+
+    /// <summary>A PDF document from its raw bytes.</summary>
+    public static Pdf FromBytes(ReadOnlySpan<byte> data, uint? pageCount = null)
+    {
+        var inner = new Dictionary<string, object?> { ["data"] = Convert.ToBase64String(data) };
+        if (pageCount is uint pages) inner["page_count"] = pages;
+        return new(new Dictionary<string, object?> { ["base64"] = inner });
+    }
+
+    /// <summary>An https PDF document that the provider fetches.</summary>
+    public static Pdf FromUrl(string url, uint? pageCount = null)
+    {
+        var inner = new Dictionary<string, object?> { ["url"] = url };
+        if (pageCount is uint pages) inner["page_count"] = pages;
+        return new(new Dictionary<string, object?> { ["url"] = inner });
+    }
+}
+
+/// <summary>An audio clip to send as the provider's native audio block.</summary>
+[JsonConverter(typeof(SpecConverter<Audio>))]
+public sealed class Audio : ISpec
+{
+    private readonly object spec;
+
+    private Audio(object spec) => this.spec = spec;
+
+    object ISpec.Spec => spec;
+
+    /// <summary>An audio clip from its raw bytes.</summary>
+    public static Audio FromBytes(string mimeType, ReadOnlySpan<byte> data) =>
+        new(new { base64 = new { mime_type = mimeType, data = Convert.ToBase64String(data) } });
 }
 
 /// <summary>A value that is written as the JSON the Rust side expects.</summary>

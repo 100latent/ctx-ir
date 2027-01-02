@@ -1393,22 +1393,12 @@ fn measure_prefix_tokens(
             )))
             .ok_or_else(|| CompileError::CompactionError("prefix token overflow".into()))?;
     }
-    for st in server_tools {
-        let val = serde_json::to_value(st).map_err(|e| {
-            CompileError::InconsistentState(format!("server_tools serialize: {e}"))
-        })?;
-        let atom = ContentAtom::TypedJson(val);
-        total = total
-            .checked_add(u64::from(oracle.measure_unit(
-                &atom,
-                "server_tool",
-                None,
-                ProvenanceOrigin::TrustedDeterministic,
-            )))
-            .ok_or_else(|| CompileError::CompactionError("prefix token overflow".into()))?;
-    }
+    let server_tools_cost = crate::l1::measure_server_tools(server_tools, oracle)?;
+    total = total
+        .checked_add(server_tools_cost)
+        .ok_or_else(|| CompileError::CompactionError("prefix token overflow".into()))?;
     for t in z0 {
-        let atom = ContentAtom::Text(t.tool.description.clone());
+        let atom = ContentAtom::Text(String::new());
         total = total
             .checked_add(u64::from(oracle.measure_unit(
                 &atom,

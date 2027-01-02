@@ -11,6 +11,7 @@ import {
   Image,
   Layout,
   Lineage,
+  Pdf,
   type Provider,
   Reply,
   type Settings,
@@ -779,4 +780,32 @@ test("ContextSpec fields lower to provider wire requests", () => {
   const capsBody = JSON.parse(caps.body) as Record<string, unknown>;
   assert.equal("model" in capsBody, false);
   assert.equal(capsBody["anthropic_version"], "bedrock-2023-05-31");
+});
+
+test("image detail, PDF URL, and fork targetModelOverride", () => {
+  const imgCompiled = new ContextBuilder("OpenAI", "gpt-5.4")
+    .system("sys", "Inspect.")
+    .user("What is this?")
+    .userImage(Image.fromBase64(png, "image/png").withDetail("Low"))
+    .compile();
+  assert.ok(imgCompiled.body.includes('"detail":"low"'), imgCompiled.body);
+
+  const pdfCompiled = new ContextBuilder("Anthropic", "claude-sonnet-5-5")
+    .system("sys", "Read.")
+    .retrieved("doc-1", Pdf.fromUrl("https://example.com/a.pdf", 2), "OutsideSupplied", "P1High")
+    .user("Summarize.")
+    .compile();
+  assert.ok(pdfCompiled.body.includes('"type":"document"'), pdfCompiled.body);
+
+  const child = pdfCompiled.layout.forkSubagent("child-f59", {
+    extraCaveats: ["NoExternalContent"],
+    targetModelOverride: {
+      provider: "OpenAI",
+      model_id: "gpt-5.4",
+      context_window: 200000,
+      requested_budget: null,
+      output_headroom: 4096,
+    },
+  });
+  assert.equal((child["target_model"] as { model_id: string }).model_id, "gpt-5.4");
 });

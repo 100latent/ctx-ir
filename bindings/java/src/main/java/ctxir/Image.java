@@ -48,4 +48,13 @@ public final class Image {
         fields.put("dimensions", List.of(width, height));
         return new Image("url", fields);
     }
+
+    /** Returns a copy of this image with the given provider detail tier ({@code "Auto"}, {@code "Low"}, or {@code "High"}). */
+    public Image withDetail(String detail) {
+        Map.Entry<String, Object> entry = spec.entrySet().iterator().next();
+        @SuppressWarnings("unchecked")
+        Map<String, Object> inner = new LinkedHashMap<>((Map<String, Object>) entry.getValue());
+        inner.put("detail", detail);
+        return new Image(entry.getKey(), inner);
+    }
 }

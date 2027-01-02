@@ -55,6 +55,53 @@ defmodule CtxIr.Image do
     dimensions = opts[:dimensions] && Tuple.to_list(opts[:dimensions])
     %__MODULE__{spec: %{url: %{url: url, mime_type: opts[:mime_type], dimensions: dimensions}}}
   end
+
+  @doc "Returns a copy of this image with a provider detail tier: \"Auto\", \"Low\" or \"High\"."
+  @spec with_detail(t, String.t()) :: t
+  def with_detail(%__MODULE__{spec: spec}, detail) do
+    [{kind, inner}] = Map.to_list(spec)
+    %__MODULE__{spec: %{kind => Map.put(inner, :detail, detail)}}
+  end
+end
+
+defmodule CtxIr.Pdf do
+  @moduledoc "A PDF document to send as the provider's native document block."
+  @enforce_keys [:spec]
+  defstruct [:spec]
+
+  @opaque t :: %__MODULE__{spec: map}
+
+  @doc "A PDF document from its raw bytes."
+  @spec from_binary(binary, page_count: pos_integer) :: t
+  def from_binary(data, opts \\ []) do
+    opts = Keyword.validate!(opts, [:page_count])
+    inner = %{data: Base.encode64(data)}
+    inner = if opts[:page_count], do: Map.put(inner, :page_count, opts[:page_count]), else: inner
+    %__MODULE__{spec: %{base64: inner}}
+  end
+
+  @doc "An https PDF document that the provider fetches."
+  @spec from_url(String.t(), page_count: pos_integer) :: t
+  def from_url(url, opts \\ []) do
+    opts = Keyword.validate!(opts, [:page_count])
+    inner = %{url: url}
+    inner = if opts[:page_count], do: Map.put(inner, :page_count, opts[:page_count]), else: inner
+    %__MODULE__{spec: %{url: inner}}
+  end
+end
+
+defmodule CtxIr.Audio do
+  @moduledoc "An audio clip to send as the provider's native audio block."
+  @enforce_keys [:spec]
+  defstruct [:spec]
+
+  @opaque t :: %__MODULE__{spec: map}
+
+  @doc "An audio clip from its raw bytes."
+  @spec from_binary(binary, String.t()) :: t
+  def from_binary(data, mime_type) do
+    %__MODULE__{spec: %{base64: %{mime_type: mime_type, data: Base.encode64(data)}}}
+  end
 end
 
 defmodule CtxIr.Context do

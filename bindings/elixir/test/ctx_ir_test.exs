@@ -1,7 +1,7 @@
 defmodule CtxIrTest do
   use ExUnit.Case, async: true
 
-  alias CtxIr.{Compiled, Error, Image, Lineage}
+  alias CtxIr.{Compiled, Error, Image, Lineage, Pdf}
 
   @png_1x1 Base.decode64!(
              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
@@ -702,5 +702,43 @@ defmodule CtxIrTest do
     capped_body = JSON.decode!(capped.body)
     assert capped_body["anthropic_version"] == "bedrock-2023-05-31"
     refute Map.has_key?(capped_body, "model")
+  end
+
+  test "image detail, PDF URL, and fork target_model_override" do
+    image = Image.from_binary(@png_1x1, "image/png") |> Image.with_detail("Low")
+
+    img_compiled =
+      CtxIr.new(:openai, "gpt-5.4")
+      |> CtxIr.system("sys", "Inspect.")
+      |> CtxIr.user("What is this?")
+      |> CtxIr.user_image(image)
+      |> compile!()
+
+    assert img_compiled.body =~ ~s("detail":"low")
+
+    pdf = Pdf.from_url("https://example.com/a.pdf", page_count: 2)
+
+    pdf_compiled =
+      CtxIr.new(:anthropic, "claude-sonnet-5-5")
+      |> CtxIr.system("sys", "Read.")
+      |> CtxIr.retrieved("doc-1", pdf, :outside_supplied, :high)
+      |> CtxIr.user("Summarize.")
+      |> compile!()
+
+    assert pdf_compiled.body =~ ~s("type":"document")
+
+    {:ok, child} =
+      CtxIr.fork_subagent(pdf_compiled.layout, "child-f59",
+        extra_caveats: [:no_external_content],
+        target_model_override: %{
+          provider: "OpenAI",
+          model_id: "gpt-5.4",
+          context_window: 200_000,
+          requested_budget: nil,
+          output_headroom: 4_096
+        }
+      )
+
+    assert child["target_model"]["model_id"] == "gpt-5.4"
   end
 end

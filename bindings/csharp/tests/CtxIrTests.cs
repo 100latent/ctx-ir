@@ -486,4 +486,36 @@ public class CtxIrTests
             Assert.Equal("bedrock-2023-05-31", root.GetProperty("anthropic_version").GetString());
         }
     }
+
+    [Fact]
+    public void ImageDetailPdfUrlAndForkModelOverride()
+    {
+        var imgCompiled = new ContextBuilder(Provider.OpenAi, "gpt-5.4")
+            .System("sys", "Inspect.")
+            .User("What is this?")
+            .UserImage(Image.FromBytes("image/png", Convert.FromBase64String(Png1x1)).WithDetail("Low"))
+            .Compile();
+        Assert.Contains("\"detail\":\"low\"", imgCompiled.Body);
+
+        var pdfCompiled = new ContextBuilder(Provider.Anthropic, "claude-sonnet-5-5")
+            .System("sys", "Read.")
+            .Retrieved("doc-1", Pdf.FromUrl("https://example.com/a.pdf", 2), Provenance.OutsideSupplied, Priority.High)
+            .User("Summarize.")
+            .Compile();
+        Assert.Contains("\"type\":\"document\"", pdfCompiled.Body);
+
+        var child = pdfCompiled.Layout.ForkSubagent("child-f59", new ForkSubagentOptions
+        {
+            ExtraCaveats = ["NoExternalContent"],
+            TargetModelOverride = new
+            {
+                provider = "OpenAI",
+                model_id = "gpt-5.4",
+                context_window = 200000,
+                requested_budget = (object?)null,
+                output_headroom = 4096,
+            },
+        });
+        Assert.Equal("gpt-5.4", child.GetProperty("target_model").GetProperty("model_id").GetString());
+    }
 }

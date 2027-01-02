@@ -657,3 +657,50 @@ func TestContextSpecFields(t *testing.T) {
 		t.Errorf("anthropic_version = %s, want %q", got, "bedrock-2023-05-31")
 	}
 }
+
+func TestImageDetailPdfURLAndForkModelOverride(t *testing.T) {
+	pngBytes, err := base64.StdEncoding.DecodeString(png1x1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imgCtx := New(OpenAI, "gpt-5.4", Settings{})
+	imgCtx.System("sys", "Inspect.")
+	imgCtx.User("What is this?")
+	imgCtx.UserImage(ImageBytes("image/png", pngBytes).WithDetail(ImageDetailLow))
+	imgCompiled := must[*Compiled](t)(imgCtx.Compile())
+	if !strings.Contains(string(imgCompiled.Body), `"detail":"low"`) {
+		t.Fatalf("expected detail=low in body: %s", imgCompiled.Body)
+	}
+
+	pdfCtx := New(Anthropic, "claude-sonnet-5-5", Settings{})
+	pdfCtx.System("sys", "Read.")
+	pdfCtx.Retrieved("doc-1", PdfURL("https://example.com/a.pdf", 2), OutsideSupplied, High)
+	pdfCtx.User("Summarize.")
+	pdfCompiled := must[*Compiled](t)(pdfCtx.Compile())
+	if !strings.Contains(string(pdfCompiled.Body), `"type":"document"`) {
+		t.Fatalf("expected document block in body: %s", pdfCompiled.Body)
+	}
+
+	rawChild := must[json.RawMessage](t)(pdfCompiled.Layout.ForkSubagent(ForkSubagentSpec{
+		ChildExecutionID: "child-f59",
+		ExtraCaveats:     []any{"NoExternalContent"},
+		TargetModelOverride: obj{
+			"provider":         "OpenAI",
+			"model_id":         "gpt-5.4",
+			"context_window":   200000,
+			"requested_budget": nil,
+			"output_headroom":  4096,
+		},
+	}))
+	var child struct {
+		TargetModel struct {
+			ModelID string `json:"model_id"`
+		} `json:"target_model"`
+	}
+	if err := json.Unmarshal(rawChild, &child); err != nil {
+		t.Fatal(err)
+	}
+	if child.TargetModel.ModelID != "gpt-5.4" {
+		t.Fatalf("model_id = %q, want gpt-5.4", child.TargetModel.ModelID)
+	}
+}

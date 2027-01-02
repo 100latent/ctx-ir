@@ -12,6 +12,7 @@ from ctx_ir import (
     Image,
     Layout,
     Lineage,
+    Pdf,
     Reply,
     ToolOutput,
     Turn,
@@ -909,3 +910,43 @@ def test_previously_untested_context_spec_fields():
     cap_body = json.loads(cap_compiled.body)
     assert cap_body["anthropic_version"] == "bedrock-2023-05-31"
     assert "model" not in cap_body
+
+
+def test_image_detail_pdf_url_and_fork_model_override():
+    import base64
+
+    img_compiled = (
+        ContextBuilder("OpenAI", "gpt-5.4")
+        .system("sys", "Inspect.")
+        .user("What is this?")
+        .user_image(Image.from_bytes(base64.b64decode(PNG_1X1), "image/png").with_detail("Low"))
+        .compile()
+    )
+    assert b'"detail":"low"' in img_compiled.body
+
+    pdf_compiled = (
+        ContextBuilder("Anthropic", "claude-sonnet-5-5")
+        .system("sys", "Read.")
+        .retrieved(
+            "doc-1",
+            Pdf.from_url("https://example.com/a.pdf", page_count=2),
+            "OutsideSupplied",
+            "P1High",
+        )
+        .user("Summarize.")
+        .compile()
+    )
+    assert b'"type":"document"' in pdf_compiled.body
+
+    child = pdf_compiled.layout.fork_subagent(
+        "child-f59",
+        extra_caveats=["NoExternalContent"],
+        target_model_override={
+            "provider": "OpenAI",
+            "model_id": "gpt-5.4",
+            "context_window": 200000,
+            "requested_budget": None,
+            "output_headroom": 4096,
+        },
+    )
+    assert child["target_model"]["model_id"] == "gpt-5.4"

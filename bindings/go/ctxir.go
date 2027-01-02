@@ -156,6 +156,15 @@ var (
 // "provenance" are required.
 func CustomLabel(fields map[string]any) Label { return Label{fields} }
 
+// ImageDetail selects the provider image resolution tier.
+type ImageDetail string
+
+const (
+	ImageDetailAuto ImageDetail = "Auto"
+	ImageDetailLow  ImageDetail = "Low"
+	ImageDetailHigh ImageDetail = "High"
+)
+
 // Image is an image to send as the provider's native image block.
 type Image struct{ spec map[string]any }
 
@@ -181,13 +190,64 @@ func ImageURL(url, mimeType string, width, height uint32) Image {
 	return Image{map[string]any{"url": spec}}
 }
 
-// content accepts a string, an Image, or anything encoding/json can marshal.
+// WithDetail returns a copy of this image with the given provider detail tier.
+func (i Image) WithDetail(detail ImageDetail) Image {
+	copied := make(map[string]any, len(i.spec))
+	for k, v := range i.spec {
+		inner := v.(map[string]any)
+		innerCopy := make(map[string]any, len(inner)+1)
+		for ik, iv := range inner {
+			innerCopy[ik] = iv
+		}
+		innerCopy["detail"] = detail
+		copied[k] = innerCopy
+	}
+	return Image{copied}
+}
+
+// Pdf is a PDF document to send as the provider's native document block.
+type Pdf struct{ spec map[string]any }
+
+// PdfBytes makes a PDF document from its raw bytes.
+func PdfBytes(data []byte, pageCount ...uint32) Pdf {
+	inner := map[string]any{"data": base64.StdEncoding.EncodeToString(data)}
+	if len(pageCount) > 0 {
+		inner["page_count"] = pageCount[0]
+	}
+	return Pdf{map[string]any{"base64": inner}}
+}
+
+// PdfURL makes an https PDF document that the provider fetches.
+func PdfURL(url string, pageCount ...uint32) Pdf {
+	inner := map[string]any{"url": url}
+	if len(pageCount) > 0 {
+		inner["page_count"] = pageCount[0]
+	}
+	return Pdf{map[string]any{"url": inner}}
+}
+
+// Audio is an audio clip to send as the provider's native audio block.
+type Audio struct{ spec map[string]any }
+
+// AudioBytes makes an audio clip from its raw bytes.
+func AudioBytes(mimeType string, data []byte) Audio {
+	return Audio{map[string]any{"base64": map[string]any{
+		"mime_type": mimeType,
+		"data":      base64.StdEncoding.EncodeToString(data),
+	}}}
+}
+
+// content accepts a string, an Image, a Pdf, an Audio, or anything encoding/json can marshal.
 func content(value any) map[string]any {
 	switch v := value.(type) {
 	case string:
 		return map[string]any{"text": v}
 	case Image:
 		return map[string]any{"image": v.spec}
+	case Pdf:
+		return map[string]any{"pdf": v.spec}
+	case Audio:
+		return map[string]any{"audio": v.spec}
 	default:
 		return map[string]any{"json": v}
 	}
@@ -695,6 +755,10 @@ type ForkSubagentSpec struct {
 	// ExtraCaveats holds Caveat strings ("NoExternalContent", "DisclosableOnly") or
 	// structured objects (e.g. map[string]any{"MaxDisclosure": "Public"}).
 	ExtraCaveats []any
+	// HandoverUnits holds raw SourceUnit JSON objects passed to the child.
+	HandoverUnits []any
+	// TargetModelOverride holds an optional raw TargetModelSpec JSON object.
+	TargetModelOverride any
 }
 
 // GeminiCachedSplit is the result of [Layout.GeminiCachedSplit].
@@ -734,8 +798,11 @@ func (l Layout) ForkSubagent(spec ForkSubagentSpec) (json.RawMessage, error) {
 	if caveats == nil {
 		caveats = []any{}
 	}
-	var out json.RawMessage
-	err := call("fork_subagent", map[string]any{
+	handover := spec.HandoverUnits
+	if handover == nil {
+		handover = []any{}
+	}
+	args := map[string]any{
 		"layout":                     l.text,
 		"child_execution_id":         spec.ChildExecutionID,
 		"allow_narrowed_tools":       spec.AllowNarrowedTools,
@@ -743,7 +810,13 @@ func (l Layout) ForkSubagent(spec ForkSubagentSpec) (json.RawMessage, error) {
 		"force_irreversible_actions": spec.ForceIrreversibleActions,
 		"force_blind_evaluation":     spec.ForceBlindEvaluation,
 		"extra_caveats":              caveats,
-	}, &out)
+		"handover_units":             handover,
+	}
+	if spec.TargetModelOverride != nil {
+		args["target_model_override"] = spec.TargetModelOverride
+	}
+	var out json.RawMessage
+	err := call("fork_subagent", args, &out)
 	return out, err
 }
 

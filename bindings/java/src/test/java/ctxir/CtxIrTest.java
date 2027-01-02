@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
@@ -511,5 +512,40 @@ class CtxIrTest {
         JsonNode gemBody = JSON.readTree(gem.body());
         assertTrue(gemBody.at("/generationConfig/thinkingConfig/includeThoughts").booleanValue());
         assertTrue(gemBody.at("/contents").findPath("functionResponse").at("/parts/0/inlineData").isObject());
+    }
+
+    @Test
+    void imageDetailPdfUrlAndForkModelOverride() throws Exception {
+        byte[] pngBytes = Base64.getDecoder().decode(PNG_1X1);
+        Compiled imgCompiled = new ContextBuilder(Provider.OPENAI, "gpt-5.4")
+                .system("sys", "Inspect.")
+                .user("What is this?")
+                .userImage(Image.ofBytes("image/png", pngBytes).withDetail("Low"))
+                .compile();
+        assertTrue(imgCompiled.body().contains("\"detail\":\"low\""));
+
+        Compiled pdfCompiled = new ContextBuilder(Provider.ANTHROPIC, "claude-sonnet-5-5")
+                .system("sys", "Read.")
+                .retrieved("doc-1", Pdf.ofUrl("https://example.com/a.pdf", 2), Provenance.OUTSIDE_SUPPLIED, Priority.HIGH)
+                .user("Summarize.")
+                .compile();
+        assertTrue(pdfCompiled.body().contains("\"type\":\"document\""));
+
+        Map<String, Object> overrideModel = new LinkedHashMap<>();
+        overrideModel.put("provider", "OpenAI");
+        overrideModel.put("model_id", "gpt-5.4");
+        overrideModel.put("context_window", 200000);
+        overrideModel.put("requested_budget", null);
+        overrideModel.put("output_headroom", 4096);
+        JsonNode child = pdfCompiled.layout().forkSubagent(new Layout.ForkSpec(
+                "child-f59",
+                false,
+                List.of(),
+                false,
+                false,
+                List.of("NoExternalContent"),
+                List.of(),
+                overrideModel));
+        assertEquals("gpt-5.4", child.get("target_model").get("model_id").textValue());
     }
 }

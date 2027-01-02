@@ -3,7 +3,7 @@
 
 use super::admit::Admission;
 use super::{CompileError, MeasureOracle};
-use crate::l0::{ContentAtom, L0ContextInput, ProvenanceOrigin, TargetModelSpec};
+use crate::l0::{ContentAtom, L0ContextInput, ProvenanceOrigin, ServerTool, TargetModelSpec};
 
 /// Water-filling weights of `[DurableFacts, MissionMemory, SupplementalHistoryUnits, TurnHistory]`.
 const ZONE_WEIGHTS: [u32; 4] = [4, 3, 2, 3];
@@ -18,6 +18,30 @@ pub(super) struct Mandatory {
     pub(super) room: u32,
 }
 
+/// Measures provider-executed server tools using the same `TypedJson` representation
+/// in both L1 budgeting and L2 prefix re-measurement.
+pub(crate) fn measure_server_tools(
+    server_tools: &[ServerTool],
+    oracle: &dyn MeasureOracle,
+) -> Result<u64, CompileError> {
+    let mut total = 0u64;
+    for st in server_tools {
+        let val = serde_json::to_value(st).map_err(|e| {
+            CompileError::InconsistentState(format!("server_tools serialize: {e}"))
+        })?;
+        let atom = ContentAtom::TypedJson(val);
+        total = total
+            .checked_add(u64::from(oracle.measure_unit(
+                &atom,
+                "server_tool",
+                None,
+                ProvenanceOrigin::TrustedDeterministic,
+            )))
+            .ok_or_else(|| CompileError::CompactionError("prefix token overflow".into()))?;
+    }
+    Ok(total)
+}
+
 /// Tokens every request to this target pays, whatever is selected.
 pub(super) fn measure_fixed(input: &L0ContextInput, oracle: &dyn MeasureOracle) -> u32 {
     let tool_count = input
@@ -25,6 +49,7 @@ pub(super) fn measure_fixed(input: &L0ContextInput, oracle: &dyn MeasureOracle) 
         .iter()
         .filter(|u| u.tool_definition.is_some())
         .count();
+    let total_tool_count = tool_count.saturating_add(input.server_tools.len());
     // The opening turn is reserved whether or not it is sent: whether the conversation
     // ends up empty is only known after budgeting.
     let opening_turn_cost = input.opening_turn.as_ref().map_or(0, |text| {
@@ -38,23 +63,12 @@ pub(super) fn measure_fixed(input: &L0ContextInput, oracle: &dyn MeasureOracle) 
     let server_tools_cost = if input.server_tools.is_empty() {
         0
     } else {
-        let mut cost = input.server_tools.iter().fold(0u32, |acc, st| {
-            let json = serde_json::to_string(st).unwrap_or_default();
-            acc.saturating_add(oracle.measure_unit(
-                &ContentAtom::Text(json),
-                "server_tool",
-                None,
-                ProvenanceOrigin::TrustedDeterministic,
-            ))
-        });
-        if tool_count == 0 {
-            cost = cost.saturating_add(oracle.measure_tool_catalog(&input.target_model, 1));
-        }
-        cost
+        u32::try_from(measure_server_tools(&input.server_tools, oracle).unwrap_or(u64::from(u32::MAX)))
+            .unwrap_or(u32::MAX)
     };
     oracle
         .measure_fixed_overhead(&input.target_model)
-        .saturating_add(oracle.measure_tool_catalog(&input.target_model, tool_count))
+        .saturating_add(oracle.measure_tool_catalog(&input.target_model, total_tool_count))
         .saturating_add(server_tools_cost)
         .saturating_add(opening_turn_cost)
 }

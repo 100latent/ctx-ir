@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Wire changes
+- **OpenAI `prompt_cache_key` with non-default `instruction_role` (F45)**: `plan_cache` / `plan_cache_with` now mixes a non-default `instruction_role` (`InstructionRole::System`) into `stable_prefix_digest` and `reuse_key` (`prompt_cache_key`) on `OpenAI` and `OpenAiResponses` targets when a stable segment covers Zones 1-3, preventing `developer` and `system` instruction prefixes from colliding in cache routing. Default `Developer` requests, Anthropic/Gemini requests, and `frozen_prefix_digest` are unchanged; `cache_ttl` is deliberately excluded because retention duration does not alter prefix bytes (`CacheFingerprint` already covers it).
+
 ### Security
 - **`Session::authorize_tool_call` (F75)**: after checking the rendered snapshot and floor, also checks the session's current policy (so `tighten_policy` applies immediately before the next render) against the rendered visible label/floor and any web-touching server tools.
 - **OpenAI Chat `url_citation` taint (F79)**: `parse_chat` now parses `message.annotations` entries with `type == "url_citation"` into `citations` and `ServerToolExchange::new("url_citation", ...)` (included in `taints_external_web()`).
@@ -21,9 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **JS `refuseNonFinite` (F71)**: exported `refuseNonFinite` from `bindings/js/src/core.ts` and passed it to `JSON.stringify` in `ReplyStream.pushEvent` and `Layout.parseReply`.
 - **Compatibility & calibration scripts (F36 partial, F73, F74)**: `scripts/check_compatibility.sh` uses `--diff-filter=MDRT` and anchors `Wire changes` headings; `scripts/token_calibration.py` preserves `sources.anthropic` metadata when reusing cached counts; `scripts/chat_template_check.py` docstring accurately describes `passthrough` mode.
 - **Fuzz target (F63)**: added a payload-derived-digest `RawJson` single-slot template to `fuzz/fuzz_targets/lift_envelope.rs`.
-- **Regression suites**: added `tests/soundness_audit_2.rs` (34 tests) and `bindings/core/tests/soundness_audit_2.rs` (3 tests), covering both the re-applied fixes above and regression guards for findings resolved in `0.3.0`.
+- **L1/L2 prefix token parity (F15, F16)**: added shared `l1::measure_server_tools` (`ContentAtom::TypedJson`) used by both `l1::budget::measure_fixed` and `l2::measure_prefix_tokens`; charged `measure_tool_catalog` with regular tools plus `server_tools.len()` in both layers; and changed L2 Zone 0 tool measurement to pass `ContentAtom::Text(String::new())` to match L1 (removing tool description double-counting).
+- **Gemini signed text reasoning cost (F68)**: `FramingAwareOracle::measure_turn` now counts `text` normally and `thoughtSignature` at `len.div_ceil(4)` for Gemini signed text parts (`is_signed_text_part`), while keeping encrypted OpenAI reasoning items at byte ratio.
+- **Superseded findings**: **F38** (`blind_evaluation` `standing_score_bp` elision checks across Zone 4, Zone 5 turns, and Zone 5 deltas; verified by `tests/release_security_and_soundness.rs` and `tests/deferred_followups.rs`) and **F56** (`extra_caveats` object support across all 6 SDKs) were already resolved on `main`.
+- **Regression suites**: added `tests/soundness_audit_2.rs` (34 tests) and `bindings/core/tests/soundness_audit_2.rs` (3 tests), covering both the re-applied fixes above and regression guards for findings resolved in `0.3.0`. Also added `tests/deferred_followups.rs` (5 tests) and `bindings/core/tests/deferred_followups.rs` (4 tests).
 
 ### Added
+- **Bindings & 6-SDK media/fork parity (F59)**: added optional `Image` `detail` (`withDetail` / `with_detail` / `WithDetail`), `Pdf` (`fromBytes` / `fromBase64` / `fromUrl` with optional page count), `Audio` (`fromBytes` / `fromBase64` with MIME type), and `handover_units` / `target_model_override` on `fork_subagent` (and `fork_and_compile` in Python/TS) in `bindings/core` and all 6 SDKs (TypeScript, Python, Go, Java, C#, Elixir). Oversized base64 PDF/audio payloads fail before decoding with `MediaError::TooLarge`.
 - `ContextBuilder::pinned_group` and `L0ContextInput::pinned_group` (`l0::PinnedGroup`): units that share a token cap of their own and are each kept whole or left out, in the order given, before the other optional content is fitted. New errors `CompileError::PinnedGroupOverCap` and `L0Error::InvalidPinnedGroup`, and `BudgetAllocation::pinned_group_used` in the receipt. Requests without a group are unchanged. The language bindings have no builder method for it yet; a raw input passed to `compile_l0` can carry one. ctx-ir 0.3.0 and older ignore the group in a stored input.
 
 ## [0.3.0] - 2026-12-28

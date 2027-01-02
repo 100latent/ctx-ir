@@ -33,7 +33,12 @@ public abstract sealed class History<T extends History<T>> permits ContextBuilde
 
     static Map<String, Object> content(Object value) {
         Map<String, Object> content = new LinkedHashMap<>();
-        content.put(value instanceof String ? "text" : value instanceof Image ? "image" : "json", value);
+        String key = value instanceof String
+                ? "text"
+                : value instanceof Image
+                        ? "image"
+                        : value instanceof Pdf ? "pdf" : value instanceof Audio ? "audio" : "json";
+        content.put(key, value);
         return content;
     }
 

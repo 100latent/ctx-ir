@@ -12,7 +12,7 @@
 //!   the same for related requests; keying it on the full content digest gave nearly
 //!   every request its own key.
 
-use crate::l0::{canonicalize_json_value, sha256_hex};
+use crate::l0::{canonicalize_json_value, sha256_hex, ProviderTarget};
 use crate::l1::CompileError;
 use crate::l2::L2Layout;
 use crate::profile::{ContextProfile, TargetCapabilities};
@@ -123,6 +123,24 @@ pub fn plan_cache_with(
         .any(|s| s.stable && s.first_zone == 0);
     if stable_includes_z0 && !layout.server_tools().is_empty() {
         stable_zones.push(serde_json::json!(layout.server_tools()));
+    }
+    // Mix non-default `instruction_role` only on OpenAI wire targets where it changes the
+    // rendered prefix (Zones 1-3). `frozen_prefix_digest` stays a pure content digest of
+    // Zones 0-4, and `cache_ttl` is intentionally excluded because retention duration does
+    // not change prefix bytes (`CacheFingerprint` already covers TTL).
+    let stable_includes_instructions = profile
+        .segments
+        .iter()
+        .any(|s| s.stable && s.first_zone <= 3 && s.last_zone >= 1);
+    let instruction_role = layout.target_model().instruction_role;
+    if stable_includes_instructions
+        && !instruction_role.is_default()
+        && matches!(
+            layout.target_model().provider,
+            ProviderTarget::OpenAI | ProviderTarget::OpenAiResponses
+        )
+    {
+        stable_zones.push(serde_json::json!({ "instruction_role": instruction_role }));
     }
     let stable_prefix_digest =
         sha256_hex(canonicalize_json_value(&serde_json::Value::Array(stable_zones))?.as_bytes());
