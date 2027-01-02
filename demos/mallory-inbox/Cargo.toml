@@ -1,0 +1,10 @@
+[package]
+name = "mallory-inbox"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+ctx-ir = { path = "../..", features = ["unstable-internals"] }
+serde_json = "1"

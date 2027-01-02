@@ -1,0 +1,3 @@
+[workspace]
+members = ["mallory-inbox", "prompt-diff"]
+resolver = "2"
