@@ -1,6 +1,28 @@
-# `ctx-ir` (`ctxir`)
+# ctx-ir
 
-A pure, zero-I/O Rust library implementing a multi-level **Context Compiler IR (`L0 -> IFC -> L1 -> L2 -> L3`)** with RFC 8785 JCS canonical digests, finite-lattice information-flow control, 4-way strictly monotonic budget water-filling, prompt-cache-stable 6-zone prefix layout, and an invertible wire `EnvelopeTemplate` lens for **Anthropic**, **OpenAI Chat Completions**, **OpenAI Responses (`/v1/responses`)**, and **Gemini (`GenerateContent`)**.
+**Trust boundaries for LLM agents, enforced before the request is sent.**
+
+ctx-ir is a Rust library that builds the requests your agent sends to **Anthropic**,
+**OpenAI** (Chat Completions and Responses) and **Gemini**. You label where each piece of
+content came from. ctx-ir then applies the rules in code, not in a prompt that asks the model
+to behave:
+
+- **Untrusted content never becomes an instruction.** Web pages, tool output and memory stay
+  out of the system and developer instructions.
+- **Web text can be withheld.** With `irreversible_actions` on, it is removed before a model
+  that can pay, delete or send ever reads it.
+- **Tool calls are checked against what the model saw.** `Session::authorize_tool_call`
+  refuses a tool whose limits the visible content exceeds.
+- **Labels survive summaries.** Compacting a conversation does not launder a web page into
+  trusted text.
+
+It depends on you for two things: correct labels, and calling `authorize_tool_call` before you
+run a tool. ctx-ir cannot tell whether content is malicious. See the
+[threat model](./docs/THREAT_MODEL.md) for what remains.
+
+It also fits requests to a token budget and keeps the prompt-cache prefix stable. On caching it
+[matches a careful handwritten prompt](./docs/BENCHMARKS.md) and does not beat one. It does no
+I/O: you send the request.
 
 See [SPEC.md](./SPEC.md) for the full architectural specification.
 
@@ -44,15 +66,14 @@ flowchart LR
 
 ## Quickstart
 
-Tagging a release (`vX.Y.Z`) runs `.github/workflows/release.yml`, which builds release
-artifacts and publishes `ctx-ir` to crates.io when `CARGO_REGISTRY_TOKEN` is configured.
-Until a release is published there, depend on the repository:
-
 ```toml
 [dependencies]
-# Until the first crates.io release is tagged (see ROADMAP.md), depend on the git repo:
-ctx-ir = { git = "https://github.com/100latent/ctx-ir" }
+ctx-ir = "0.4"
 ```
+
+If 0.4.0 is not on [crates.io](https://crates.io/crates/ctx-ir) yet, depend on the repository:
+`ctx-ir = { git = "https://github.com/100latent/ctx-ir" }`. The other language bindings are not
+in any registry; install them from this repository.
 
 Build an input with `ContextBuilder`, compile it, and send `wire_body` as the request
 body. The builder labels each kind of content (trusted system prompt, tool output, web

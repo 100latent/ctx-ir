@@ -18,8 +18,8 @@ import {
   signLayout,
   Turn,
   verifySignedLayout,
-} from "ctx-ir";
-import * as web from "ctx-ir/web";
+} from "@100latent/ctx-ir";
+import * as web from "@100latent/ctx-ir/web";
 
 const golden = (name: string): unknown =>
   JSON.parse(readFileSync(new URL(`../../../tests/golden/${name}.json`, import.meta.url), "utf8"));

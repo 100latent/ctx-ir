@@ -11,7 +11,7 @@ import {
   explainCache,
   type Provider,
   type Receipt,
-} from "ctx-ir";
+} from "@100latent/ctx-ir";
 
 const TARGETS: readonly (readonly [Provider, string])[] = [
   ["Anthropic", "claude-sonnet-5-5"],

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+The first release meant for crates.io. Versions 0.1.0 to 0.3.0 were never tagged or published;
+their entries below describe the repository's history.
+
+### Packaging and documentation
+- **Python distribution renamed** to `ctx-ir-compiler`. The import is still `ctx_ir`. An unrelated PyPI project is called `ctxir`. The package is still not on PyPI.
+- **TypeScript package renamed** to `@100latent/ctx-ir`. Import from `@100latent/ctx-ir` and `@100latent/ctx-ir/web`; `npm pack` writes `100latent-ctx-ir-0.4.0.tgz`. The package is still not on npm.
+- **Release workflow**: a tagged release now fails when `CARGO_REGISTRY_TOKEN` is missing. It used to skip crates.io and pass. A re-run skips a version that is already on crates.io. A tag with a pre-release suffix (`v0.4.0-rc.1`) makes a GitHub pre-release. Only the jobs that create the release or publish can write; the build jobs are read-only.
+- **`scripts/check_versions.py`**: given a tag, also checks that `CHANGELOG.md` has a dated section for that version, so a release cannot be tagged with its notes still under `Unreleased`.
+- **`scripts/bump_version.py`**: also updates the artifact file names in the TypeScript and Java READMEs, which still said 0.2.0.
+- **Release steps** in `STABILITY.md` now include a release candidate and the evidence CI cannot collect (live provider tests, timed fuzzing).
+- **README** and crate description lead with trust boundaries, and say what they depend on.
+- **Benchmarks**: added `docs/BENCHMARKS.md`, the offline `tests/cache_comparison.rs`, and a paid live comparison with a careful handwritten prompt. Both show a tie on caching.
+
 ### Wire changes
 - **OpenAI `prompt_cache_key` with non-default `instruction_role` (F45)**: `plan_cache` / `plan_cache_with` now mixes a non-default `instruction_role` (`InstructionRole::System`) into `stable_prefix_digest` and `reuse_key` (`prompt_cache_key`) on `OpenAI` and `OpenAiResponses` targets when a stable segment covers Zones 1-3, preventing `developer` and `system` instruction prefixes from colliding in cache routing. Default `Developer` requests, Anthropic/Gemini requests, and `frozen_prefix_digest` are unchanged; `cache_ttl` is deliberately excluded because retention duration does not alter prefix bytes (`CacheFingerprint` already covers it).
 

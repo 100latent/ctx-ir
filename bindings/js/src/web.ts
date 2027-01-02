@@ -8,7 +8,7 @@ export * from "./api.js";
  * Loads ctx-ir. Await it once before anything else.
  *
  * With no argument it fetches `ctx_ir.wasm` from next to this file. Pass a compiled module
- * (Cloudflare Workers import `ctx-ir/ctx_ir.wasm` as one), the bytes, or a response.
+ * (Cloudflare Workers import `@100latent/ctx-ir/ctx_ir.wasm` as one), the bytes, or a response.
  */
 export async function init(
   source?: WebAssembly.Module | BufferSource | Response | Promise<Response>,

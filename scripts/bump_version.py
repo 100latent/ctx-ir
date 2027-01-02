@@ -20,6 +20,14 @@ def replace_once(path: Path, pattern: str, replacement: str) -> None:
     path.write_text(new_text)
 
 
+def replace_all(path: Path, pattern: str, replacement: str) -> None:
+    text = path.read_text()
+    new_text, count = re.subn(pattern, replacement, text)
+    if count == 0:
+        raise RuntimeError(f"Expected at least 1 match in {path} for {pattern!r}")
+    path.write_text(new_text)
+
+
 def main() -> int:
     if len(sys.argv) != 2 or not re.match(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$", sys.argv[1]):
         print("Usage: scripts/bump_version.py <semver>", file=sys.stderr)
@@ -54,6 +62,19 @@ def main() -> int:
     replace_once(
         ROOT / "bindings/elixir/mix.exs",
         r'(version:\s*")[^"]+(")',
+        rf"\g<1>{new_version}\g<2>",
+    )
+
+    # The READMEs name the files a local build produces.
+    version_in_name = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+?)?"
+    replace_all(
+        ROOT / "bindings/js/README.md",
+        rf"(ctx-ir-){version_in_name}(\.tgz)",
+        rf"\g<1>{new_version}\g<2>",
+    )
+    replace_all(
+        ROOT / "bindings/java/README.md",
+        rf"(ctx-ir-){version_in_name}(\.jar)",
         rf"\g<1>{new_version}\g<2>",
     )
 

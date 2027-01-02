@@ -1,17 +1,17 @@
 [package]
 name = "ctx-ir"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.85"
 # Pick dependency versions that build on `rust-version`; the MSRV job relies on it.
 resolver = "3"
-description = "Pure, zero-I/O multi-level Context Compiler IR (L0 -> IFC -> L1 -> L2 -> L3) with invertible wire envelope lens for LLM agents"
+description = "Enforced trust boundaries for LLM agents: compiles labelled content into budgeted, cache-stable Anthropic, OpenAI and Gemini requests"
 repository = "https://github.com/100latent/ctx-ir"
 homepage = "https://github.com/100latent/ctx-ir"
 documentation = "https://docs.rs/ctx-ir"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
-keywords = ["llm", "agents", "compiler-ir", "context-ir", "prompt-cache"]
+keywords = ["llm", "agents", "security", "prompt-injection", "prompt-cache"]
 categories = ["compilers", "data-structures", "encoding"]
 exclude = [".github/", ".DS_Store", "bindings/", "fuzz/", "scripts/"]
 

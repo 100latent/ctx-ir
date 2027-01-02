@@ -3,7 +3,8 @@ requires = ["maturin>=1.9,<2"]
 build-backend = "maturin"
 
 [project]
-name = "ctx-ir"
+# The import is `ctx_ir`. An unrelated project owns the lookalike name `ctxir` on PyPI.
+name = "ctx-ir-compiler"
 description = "Context compiler for LLM agents: labelled inputs in, a budgeted, cache-stable provider request out"
 readme = "README.md"
 requires-python = ">=3.10"

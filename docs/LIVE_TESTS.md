@@ -21,6 +21,7 @@ run one provider.
 | `CTX_IR_LIVE_OPENAI_MODEL` | Default `gpt-6-luna` |
 | `CTX_IR_LIVE_ANTHROPIC_MODEL` | Default `claude-sonnet-5-6` |
 | `CTX_IR_LIVE_GEMINI_MODEL` | Default `gemini-3.6-flash` |
+| `CTX_IR_LIVE_ROUNDS` | Rounds of the handwritten-prompt comparison, 1 to 9 (default 3) |
 
 The cost is worked out from the usage each reply reports and the prices in the test file. A
 model without a listed price is counted at a high one.
@@ -37,6 +38,9 @@ model without a listed price is counted at a high one.
   them otherwise.
 - **Caching**: a repeated prefix is read from the cache. For Gemini a miss is only reported,
   because Google does not promise implicit hits.
+- **Comparison**: the same OpenAI tasks with ctx-ir and with a careful handwritten prompt.
+  It reports billed cache reads and solved tasks and picks no winner; see
+  [BENCHMARKS.md](./BENCHMARKS.md).
 - **Anthropic**: a request after compacting in the middle of a tool loop is accepted, and the
   same request with the old thinking left in is refused.
 - **Gemini**: a call without a thought signature is accepted with ctx-ir's stand-in and
